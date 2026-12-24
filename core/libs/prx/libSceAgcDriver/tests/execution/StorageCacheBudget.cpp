@@ -38,6 +38,10 @@ alignas(256) constexpr std::array<std::uint32_t, 8> StoreCode{
     0x7e020280, 0x7e0402f2, 0x7e0602f2, 0x7e0802f2, 0x7e0a02f2, 0xf0201f08, 0x00010200, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 10> PairStoreCode{
+    0x7e020280, 0x7e0402f4, 0x7e0602f4, 0x7e0802f4, 0x7e0a02f4, 0xf0201f08, 0x00000200, 0xf0201f08, 0x00020200, 0xbf810000,
+};
+
 std::uint32_t Marker(std::uint32_t surface) {
     return 0x5a000000u | surface;
 }
@@ -55,11 +59,7 @@ std::array<std::uint32_t, 8> TextureDescriptor(std::uint64_t address) {
     };
 }
 
-void Record(AgcDriver::VulkanDevice& device, std::uint64_t address) {
-    std::vector<std::uint32_t> userData(16, 0u);
-    const auto texture = TextureDescriptor(address);
-    std::copy(texture.begin(), texture.end(), userData.begin() + 4);
-    const std::span<const std::uint32_t> code(StoreCode);
+void RecordStores(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData) {
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{32, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -72,6 +72,22 @@ void Record(AgcDriver::VulkanDevice& device, std::uint64_t address) {
     const auto result = ShaderRecompiler::Recompile(request);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+}
+
+void Record(AgcDriver::VulkanDevice& device, std::uint64_t address) {
+    std::vector<std::uint32_t> userData(16, 0u);
+    const auto texture = TextureDescriptor(address);
+    std::copy(texture.begin(), texture.end(), userData.begin() + 4);
+    RecordStores(device, StoreCode, userData);
+}
+
+void RecordPair(AgcDriver::VulkanDevice& device, std::uint64_t first, std::uint64_t second) {
+    std::vector<std::uint32_t> userData(16, 0u);
+    const auto low = TextureDescriptor(first);
+    const auto high = TextureDescriptor(second);
+    std::copy(low.begin(), low.end(), userData.begin());
+    std::copy(high.begin(), high.end(), userData.begin() + 8);
+    RecordStores(device, PairStoreCode, userData);
 }
 
 std::shared_ptr<StorageTexture> Store(AgcDriver::VulkanDevice& device, std::uint64_t base, std::uint32_t surface, bool flush = true) {
@@ -98,6 +114,36 @@ void RetainedImageBudget(AgcDriver::VulkanDevice& device, std::uint64_t base) {
     Require(Store(device, base, 3) != nullptr && !cached(2), "the retained image was not charged against the storage budget");
     retained.reset();
     Require(Store(device, base, 4) != nullptr && cached(3), "the storage budget did not recover after the last reference dropped");
+}
+
+void ImagesOfOneDispatch(AgcDriver::VulkanDevice& device, std::uint64_t base) {
+    constexpr std::uint32_t Stored = 0x40000000u;
+    const auto first = base;
+    const auto second = first + SurfaceBytes;
+    const auto third = second + SurfaceBytes;
+    const auto texel = [](std::uint64_t address) { return *reinterpret_cast<const std::uint32_t*>(address); };
+    auto cachedFirst = Store(device, base, 0);
+    Require(cachedFirst != nullptr && !cachedFirst->Dirty(), "the first image was not left cached and stored");
+    const auto budget = cachedFirst->BudgetBytes();
+    cachedFirst.reset();
+    AgcDriver::Graphics::OverrideCacheBudgetForTest(budget);
+    Require(texel(first) != Stored && texel(second) != Stored, "the surfaces already hold the stored value");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto* recorder = Recorder::Active();
+        Require(recorder == nullptr || (!recorder->Recording() && recorder->InFlightBatches() == 0), "work was recorded before the dispatch");
+    }
+    RecordPair(device, first, second);
+    const bool cached = StorageTexture::FindLive(first, SurfaceBytes) != nullptr && StorageTexture::FindLive(second, SurfaceBytes) != nullptr;
+    device.WaitIdle();
+    StorageTexture::FlushPending(first, static_cast<std::size_t>(2u * SurfaceBytes), nullptr, "test");
+    device.WaitIdle();
+    Require(texel(second) == Stored, "the store to the second image of a dispatch over budget was lost");
+    Require(texel(first) == Stored, "the store to the first image of a dispatch over budget was lost");
+    Require(cached, "admitting the second image of a dispatch evicted its first");
+    Record(device, third);
+    device.WaitIdle();
+    Require(StorageTexture::FindLive(third, SurfaceBytes) != nullptr && StorageTexture::LiveBudgetBytes() <= budget, "admission did not recover the budget after the dispatch completed");
 }
 
 void CompletedDirtyImage(AgcDriver::VulkanDevice& device, std::uint64_t base, bool cachedResources) {
@@ -296,7 +342,8 @@ int main(int argc, char** argv) {
         const bool retainedImageBudget = argc == 2 && std::string(argv[1]) == "--retained-image-budget";
         const bool cachedCompletedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image-cached";
         const bool completedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image";
-        Require(argc == 1 || budgetOnly || retainedImageBudget || completedDirtyImage || cachedCompletedDirtyImage, "storage cache budget: unknown arguments");
+        const bool imagesOfOneDispatch = argc == 2 && std::string(argv[1]) == "--images-of-one-dispatch";
+        Require(argc == 1 || budgetOnly || imagesOfOneDispatch || retainedImageBudget || completedDirtyImage || cachedCompletedDirtyImage, "storage cache budget: unknown arguments");
 #ifdef _WIN32
         Require(_putenv_s("APS5_TEXTURE_CACHE_MIB", "32") == 0, "cannot set the test cache budget");
 #else
@@ -322,6 +369,11 @@ int main(int argc, char** argv) {
         try {
             if (completedDirtyImage || cachedCompletedDirtyImage) {
                 CompletedDirtyImage(*device, base, cachedCompletedDirtyImage);
+                release();
+                return 0;
+            }
+            if (imagesOfOneDispatch) {
+                ImagesOfOneDispatch(*device, base);
                 release();
                 return 0;
             }
