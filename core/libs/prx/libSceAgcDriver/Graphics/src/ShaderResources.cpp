@@ -2341,8 +2341,9 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                         continue;
                     }
                 }
-                if (overBudget && hasRecordedWork && (back->texture.use_count() > 1 || back->texture->Dirty())) {
-                    if (GuestMemory::GpuMutex().HeldByThisThread()) recorder->RequestStorageReclaim();
+                const bool usedInThisHold = !configuredCap && GuestMemory::GpuMutex().HeldByThisThread() && back->lastHold == cache.hold;
+                if (overBudget && (hasRecordedWork || usedInThisHold) && (back->texture.use_count() > 1 || back->texture->Dirty())) {
+                    if (recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread()) recorder->RequestStorageReclaim();
                     scan = back;
                     continue;
                 }
