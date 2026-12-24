@@ -257,7 +257,7 @@ def main(argv=None):
             elif 'error' in result:
                 print(f"{name}: {result['error']}")
             else:
-                print(f"{name}: {result['changed_percent']}% changed, largest difference {result['largest_difference']}, box {result['changed_box']}")
+                print(f"{name}: {result['changed_pixels']} pixels ({result['changed_percent']}%) changed, largest difference {result['largest_difference']}, box {result['changed_box']}")
         only = sorted(names_a ^ names_b)
         if only:
             print(f'note: {len(only)} frames are in only one folder', file=sys.stderr)
