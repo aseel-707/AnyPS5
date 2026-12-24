@@ -182,7 +182,10 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     if (state->samplerClass != Heap::NoSamplerClass) {
         const bool table = state->samplerClass == Heap::TableSamplerClass;
         const bool integerBorder = table ? state->integerImage : state->integerBorder;
-        auto descriptor = DecodeSamplerResource(state->sampler, false, !table, integerBorder);
+        const auto tableColor = borderColor(state->sampler);
+        if (tableColor.has_value() && !tableColor->refusal.empty()) throw std::runtime_error("AGC graphics: " + tableColor->refusal);
+        const auto* color = tableColor.has_value() ? &tableColor->color : nullptr;
+        auto descriptor = DecodeSamplerResource(state->sampler, false, !table, integerBorder, color);
         descriptor.compareEnable = state->depthCompare;
         if (table) {
             Sampler::Validate(context, descriptor);
@@ -192,7 +195,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         const bool border = descriptor.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
         Require(!border || integerBorder == state->integerImage, "an image table entry's sampler border color numeric class disagrees with its sampled image class, which needs dynamic pairing and is not implemented");
         Require(!SingleLevelSamplerWords(state->sampler, true, false).has_value(), "an image table entry paired with anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing, which is not implemented");
-        std::shared_ptr<Sampler> sampler = context.samplerCache != nullptr ? context.samplerCache->Get(context, state->sampler, state->depthCompare, false, !table, integerBorder) : std::make_shared<Sampler>(context, descriptor);
+        std::shared_ptr<Sampler> sampler = context.samplerCache != nullptr ? context.samplerCache->Get(context, state->sampler, state->depthCompare, false, !table, integerBorder, std::nullopt, color) : std::make_shared<Sampler>(context, descriptor);
         const std::array<std::shared_ptr<Sampler>, 1> paired{sampler};
         RequireFilterMinmax(context, texture->ViewFormat(), 1u, paired);
         RequireBorderSwizzle(state->resource.bcSwizzle, 1u, paired);
@@ -201,6 +204,20 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     }
     resolution.owner = std::move(texture);
     return resolution;
+}
+
+void DriverBindlessResolver::SetBorderColor(std::uint32_t index, const BindlessBorderColor& color) {
+    std::lock_guard lock(borderMutex);
+    borderColors[index] = color;
+}
+
+std::optional<BindlessBorderColor> DriverBindlessResolver::borderColor(std::span<const std::uint32_t> sampler) {
+    const auto index = BorderColorTableIndex(sampler);
+    if (!index.has_value()) return std::nullopt;
+    std::lock_guard lock(borderMutex);
+    const auto found = borderColors.find(*index);
+    if (found == borderColors.end()) return std::nullopt;
+    return found->second;
 }
 
 bool DriverBindlessResolver::RefreshGeneration(BindlessPrepared& prepared) {

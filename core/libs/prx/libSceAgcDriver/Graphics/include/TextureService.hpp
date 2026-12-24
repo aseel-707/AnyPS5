@@ -69,6 +69,14 @@ struct BindlessResolution {
     bool dcc = false;
 };
 
+struct BindlessBorderColor {
+    std::array<std::uint32_t, 4> color{};
+    std::string refusal;
+
+    bool operator==(const BindlessBorderColor& other) const = default;
+    auto operator<=>(const BindlessBorderColor& other) const = default;
+};
+
 class BindlessResolver {
 public:
     virtual ~BindlessResolver() = default;
@@ -78,6 +86,10 @@ public:
     virtual bool RefreshGeneration(BindlessPrepared& prepared) {
         static_cast<void>(prepared);
         return false;
+    }
+    virtual void SetBorderColor(std::uint32_t index, const BindlessBorderColor& color) {
+        static_cast<void>(index);
+        static_cast<void>(color);
     }
 };
 
@@ -177,7 +189,7 @@ public:
     bool Primed(std::uint64_t id) const;
     std::vector<BindlessTableRegistration> Registrations() const;
     bool WaitPrimed(std::uint64_t id, std::uint32_t milliseconds);
-    void Serve(std::span<const std::uint64_t> ids, Recorder& recorder);
+    void Serve(std::span<const std::uint64_t> ids, Recorder& recorder, std::optional<std::uint64_t> borderColorTable = std::nullopt);
     void Publish(Recorder& recorder);
     std::uint64_t PresentSerial(Recorder& recorder);
     void AfterPresentWait(Recorder& recorder, std::uint64_t waitedNanoseconds);
@@ -211,6 +223,11 @@ private:
         bool unmapped = false;
         std::vector<DeviceImageKeys::Key> perUse;
         std::uint64_t perUseEpoch = ~std::uint64_t{0};
+        std::set<std::uint32_t> borderColors;
+    };
+    struct BorderEntry {
+        BindlessBorderColor current;
+        std::map<BindlessBorderColor, std::uint64_t> uses;
     };
     struct Entry {
         DeviceImageValue value;
@@ -254,6 +271,7 @@ private:
     void redecode(Tracked& table, Recorder& recorder, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
+    void bindBorderColors(std::span<const std::uint64_t> served, std::optional<std::uint64_t> base, Recorder& recorder, Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);
     std::vector<DeviceImageMiss> unresolved(std::span<const DeviceImageMiss> misses) const;
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
@@ -280,6 +298,7 @@ private:
     std::set<DeviceImageKeys::Key> retiring;
     std::set<DeviceImageKeys::Key> perUseKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
+    std::map<std::uint32_t, BorderEntry> borderEntries;
     std::set<std::string> reportedReasons;
     std::vector<std::string> rejections;
     std::map<DeviceImageKeys::Key, std::uint32_t> rejectionIndex;
