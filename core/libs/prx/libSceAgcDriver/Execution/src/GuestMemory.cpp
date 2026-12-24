@@ -2675,7 +2675,7 @@ std::uint64_t ChangedSince(std::uint64_t address, std::size_t bytes, std::uint64
     return tracker.generation.load(std::memory_order_relaxed);
 }
 
-std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, bool skipRewatch) {
+std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, bool skipRewatch, bool storesOnly) {
     written.clear();
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return 0;
     auto& tracker = Tracker();
@@ -2728,7 +2728,10 @@ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std
         if (!cpu && tracker.stampOf(block) <= since) continue;
         const auto [begin, stop] = clip(block);
         const auto blockStart = tracker.blockBegin(block);
-        const auto noted = tracker.cpuPages.find(block);
+        const auto& notes = storesOnly ? tracker.cpuStoredPages : tracker.cpuPages;
+        const auto noted = notes.find(block);
+        const auto touched = storesOnly ? tracker.cpuPages.find(block) : tracker.cpuPages.end();
+        const bool onlyTouched = touched != tracker.cpuPages.end() && tracker.cpuStampOf(block) == std::ranges::max(touched->second.pages);
         const auto window = tracker.windowPages.find(block);
         const auto rewatch = skipRewatch ? tracker.rewatchPages.find(block) : tracker.rewatchPages.end();
         const bool rewatched = rewatch != tracker.rewatchPages.end();
@@ -2736,11 +2739,11 @@ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std
         bool any = false;
         for (std::size_t page = 0; page < WritePagesPerBlock; ++page) {
             if (std::max<std::uint64_t>(begin, blockStart + page * WritePageBytes) >= std::min<std::uint64_t>(stop, blockStart + (page + 1) * WritePageBytes)) continue;
-            const bool stored = noted != tracker.cpuPages.end() && noted->second.pages[page] > since;
+            const bool stored = noted != notes.end() && noted->second.pages[page] > since;
             any = any || stored;
             listed[page] = (stored && !(rewatched && noted->second.pages[page] == rewatch->second.pages[page])) || (window != tracker.windowPages.end() && window->second.pages[page] > since);
         }
-        if (cpu && !any && !(rewatched && tracker.cpuStampOf(block) == std::ranges::max(rewatch->second.pages))) {
+        if (cpu && !any && !onlyTouched && !(rewatched && tracker.cpuStampOf(block) == std::ranges::max(rewatch->second.pages))) {
             append(begin, stop);
             continue;
         }

@@ -2233,6 +2233,34 @@ void CheckImportWindowTouchIsNotAStore() {
     Require(StoreUnchangedSinceLastCollect(base + 4096, 4096, synced) && StoreUnchangedSinceLastCollect(base + 0x3000, Block - 0x3000, synced), "a store after the import window marked other pages as stored");
 }
 
+void CheckImportWindowTouchIsNotListedAsAStore() {
+    void* memory = AllocateWatched(3 * Block);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    auto* bytes = static_cast<volatile std::uint8_t*>(memory);
+    std::memset(memory, 0x11, 3 * Block);
+    const auto synced = CollectWritesUncached(base, 3 * Block);
+    Require(synced != 0, "the listed import window block is not collected");
+    Require(ImportWatched(base, 3 * Block, [&] {
+        for (std::size_t page = 0; page < Block; page += 4096) bytes[page] = 0x11;
+        bytes[Block + 0x1000] = 0x11;
+        bytes[Block + 0x2000] = 0x22;
+        return true;
+    }, true, false), "the listed import window import failed");
+    using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    Ranges written;
+    CollectWrittenBlocks(base, Block, synced, written);
+    Require(written == Ranges{{base, base + Block}}, "a block an import window touched is no longer listed as possibly written");
+    CollectWrittenBlocks(base, 3 * Block, synced, written, false, true);
+    Require(written == Ranges{{base + Block + 0x2000, base + Block + 0x3000}}, "the listed stores of an import window are not the one page whose bytes changed");
+    CollectWrittenBlocks(base + 0x100, 0x100, synced, written, false, true);
+    Require(written.empty(), "part of a page an import window resolved without changing its bytes is listed as stored");
+    bytes[0x3010] = 0x11;
+    CollectWrittenBlocks(base, Block, synced, written, true, true);
+    Require(written == Ranges{{base + 0x3000, base + 0x4000}}, "a same-value store after an import window touch is not the only page listed as stored");
+    CollectWrittenBlocks(base + 0x100, 0x100, synced, written, true, true);
+    Require(written.empty(), "a store to another page of its block made an import window touch listed as stored");
+}
+
 #if defined(__APPLE__) || defined(__linux__)
 void ResolveUnderGpuMutex(std::uintptr_t begin, std::uintptr_t end) {
     const std::lock_guard held(GpuMutex());
@@ -3238,6 +3266,7 @@ int main(int argc, char** argv) {
 #endif
         CheckImportWindow();
         CheckImportWindowTouchIsNotAStore();
+        CheckImportWindowTouchIsNotListedAsAStore();
         CheckImportWindowZeroPages();
         CheckImportWindowOtherThread();
         CheckImportWindowOverUnwatchedBlock();
