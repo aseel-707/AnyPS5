@@ -18,6 +18,11 @@ clearly brighter: the single black pixels that show up as black dots. With --out
 it writes dots_<name>.bmp with each dot marked in magenta.
 
 Both commands print one JSON line per file with --json.
+
+Exit codes: 0 when every frame was compared (or read), 1 when a frame could not be
+compared or read (different size, unsupported or broken file), 2 when there was
+nothing to compare, and with compare --strict 3 when a frame differs or is in
+only one folder.
 """
 import argparse
 import json
@@ -225,6 +230,7 @@ def main(argv=None):
     c.add_argument('--threshold', type=int, default=24, help='largest channel difference that still counts as equal (0-255, default 24)')
     c.add_argument('--out', help='folder for diff_<name>.bmp images')
     c.add_argument('--json', action='store_true')
+    c.add_argument('--strict', action='store_true', help='also fail when a frame is in only one folder or any frame differs')
     d = sub.add_parser('dots')
     d.add_argument('path')
     d.add_argument('--dark', type=int, default=16, help='brightest channel value that counts as black (default 16)')
@@ -244,12 +250,18 @@ def main(argv=None):
             return 2
         if args.out:
             os.makedirs(args.out, exist_ok=True)
+        failed = 0
+        differed = 0
         for name in common:
             try:
                 result, marked = compare(read_image(os.path.join(args.a, name)), read_image(os.path.join(args.b, name)), args.threshold)
             except (OSError, ValueError, zlib.error) as error:
                 result, marked = {'error': str(error)}, None
             result = {'frame': name, **result}
+            if 'error' in result:
+                failed += 1
+            elif result['changed_pixels']:
+                differed += 1
             if marked is not None and args.out:
                 write_bmp(os.path.join(args.out, 'diff_' + os.path.splitext(name)[0] + '.bmp'), marked)
             if args.json:
@@ -260,7 +272,13 @@ def main(argv=None):
                 print(f"{name}: {result['changed_pixels']} pixels ({result['changed_percent']}%) changed, largest difference {result['largest_difference']}, box {result['changed_box']}")
         only = sorted(names_a ^ names_b)
         if only:
-            print(f'note: {len(only)} frames are in only one folder', file=sys.stderr)
+            print(f'note: {len(only)} frames are in only one folder: {", ".join(only[:10])}', file=sys.stderr)
+        if failed:
+            print(f'error: {failed} of {len(common)} frames could not be compared', file=sys.stderr)
+            return 1
+        if args.strict and (only or differed):
+            print(f'error: {differed} frames differ, {len(only)} frames are in only one folder', file=sys.stderr)
+            return 3
         return 0
 
     if not 0 <= args.dark <= 255 or not 0 <= args.margin <= 255:
@@ -271,12 +289,14 @@ def main(argv=None):
         return 2
     if args.out:
         os.makedirs(args.out, exist_ok=True)
+    unreadable = 0
     for path in paths:
         name = os.path.basename(path)
         try:
             image = read_image(path)
         except (OSError, ValueError, zlib.error) as error:
             print(json.dumps({'frame': name, 'error': str(error)}) if args.json else f'{name}: {error}')
+            unreadable += 1
             continue
         dots = black_dots(image, args.dark, args.margin)
         if args.out:
@@ -289,6 +309,9 @@ def main(argv=None):
             print(json.dumps({'frame': name, 'black_dots': len(dots), 'first': dots[:10]}))
         else:
             print(f'{name}: {len(dots)} isolated black dots' + (f', first at {dots[:5]}' if dots else ''))
+    if unreadable:
+        print(f'error: {unreadable} of {len(paths)} files could not be read', file=sys.stderr)
+        return 1
     return 0
 
 

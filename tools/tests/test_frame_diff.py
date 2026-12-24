@@ -103,8 +103,53 @@ class FrameDiffTests(unittest.TestCase):
                 with open(os.path.join(root, folder, 'f.bmp'), 'wb') as handle:
                     handle.write(bottom_up_bmp(size, size, [(1, 2, 3)] * (size * size)))
             code, lines = run(['compare', os.path.join(root, 'a'), os.path.join(root, 'b'), '--json'])
-            self.assertEqual(code, 0)
+            self.assertEqual(code, 1)
             self.assertIn('size differs', lines[0]['error'])
+
+    def test_broken_file_fails_compare_and_dots(self):
+        with tempfile.TemporaryDirectory() as root:
+            for folder in ('a', 'b'):
+                os.mkdir(os.path.join(root, folder))
+                with open(os.path.join(root, folder, 'f.bmp'), 'wb') as handle:
+                    handle.write(bottom_up_bmp(2, 2, [(1, 2, 3)] * 4))
+            with open(os.path.join(root, 'b', 'g.png'), 'wb') as handle:
+                handle.write(b'not a picture')
+            with open(os.path.join(root, 'a', 'g.png'), 'wb') as handle:
+                handle.write(png(2, 2, [(1, 2, 3)] * 4))
+            code, lines = run(['compare', os.path.join(root, 'a'), os.path.join(root, 'b'), '--json'])
+            self.assertEqual(code, 1)
+            self.assertEqual(lines[0]['changed_pixels'], 0)
+            self.assertIn('error', lines[1])
+            code, _ = run(['dots', os.path.join(root, 'b'), '--json'])
+            self.assertEqual(code, 1)
+            code, _ = run(['dots', os.path.join(root, 'a'), '--json'])
+            self.assertEqual(code, 0)
+
+    def test_strict_fails_on_differences_and_missing_frames(self):
+        with tempfile.TemporaryDirectory() as root:
+            for folder, value in (('a', 10), ('b', 200)):
+                os.mkdir(os.path.join(root, folder))
+                with open(os.path.join(root, folder, 'f.bmp'), 'wb') as handle:
+                    handle.write(bottom_up_bmp(2, 2, [(value, 0, 0)] * 4))
+            a, b = os.path.join(root, 'a'), os.path.join(root, 'b')
+            self.assertEqual(run(['compare', a, b, '--json'])[0], 0)
+            self.assertEqual(run(['compare', a, b, '--json', '--strict'])[0], 3)
+            with open(os.path.join(root, 'b', 'f.bmp'), 'wb') as handle:
+                handle.write(bottom_up_bmp(2, 2, [(10, 0, 0)] * 4))
+            self.assertEqual(run(['compare', a, b, '--json', '--strict'])[0], 0)
+            with open(os.path.join(root, 'a', 'extra.bmp'), 'wb') as handle:
+                handle.write(bottom_up_bmp(2, 2, [(10, 0, 0)] * 4))
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(run(['compare', a, b, '--json', '--strict'])[0], 3)
+
+    def test_nothing_in_common_is_an_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            for folder, name in (('a', 'x.bmp'), ('b', 'y.bmp')):
+                os.mkdir(os.path.join(root, folder))
+                with open(os.path.join(root, folder, name), 'wb') as handle:
+                    handle.write(bottom_up_bmp(1, 1, [(0, 0, 0)]))
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(run(['compare', os.path.join(root, 'a'), os.path.join(root, 'b')])[0], 2)
 
 
 if __name__ == '__main__':
