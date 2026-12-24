@@ -1,4 +1,4 @@
-# AnyPS5 morning test for the overnight cloud work of Dec 23-24 (branch claude/night-combined-9).
+# AnyPS5 morning test for the overnight cloud work of Dec 23-24 (branch claude/night-combined-10).
 # The branch is main 1ca5651a5d0 + draft PRs 291-293 (ordered count, switch off), 294, 295, 297, 298, 299 + 308, 300, 301 + 306,
 # 303, 304, 307, 309, 310 + 312, 311, 313 and 314 (314 replaces 296; all its switches are off by default),
 # plus the speed ports 315 (image table reuse), 316 (queue 0 builds pipelines ahead), 317 (submit trace text),
@@ -6,7 +6,8 @@
 # 320 (buffer pool keeps released buffers a little longer), 321 (fewer allocations while translating shaders)
 # 322 (cold empty indirect dispatches build their pipeline in the background, switch off by default)
 # 323 (the heap cache releases freed large blocks it kept past an age, switch off by default),
-# 324 (shader registration decode moved off game threads), 325 (texture fast revalidation) and 326 (mesh shaders on the bindless heap).
+# 324 (shader registration decode moved off game threads), 325 (texture fast revalidation), 326 (mesh shaders on the bindless heap),
+# 327 (store-pages variant built outside the GPU mutex) and 328 (split call table reuse, only with APS5_SPLIT_TABLE_CALLS).
 # Run it yourself in PowerShell on your desktop, from the folder that holds main-src and build-main:
 #   powershell -ExecutionPolicy Bypass -File run-night-tests.ps1 -GamesDir "D:\path\to\folder\with\extracted\games"
 # Memory guard: the game is closed when its private memory passes -PrivateLimitMiB (default 17500).
@@ -23,8 +24,8 @@ param(
     [string]$Root = (Get-Location).Path,
     [string]$GowTitleId = "PPSA08330",
     [string]$AstroTitleId = "PPSA21567",
-    [string]$Ref = "claude/night-combined-9",
-    [string]$Sha = "71e2a64ab4e9de16e2a8fac1103001dd2c2f19aa",
+    [string]$Ref = "claude/night-combined-10",
+    [string]$Sha = "e25da3eac47f14efb69bca4a34df3985e879fc17",
     [int]$Seconds = 420,
     [int]$AstroSeconds = 300,
     [int]$Rounds = 1,
