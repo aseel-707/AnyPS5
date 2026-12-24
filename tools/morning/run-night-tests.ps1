@@ -138,7 +138,7 @@ function Get-FreeCommitMiB {
 # (also at 10, 20 and 60 s), and closes the game early if it passes the memory guard.
 function Run-Game([string]$titleId, [int]$seconds, [string]$label, [hashtable]$extraEnv) {
     $dir = Join-Path $OutDir $label
-    if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+    if (Test-Path $dir) { Rename-Item -Path $dir -NewName ("{0}-old-{1}" -f $label, (Get-Date -Format "yyyyMMdd-HHmmss")) }
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $shots = Join-Path $dir "shots"
     New-Item -ItemType Directory -Force -Path $shots | Out-Null
@@ -238,6 +238,18 @@ function Add-LogLines($run) {
     }
 }
 
+# Keep the results of an earlier run: move its folder and summary aside, never delete them.
+$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+if (Test-Path $OutDir) {
+    $kept = "night-tests-$stamp"
+    Rename-Item -Path $OutDir -NewName $kept
+    Write-Host "Earlier results kept in: $(Join-Path $Root $kept)" -ForegroundColor Yellow
+}
+if (Test-Path $SummaryPath) {
+    $keptSummary = "night-tests-summary-$stamp.txt"
+    Rename-Item -Path $SummaryPath -NewName $keptSummary
+    Write-Host "Earlier summary kept as: $(Join-Path $Root $keptSummary)" -ForegroundColor Yellow
+}
 if (-not (Test-Path $GamesDir)) { Stop-Test "GamesDir not found: $GamesDir" }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 Add-Line "AnyPS5 night tests: $Ref"
