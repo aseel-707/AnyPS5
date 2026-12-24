@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -54,7 +55,7 @@ constexpr std::uint32_t TileDepth64KB = 0x18;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
 constexpr std::size_t PlaneBytes = 65536;
-constexpr std::size_t BlockBytes = 86 * PlaneBytes;
+constexpr std::size_t BlockBytes = 90 * PlaneBytes;
 constexpr std::uint32_t RowPasses = 15;
 
 alignas(256) constexpr std::array<std::uint32_t, 9> StoreRowCode{
@@ -209,6 +210,26 @@ void NewSurfaceCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness
         Require(AgcDriver::Graphics::StorageTexture::FindPending(Address(plane), PlaneBytes) != nullptr, what + ": the stored row is not pending in a storage image");
     }
     RequireCount(DepthFastClearHarness::Draw(device, shaders, Plane(plane, format), {}), RowPasses, what);
+}
+
+void EvictedStorageCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, const std::string& what) {
+    Fill(plane, VK_FORMAT_D32_SFLOAT);
+    StoreRow(device, plane, VK_FORMAT_D32_SFLOAT, 1);
+    AgcDriver::Graphics::StorageTexture::FlushPending(Address(plane), PlaneBytes, nullptr, "test");
+    device.WaitIdle();
+    static_cast<void>(AgcDriver::Graphics::ReleaseTextureCaches(~std::uint64_t{0}));
+    Require(AgcDriver::Graphics::StorageTexture::FindPending(Address(plane), PlaneBytes) == nullptr && AgcDriver::Graphics::StorageTexture::FindLive(Address(plane), PlaneBytes) == nullptr, what + ": a storage image still holds the stored row");
+    auto surface = Plane(plane, VK_FORMAT_D32_SFLOAT);
+    surface.swizzle = AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX);
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, surface, {}), RowPasses, what);
+}
+
+void MemoryStartCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, std::uint8_t* stencil, const std::string& what) {
+    Fill(plane, VK_FORMAT_D32_SFLOAT);
+    auto surface = Plane(plane, stencil != nullptr ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT);
+    if (stencil != nullptr) surface.stencil = Address(stencil);
+    surface.swizzle = AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX);
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, surface, {}), 0u, what);
 }
 
 void PendingChainCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane) {
@@ -536,6 +557,10 @@ int main() {
         static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(block.Plane(18)), PlaneBytes));
         RequireCount(DepthFastClearHarness::Draw(*device, shaders, stored, {.depthTest = false, .stencilTest = true, .stencil = writeTwo}), Covered, "a mirrored D32S8 depth surface writing stencil 2 after its stencil plane was stored through a read");
         RequireCount(DepthFastClearHarness::Draw(*device, shaders, stored, {.depthTest = false, .stencilTest = true, .stencil = equalTwo}), Covered, "a mirrored D32S8 depth surface whose stencil plane was stored through a read and drawn again, tested EQUAL to 2 on the next bind");
+
+        EvictedStorageCase(*device, shaders, block.Plane(86), "a new D32 depth surface over an R32F storage write that was flushed and left the storage cache");
+        MemoryStartCase(*device, shaders, block.Plane(87), nullptr, "a new D32 depth surface over depth only guest memory holds");
+        MemoryStartCase(*device, shaders, block.Plane(88), block.Plane(89), "a new D32S8 depth surface over depth only guest memory holds");
 
         if (!failures.empty()) {
             std::string text;
