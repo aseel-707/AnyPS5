@@ -105,6 +105,7 @@ public:
 
     void MarkReady() {
         AgcDriverTracePresent_nid_postfix(width, height);
+        AgcDriverCountPresent_nid_postfix();
         std::lock_guard lock(mutex);
         ready.push_back(Clock::now());
     }
@@ -1792,6 +1793,7 @@ struct Pass {
     std::size_t resetWorkers = 0;
     AgcDriver::RetiredOwners retired;
     AgcDriver::WorkCounters work;
+    std::uint64_t presentsBefore = 0;
     AgcDriver::DrawProfileTotals drawProfile;
 };
 
@@ -1803,7 +1805,7 @@ AgcDriver::WorkCounters workCounters() {
 
 AgcDriver::WorkCounters workSince(const AgcDriver::WorkCounters& start) {
     const auto now = workCounters();
-    return {now.draws - start.draws, now.dispatches - start.dispatches, now.stampedBatches - start.stampedBatches, now.stampedNanoseconds - start.stampedNanoseconds, start.batchStamps && now.batchStamps};
+    return {now.draws - start.draws, now.dispatches - start.dispatches, now.stampedBatches - start.stampedBatches, now.stampedNanoseconds - start.stampedNanoseconds, start.batchStamps && now.batchStamps, now.presents - start.presents};
 }
 
 std::string workJson(const AgcDriver::WorkCounters& work) {
@@ -1870,6 +1872,7 @@ int run(const Options& options) {
     const auto display = std::find_if(calls.begin(), calls.end(), [](const FrameCall& call) { return call.kind == FrameCallKind::DisplayBuffer && call.values.size() >= 4; });
     if (display != calls.end()) replay.frames.SetSize(static_cast<std::uint32_t>(display->values[2]), static_cast<std::uint32_t>(display->values[3]));
     const auto frameStart = std::find_if(calls.begin(), calls.end(), [](const FrameCall& call) { return call.kind == FrameCallKind::FrameStart; });
+    AgcDriverCountPresent_nid_postfix();
     for (auto call = calls.begin(); call != frameStart; ++call) replay.execute(*call);
     const auto journalStart = Clock::now();
     AgcDriverWaitForPipelineJournal_nid_postfix();
@@ -1916,6 +1919,7 @@ int run(const Options& options) {
         if (const auto failure = replay.frames.Failure()) std::rethrow_exception(failure);
         if (workStart.batchStamps && replay.unfinished == 0) AgcDriverWaitIdle_nid_postfix();
         measured.work = workSince(workStart);
+        measured.presentsBefore = workStart.presents;
         measured.drawProfile = drawProfileSince(drawStart);
         measured.frames = replay.frames.Times().size() - measured.firstFrame;
         measured.seconds = std::chrono::duration<double>(replay.endedAt - replay.startedAt).count();
@@ -1946,6 +1950,7 @@ int run(const Options& options) {
                       percentile(passMs, 0.5), static_cast<unsigned long long>(measured.paceTimeouts), static_cast<unsigned long long>(measured.synthesized), static_cast<unsigned long long>(measured.rewrittenBytes), static_cast<unsigned long long>(measured.rewrittenOwnedBytes), static_cast<unsigned long long>(measured.comparedBytes), static_cast<unsigned long long>(measured.flushedBytes), static_cast<unsigned long long>(measured.rangeBytes), measured.resetSeconds * 1000.0, measured.verifySeconds * 1000.0, measured.resetWorkers,
                       static_cast<unsigned long long>(measured.retired.color), static_cast<unsigned long long>(measured.retired.depthOwners), static_cast<unsigned long long>(measured.retired.depthSurfaces), static_cast<unsigned long long>(measured.retired.depthPlanes));
         passList += entry;
+        passList += ",\"presents_before\":" + std::to_string(measured.presentsBefore) + ",\"presents\":" + std::to_string(measured.work.presents);
         passList += workJson(measured.work);
         passList += drawProfileJson(measured.drawProfile);
         passList += '}';

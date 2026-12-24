@@ -37,6 +37,7 @@ struct WorkCounters {
     std::uint64_t stampedBatches = 0;
     std::uint64_t stampedNanoseconds = 0;
     bool batchStamps = false;
+    std::uint64_t presents = 0;
 };
 
 struct DrawProfileTotals {
@@ -72,6 +73,7 @@ extern "C" void AgcDriverUnlockVulkanLoader_nid_postfix();
 extern "C" void AgcDriverShutdown_nid_postfix();
 extern "C" void AgcDriverRequestScreenshot_nid_postfix();
 extern "C" void AgcDriverTracePresent_nid_postfix(std::uint32_t width, std::uint32_t height);
+extern "C" void AgcDriverCountPresent_nid_postfix();
 extern "C" void AgcDriverWaitForVideoOutReopen_nid_no_patch(std::uint32_t handle, std::uint64_t address, std::size_t bytes);
 extern "C" void AgcDriverSuspendPoint_nid_postfix();
 extern "C" int AgcDriverSetSubmitMode_nid_postfix(std::uint32_t mode);

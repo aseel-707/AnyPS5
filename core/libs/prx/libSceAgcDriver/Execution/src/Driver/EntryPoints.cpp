@@ -154,6 +154,10 @@ extern "C" void AgcDriverTracePresent_nid_postfix(std::uint32_t width, std::uint
     AgcDriver::DriverDetail::Driver::Get().TracePresent(width, height);
 }
 
+extern "C" void AgcDriverCountPresent_nid_postfix() {
+    AgcDriver::Graphics::Recorder::CountPresent();
+}
+
 extern "C" void AgcDriverRegisterShader_nid_postfix(const Shader* shader) try {
     AgcDriver::RegisterShader(shader);
 } catch (const ProcessShutdown&) {
@@ -269,7 +273,7 @@ extern "C" std::uint64_t AgcDriverDispatchesRejectedAhead_nid_postfix() {
 extern "C" void AgcDriverWorkCounters_nid_postfix(AgcDriver::WorkCounters* counters) {
     const auto packets = AgcDriver::PacketCounters::Sum();
     const auto [batches, nanoseconds] = AgcDriver::Graphics::Recorder::StampedBatches();
-    *counters = {packets.draws, packets.dispatches, batches, nanoseconds, AgcDriver::Graphics::Recorder::BatchStampsEnabled()};
+    *counters = {packets.draws, packets.dispatches, batches, nanoseconds, AgcDriver::Graphics::Recorder::BatchStampsEnabled(), AgcDriver::Graphics::Recorder::Presents()};
 }
 
 extern "C" void AgcDriverDrawProfileTotals_nid_no_patch(AgcDriver::DrawProfileTotals* totals) {

@@ -318,6 +318,7 @@ void testCaptureAndReplay(const std::filesystem::path& tool, bool pipelines) {
     };
     const auto single = replay("", capture / "replay output.json");
     check(single.find(",\"draws\":0,\"dispatches\":0,\"gpu_busy_ms\":null,\"timed_batches\":0}") != std::string::npos, "the replay without --gpu-time did not report the pass's work without a GPU time: " + single);
+    check(single.find("\"presents_before\":1,\"presents\":2,") != std::string::npos, "the replay did not count a present before its first frame and one for each of its two frames: " + single);
     if (pipelines) {
         check(std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr, "the pipeline cache switch was not inherited");
         const auto seedLog = readFile(capture / "replay output.json.log");
@@ -339,6 +340,7 @@ void testCaptureAndReplay(const std::filesystem::path& tool, bool pipelines) {
     std::size_t passes = 0;
     for (auto found = repeated.find("\"frames\":2,\"p50\""); found != std::string::npos; found = repeated.find("\"frames\":2,\"p50\"", found + 1)) ++passes;
     check(passes == 3, "the repeated replay did not replay both frames in each of three passes: " + repeated);
+    for (const auto before : {1, 3, 5}) check(repeated.find("\"presents_before\":" + std::to_string(before) + ",\"presents\":2,") != std::string::npos, "the repeated replay did not keep counting presents from " + std::to_string(before) + ": " + repeated);
     std::size_t timed = 0;
     for (auto found = repeated.find(",\"draws\":0,\"dispatches\":0,\"gpu_busy_ms\":"); found != std::string::npos; found = repeated.find(",\"draws\":0,\"dispatches\":0,\"gpu_busy_ms\":", found + 1)) ++timed;
     check(timed == 3 && repeated.find("\"gpu_busy_ms\":null") == std::string::npos, "the replay with --gpu-time did not report a GPU time for each of its three passes: " + repeated);
