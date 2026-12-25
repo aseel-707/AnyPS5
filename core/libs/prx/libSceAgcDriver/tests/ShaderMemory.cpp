@@ -14378,6 +14378,55 @@ void verifyBdaReadFallbackFunctions() {
     }
 }
 
+void verifyTwoLaneAdjacentBdaLoads() {
+    using namespace ShaderRecompiler;
+    const std::array<std::uint32_t, 3> capabilities{spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess};
+    const std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    alignas(256) static std::array<std::uint32_t, 32> output{};
+    const auto outputAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(output.data()));
+    const std::array<std::uint32_t, 8> userData{0x10000000u, 0u, 0u, 0u, static_cast<std::uint32_t>(outputAddress), static_cast<std::uint32_t>((outputAddress >> 32u) & 0xffffu), 128u, 0x01016facu};
+    const std::array<std::uint32_t, 17> code{
+        0xf4080200u, 0xfa000000u,
+        0xf4080300u, 0xfa000010u,
+        0xbf8cc07fu,
+        0x80080908u, 0x80080a08u, 0x80080b08u,
+        0x80080c08u, 0x80080d08u, 0x80080e08u, 0x80080f08u,
+        0x7e020208u,
+        0xe0700000u, 0x80010100u,
+        0xbf810000u,
+        0xbf810000u,
+    };
+    RecompileRequest request{};
+    request.shader = {ShaderStage::Compute, 0x51000u, code, 0, {}};
+    request.context.waveSize = 64;
+    request.context.userDataBaseRegister = 0;
+    request.context.userData = userData;
+    request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    request.target.vulkanVersion = 0x00401000u;
+    request.target.spirvVersion = 0x00010300u;
+    request.target.subgroupSize = 32;
+    request.target.bdaAbiVersion = BdaAbi::Version;
+    request.target.supportedCapabilities = capabilities;
+    request.target.supportedExtensions = extensions;
+    request.target.fragmentShaderBarycentricEnabled = false;
+    request.layout.pushConstantSizeBytes = 128;
+    request.useCache = false;
+    const auto spirv = Recompile(request).spirv;
+    std::map<std::uint32_t, std::string> names;
+    std::string function;
+    std::size_t spanCalls = 0;
+    for (std::size_t cursor = 5; cursor < spirv.size();) {
+        const auto length = spirv[cursor] >> 16u;
+        require(length != 0 && length <= spirv.size() - cursor, "two-lane adjacent BDA loads: truncated SPIR-V instruction");
+        const auto op = spirv[cursor] & 0xffffu;
+        if (op == spv::OpName) names[spirv[cursor + 1]] = reinterpret_cast<const char*>(&spirv[cursor + 2]);
+        if (op == spv::OpFunction) function = names[spirv[cursor + 2]];
+        if (op == spv::OpFunctionCall && function == "main" && names[spirv[cursor + 3]] == "read_bda_span_stop") ++spanCalls;
+        cursor += length;
+    }
+    require(spanCalls == 2u, "two-lane adjacent BDA loads: two wave-uniform s_load_dwordx4 instructions do not share two span reads");
+}
+
 void verifyBdaAnchors() {
     using namespace ShaderRecompiler;
     const std::array<std::uint32_t, 3> capabilities{spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess};
@@ -17930,6 +17979,7 @@ int main(int argc, char** argv) {
         verifyWaveUniformValues();
         verifyTwoLaneUniformValues();
         verifyBdaReadFallbackFunctions();
+        verifyTwoLaneAdjacentBdaLoads();
         verifyBdaAnchors();
         verifyFunctionLdsBound();
         verifyFunctionLdsUpdates();
