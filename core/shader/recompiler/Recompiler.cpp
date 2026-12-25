@@ -2333,7 +2333,7 @@ bool validateCompressedSIntExportsIfMemoized(SourceEntry& source, const Recompil
     return true;
 }
 
-std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source, const RecompileRequest& request, bool& cacheHit, ShaderPreparationContext* preparation = nullptr) {
+std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source, const RecompileRequest& request, bool& cacheHit, ShaderPreparationContext* preparation = nullptr, bool persistMapped = false) {
     validateCompressedSIntExports(source, request);
     if (source.nanSpeculated) MarkNanSpeculationApplied(request.shader.codeAddress);
     for (const auto& candidate : source.variants) {
@@ -2386,6 +2386,18 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
         persistCompiled = disk;
     }
     source.program.reset();
+    if (persistCompiled && persistMapped) {
+        std::shared_ptr<const CompiledVariant> mapped;
+        try {
+            mapped = ShaderDiskCache::Persist(diskKey, *variant);
+        } catch (const std::exception&) {
+            mapped = nullptr;
+        }
+        if (mapped != nullptr) {
+            variant = std::move(mapped);
+            persistCompiled = false;
+        }
+    }
     source.variants.push_back(variant);
     if (persistCompiled) {
         const auto weakSource = source.weak_from_this();
@@ -3347,7 +3359,8 @@ std::shared_ptr<const SourceHandle> PrepareShader(const RecompileRequest& reques
         handle->staticKey.push_back(HostSubgroupSize(request));
         bool cacheHit = false;
         std::lock_guard lock(handle->source->mutex);
-        handle->artifact = findOrCompileVariant(*handle->source, request, cacheHit, preparation);
+        static const bool mappedHandles = std::getenv("APS5_NO_MAPPED_PREPARED_SHADERS") == nullptr;
+        handle->artifact = findOrCompileVariant(*handle->source, request, cacheHit, preparation, mappedHandles);
         return handle;
     }); });
     trimResourcePlansOverBudget();
