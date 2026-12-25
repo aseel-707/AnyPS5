@@ -202,7 +202,7 @@ int APS5_VABI sceAudioOut2GetLoContextHandle(AudioOut2ContextHandle* ctx) {
 int APS5_VABI sceAudioOut2GetLoContextParam(AudioOut2ContextHandle ctx, AudioOut2ContextParam* param) {
     constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
     if (!param) return ErrorInvalidParam;
-    auto* context = AudioOut2FindContext(ctx);
+    const auto context = AudioOut2FindContext(ctx);
     if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     AudioOut2ContextParam local{};
     {

@@ -327,7 +327,7 @@ jobs:
     needs: eligibility
     if: ${{ needs.eligibility.outputs.relinker == 'true' && needs.eligibility.outputs.relinker-hosts != '[]' }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 20 || 15 }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 30 || 15 }}
     strategy:
       fail-fast: false
       matrix:
@@ -1081,6 +1081,10 @@ jobs:
         with:
           path: curl-configure-seed.cmake
           key: ${{ steps.curl-seed-cache.outputs.cache-primary-key }}
+      - name: Check Windows PRX __emutls_get_address imports
+        if: github.event_name != 'pull_request'
+        shell: cmd
+        run: python tools/check_emutls_imports.py build/core/libs/libs/unpatched
       - name: Build the video_out test executables excluded from the default build
         if: github.event_name != 'pull_request'
         shell: cmd
@@ -1304,7 +1308,7 @@ jobs:
       - name: Install the build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang ninja-build libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends clang ninja-build libx11-dev libxext-dev libxrandr-dev libudev-dev libasound2-dev libpulse-dev mesa-vulkan-drivers
           clang++ --version
       - name: Free disk space for the build
         run: |

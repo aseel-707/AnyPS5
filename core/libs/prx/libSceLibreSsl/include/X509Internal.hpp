@@ -4,6 +4,7 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 extern "C" {
 
@@ -35,5 +36,7 @@ std::size_t LibreSslEcPrivateKeyCopyDer_nid_no_patch(const EcKey* key, unsigned 
 bool LibreSslValidateX509AuxDer_nid_no_patch(const unsigned char* data, std::size_t length);
 
 }
+
+std::vector<unsigned char> LibreSslEncodePubkey_nid_no_patch(const LibreSslX509Pubkey* key);
 
 #endif

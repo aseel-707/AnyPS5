@@ -2169,11 +2169,7 @@ void* APS5_VABI __asan_reallocalign(void* ptr, std::size_t size, std::size_t ali
     const auto oldGeneration = GetState().GetAllocationGeneration(ptr);
     void* result = reallocalign_nid_postfix(ptr, size, alignment);
     if (result != nullptr) {
-        if (defaultHeap && size == 0 && result != ptr) {
-            GetState().RegisterAllocationPrepared(result, size, SafeUsableSize(result, size), prepared);
-        } else {
-            GetState().UpdateAllocationPrepared(ptr, oldGeneration, result, size, SafeUsableSize(result, size), prepared);
-        }
+        GetState().UpdateAllocationPrepared(ptr, oldGeneration, result, size, SafeUsableSize(result, size), prepared);
     } else if (size == 0 && !defaultHeap) {
         GetState().UnregisterAllocationIfGenerationPrepared(ptr, oldGeneration, prepared.poisonNode1);
     }

@@ -392,3 +392,7 @@ extern "C" void FreeTypeFreeLibraryObject_nid_no_patch(void* library, std::size_
 extern "C" bool FreeTypeIsLibraryObjectPoolAddress_nid_no_patch(const void* library) {
     return libraryObjectPool.Contains(library);
 }
+
+extern "C" void FreeTypeSyncSize_nid_no_patch(FreeType::GuestFaceRec* face) {
+    if (auto* owner = FreeType::FaceOf(face)) FreeType::SyncSize(*owner);
+}
