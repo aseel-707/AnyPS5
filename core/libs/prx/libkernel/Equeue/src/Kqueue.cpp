@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel/Equeue/include/EdgeWatch.hpp"
 #include "prx/libc/include/General.hpp"
@@ -8,6 +9,7 @@
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/HostStreams.hpp"
 #include "prx/libkernel/File/include/RandomDevice.hpp"
+#include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
@@ -43,6 +45,7 @@ constexpr int GUEST_EPERM = 1;
 constexpr int GUEST_ENOENT = 2;
 constexpr int GUEST_EBADF = 9;
 constexpr int GUEST_EFAULT = 14;
+constexpr int GUEST_EEXIST = 17;
 constexpr int GUEST_ENODEV = 19;
 constexpr int GUEST_EINVAL = 22;
 constexpr int GUEST_ENFILE = 23;
@@ -67,6 +70,7 @@ constexpr std::uint32_t NOTE_FFOR = 0x80000000;
 constexpr std::uint32_t NOTE_FFCOPY = 0xc0000000;
 constexpr std::uint32_t NOTE_TRIGGER = 0x01000000;
 constexpr std::uint32_t NOTE_LOWAT = 0x0001;
+constexpr std::uint32_t NOTE_FILE_POLL = 0x0002;
 constexpr std::uint32_t NOTE_SECONDS = 0x0001;
 constexpr std::uint32_t NOTE_MSECONDS = 0x0002;
 constexpr std::uint32_t NOTE_USECONDS = 0x0004;
@@ -329,6 +333,11 @@ bool LowWaterAlwaysMet(const KernelEvent& change) {
     return (change.fflags & NOTE_LOWAT) != 0 && change.data < 1 && GuestSockets::IsOpen(static_cast<int>(change.ident));
 }
 
+int AddKnote(const KernelEqueueRef& queue, KernelEqueueEvent& event, const KernelEvent& change) {
+    event.enabled = (change.flags & EV_DISABLE) == 0;
+    return GuestErrno(queue->AddEvent(event, true));
+}
+
 int AddStandardInputKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
     KernelEqueueEvent event{};
     event.event = change;
@@ -337,7 +346,7 @@ int AddStandardInputKnote(const KernelEqueueRef& queue, KernelEvent& change, std
     event.event.data = 0;
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 bool PollEdge(KernelEqueueEvent* e) {
@@ -457,12 +466,27 @@ int AddKqueueKnote(const KernelEqueueRef& queue, const KernelEqueueRef& watched,
     }
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
+}
+
+bool PollsFile(const KernelEvent& change) {
+    return change.filter == EVFILT_READ && (change.fflags & NOTE_FILE_POLL) != 0;
+}
+
+int AddFileKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
+    if ((flags & EV_CLEAR) != 0) {
+        NotImplemented_nid_no_patch(change.filter == EVFILT_READ ? "kevent: EV_CLEAR EVFILT_READ on a regular file" : "kevent: EV_CLEAR EVFILT_WRITE on a regular file");
+    }
+    auto event = EqueueFileEvent(static_cast<int>(change.ident), change.filter, flags, change.udata);
+    event.lowWaterAlwaysMet = PollsFile(change);
+    change.fflags = 0;
+    change.data = 0;
+    return AddKnote(queue, event, change);
 }
 
 int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
     const int descriptor = static_cast<int>(change.ident);
-    if (IsKsemDescriptor(descriptor)) {
+    if (IsKsemDescriptor(descriptor) || File::IsSharedMemoryDescriptor_nid_no_patch(descriptor)) {
         change.fflags = 0;
         change.data = 0;
         return GUEST_EINVAL;
@@ -487,7 +511,10 @@ int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::u
     bool writable = false;
     const bool pipe = !socket && (change.filter == EVFILT_READ ? GuestSockets::PipeReadState(descriptor, &data, &eof) : GuestSockets::PipeWriteState(descriptor, &data, &eof, &writable));
     if (!socket && !pipe) {
-        NotImplemented_nid_no_patch(change.filter == EVFILT_READ ? "kevent: EVFILT_READ on a descriptor that is neither a socket nor the read end of a pipe" : "kevent: EVFILT_WRITE on a descriptor that is neither a socket nor the write end of a pipe");
+        if (EqueueRegularFile(descriptor) && !IsJitSharedMemory(descriptor)) {
+            return AddFileKnote(queue, change, flags);
+        }
+        NotImplemented_nid_no_patch(change.filter == EVFILT_READ ? "kevent: EVFILT_READ on a descriptor that is neither a socket, the read end of a pipe nor a regular file" : "kevent: EVFILT_WRITE on a descriptor that is neither a socket, the write end of a pipe nor a regular file");
     }
     if (pipe && change.filter == EVFILT_WRITE && eof) {
         return GUEST_EPIPE;
@@ -504,7 +531,7 @@ int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::u
     }
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 int AddTimerKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
@@ -533,7 +560,7 @@ int AddTimerKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16
     event.event.data = 0;
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 int AddFsKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
@@ -544,7 +571,7 @@ int AddFsKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t 
     event.event.data = 0;
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 bool DefinedProcessChange(const KernelEqueueRef& queue, const KernelEvent& change) {
@@ -565,7 +592,7 @@ int AddProcessKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint
     event.event.data = 0;
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 int AddSignalKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
@@ -576,7 +603,7 @@ int AddSignalKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint1
     event.event.data = 0;
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 int AddUserKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
@@ -590,7 +617,7 @@ int AddUserKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_
     };
     change.fflags = 0;
     change.data = 0;
-    return GuestErrno(queue->AddEvent(event));
+    return AddKnote(queue, event, change);
 }
 
 void TouchUserKnote(KernelEqueueEvent& event, KernelEvent& change) {
@@ -694,7 +721,7 @@ int ModifyKnote(const KernelEqueueRef& queue, KernelEvent& change, bool setDefau
         }
         if (descriptor) {
             event.lowWater = lowWater;
-            event.lowWaterAlwaysMet = alwaysMet;
+            event.lowWaterAlwaysMet = event.filter.repoll ? PollsFile(change) : alwaysMet;
         }
         if ((change.flags & EV_ENABLE) != 0) {
             event.enabled = true;
@@ -770,7 +797,8 @@ int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& ch
             return error;
         }
     }
-    if (!queue->HasEvent(change.ident, change.filter)) {
+    const KernelEvent requested = change;
+    while (!queue->HasEvent(change.ident, change.filter)) {
         if ((change.flags & EV_ADD) == 0) {
             return GUEST_ENOENT;
         }
@@ -790,14 +818,14 @@ int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& ch
             const std::uint32_t notes = change.fflags;
             change.fflags = 0;
             change.data = 0;
-            error = AddVnodeEvent(queue, static_cast<int>(change.ident), notes, flags, change.udata);
+            error = AddVnodeEvent(queue, static_cast<int>(change.ident), notes, flags, change.udata, (change.flags & EV_DISABLE) == 0);
         } else {
             error = AddDescriptorKnote(queue, change, flags);
         }
-        if (error == 0 && (change.flags & EV_DISABLE) != 0) {
-            queue->EditEvent(change.ident, change.filter, [](KernelEqueueEvent& event) { event.enabled = false; });
+        if (error != GUEST_EEXIST) {
+            return error;
         }
-        return error;
+        change = requested;
     }
     if ((change.flags & EV_DELETE) != 0) {
         return GuestErrno(queue->DeleteEvent(change.ident, change.filter));

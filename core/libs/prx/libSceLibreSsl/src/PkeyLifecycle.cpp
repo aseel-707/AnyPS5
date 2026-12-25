@@ -49,6 +49,10 @@ constexpr int ReasonExpectingAnEcKey = 142;
 const int RsaMethod = PkeyRsa;
 const int EcMethod = PkeyEc;
 
+bool IsLocalEcKey(const Pkey& pkey) {
+    return pkey.type == PkeyEc && !pkey.ameth;
+}
+
 struct Asn1Method {
     int pkeyId;
     int pkeyBaseId;
@@ -82,14 +86,14 @@ Asn1Method ReadAsn1Method(const void* method, const char* function) {
 
 void FreeKey(Pkey& pkey) {
     if (pkey.engine) NotImplemented_nid_no_patch("EVP_PKEY_free_it of a key with an ENGINE");
-    if (pkey.ameth == &RsaMethod) {
+    if (pkey.ameth == &RsaMethod || (pkey.type == PkeyRsa && !pkey.ameth)) {
         auto* rsa = static_cast<LibreSslRsa*>(pkey.key);
         pkey.key = nullptr;
-        RSA_free_nid_postfix(rsa);
-    } else if (pkey.ameth == &EcMethod) {
+        if (rsa) RSA_free_nid_postfix(rsa);
+    } else if (pkey.ameth == &EcMethod || IsLocalEcKey(pkey)) {
         auto* ec = static_cast<EcKey*>(pkey.key);
         pkey.key = nullptr;
-        EC_KEY_free_nid_postfix(ec);
+        if (ec) EC_KEY_free_nid_postfix(ec);
     } else if (pkey.ameth) {
         NotImplemented_nid_no_patch("EVP_PKEY_free_it of a key with an unknown algorithm method");
     }
@@ -119,10 +123,11 @@ void APS5_VABI EVP_PKEY_free_nid_postfix(void* value) {
     auto* pkey = static_cast<Pkey*>(value);
     auto references = std::atomic_ref<int>(pkey->references);
     if (references.fetch_sub(1, std::memory_order_acq_rel) - 1 > 0) return;
-    const bool knownKey = pkey->ameth == &RsaMethod || pkey->ameth == &EcMethod;
-    if ((!knownKey && (pkey->ameth || pkey->key)) || pkey->engine || pkey->attributes) {
+    const bool knownMethod = pkey->ameth == &RsaMethod || pkey->ameth == &EcMethod || IsLocalEcKey(*pkey) ||
+        (pkey->ameth == nullptr && ((pkey->type == 0 && !pkey->key) || pkey->type == PkeyRsa));
+    if (!knownMethod || pkey->engine || pkey->attributes) {
         references.fetch_add(1, std::memory_order_relaxed);
-        NotImplemented_nid_no_patch("EVP_PKEY_free of a key that holds non-RSA algorithm data, an engine or attributes");
+        NotImplemented_nid_no_patch("EVP_PKEY_free of a key that holds non-RSA/EC algorithm data, an engine or attributes");
     }
     FreeKey(*pkey);
     free_nid_postfix(pkey);
