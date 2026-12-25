@@ -5235,7 +5235,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     }
     if (!created) surface->NoteHtileClear(htileCleared);
     if (mirrorable(target)) surface->SyncFromMemory(mirrorResource(target), false, created && (clearAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0);
-    if (startsFromMemory && mirrorable(target)) surface->LoadFromMemory(mirrorResource(target));
+    if (startsFromMemory && mirrorable(target) && context.detiler != nullptr && !GuestMemory::CommittedRanges(target.address, static_cast<std::size_t>(surface->MirrorBytes()), true).empty()) surface->LoadFromMemory(mirrorResource(target));
     if (surface->StencilMirrorable()) surface->SyncStencilFromMemory(stencilResource(target));
     surface->TakeStencilStorage();
     surface->ApplyFastClear();
