@@ -401,9 +401,11 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     const bool waveOperations = state.laneCount != 1u || state.requirements.subgroupBallot || state.requirements.subgroupShuffle;
     const bool barrierCompute = !state.bdaStopsInvocations && program.Resources().stage == IrShaderStage::Compute;
     state.bdaFaultMasksWrites = faults && (barrierCompute || (state.bdaStopsInvocations && (waveOperations || state.spannedWave) && program.Resources().stage != IrShaderStage::Pixel));
-    if (program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr && !state.spannedWave) {
+    if ((program.Resources().stage == IrShaderStage::Compute || program.Resources().stage == IrShaderStage::Mesh) && workgroup != nullptr && !state.spannedWave) {
         const auto threads = std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u);
-        state.endedWavesStay = threads > program.WaveSize() && EndedWavesMayStay(program);
+        static const bool meshEndedWavesLeave = std::getenv("APS5_NO_MESH_ENDED_WAVES") != nullptr;
+        const bool keep = program.Resources().stage == IrShaderStage::Compute || !meshEndedWavesLeave;
+        state.endedWavesStay = keep && threads > program.WaveSize() && EndedWavesMayStay(program);
     }
     if (state.endedWavesStay) {
         state.endedWaveVariable = state.module.DefineInitializedGlobalVariable(TypePointer(state, spv::StorageClassPrivate, TypeBool(state)), spv::StorageClassPrivate, ConstantBool(state, false));
