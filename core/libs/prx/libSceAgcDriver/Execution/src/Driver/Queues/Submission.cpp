@@ -523,7 +523,12 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
         }
         const auto after = segment.start + expanded.commands.size();
         std::erase_if(submission.heldAtSubmit, [&](std::size_t cursor) { return cursor >= after && awaitsAny(submission.commands, cursor, written); });
-        for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written); });
+        for (auto& [queue, other] : workers) {
+            for (auto& later : other.pending) {
+                if (queue != submission.queue && later.received <= submission.received) continue;
+                std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written); });
+            }
+        }
     }
     if (QueueCensusEnabled()) {
         noteCensusCommands(submission);

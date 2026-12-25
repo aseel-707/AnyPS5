@@ -488,6 +488,11 @@ void testLabelHeldAtSubmission() {
     AgcDriverWaitIdle_nid_postfix();
 }
 
+std::array<std::uint32_t, 4> indirectBuffer(const std::uint32_t* target, std::uint32_t words) {
+    const auto address = reinterpret_cast<std::uintptr_t>(target);
+    return {0xc0023f00u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(static_cast<std::uint64_t>(address) >> 32u), words};
+}
+
 void testLabelHeldWhileAnotherQueueResetsIt() {
     alignas(64) static volatile std::uint32_t resetGate = 0, waitGate = 0, label = 1, reset = 0, waiting = 0, done = 0;
     submit(0, commands(waitEqual(&resetGate, 1), writeData(&label, 0), writeData(&reset, 1)));
@@ -499,6 +504,42 @@ void testLabelHeldWhileAnotherQueueResetsIt() {
     waitFor(&waiting, 1, "consumer never reached its label wait");
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     check(done == 0, "a wait passed on the value another queue's earlier submission was still going to reset");
+    submit(0, commands(writeData(&label, 1)));
+    waitFor(&done, 1, "consumer did not resume after the label's new store");
+    AgcDriverWaitIdle_nid_postfix();
+}
+
+void testEarlierLabelHeldWhileAnotherQueueResetsItInIndirectBuffer() {
+    alignas(64) static volatile std::uint32_t resetGate = 0, waitGate = 0, label = 1, reset = 0, done = 0;
+    alignas(64) static std::array<std::uint32_t, 5> indirect{0xffff1000u, 0xffff1000u, 0xffff1000u, 0xffff1000u, 0xffff1000u};
+    submit(0x20, commands(waitEqual(&waitGate, 1)));
+    submit(0x20, commands(waitEqual(&label, 1), writeData(&done, 1)));
+    submit(0, commands(waitEqual(&resetGate, 1), indirectBuffer(indirect.data(), static_cast<std::uint32_t>(indirect.size())), writeData(&reset, 1)));
+    indirect = writeData(&label, 0);
+    std::atomic_thread_fence(std::memory_order_release);
+    resetGate = 1;
+    waitFor(&reset, 1, "queue 0 never ran the re-read indirect buffer");
+    waitFor(&label, 0, "the indirect buffer's label reset never landed");
+    waitGate = 1;
+    check(waitFor(&done, 1, "an earlier wait on another queue did not pass on the label held at its submission") < std::chrono::milliseconds(500), "an earlier wait on another queue did not pass immediately");
+    AgcDriverWaitIdle_nid_postfix();
+}
+
+void testLabelHeldWhileAnotherQueueResetsItInIndirectBuffer() {
+    alignas(64) static volatile std::uint32_t resetGate = 0, waitGate = 0, label = 1, reset = 0, waiting = 0, done = 0;
+    alignas(64) static std::array<std::uint32_t, 5> indirect{0xffff1000u, 0xffff1000u, 0xffff1000u, 0xffff1000u, 0xffff1000u};
+    submit(0x20, commands(waitEqual(&waitGate, 1)));
+    submit(0, commands(waitEqual(&resetGate, 1), indirectBuffer(indirect.data(), static_cast<std::uint32_t>(indirect.size())), writeData(&reset, 1)));
+    submit(0x20, commands(writeData(&waiting, 1), waitEqual(&label, 1), writeData(&done, 1)));
+    indirect = writeData(&label, 0);
+    std::atomic_thread_fence(std::memory_order_release);
+    resetGate = 1;
+    waitFor(&reset, 1, "queue 0 never ran the re-read indirect buffer");
+    waitFor(&label, 0, "the indirect buffer's label reset never landed");
+    waitGate = 1;
+    waitFor(&waiting, 1, "consumer never reached its label wait");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    check(done == 0, "a later wait on another queue passed on the value a re-read indirect buffer reset");
     submit(0, commands(writeData(&label, 1)));
     waitFor(&done, 1, "consumer did not resume after the label's new store");
     AgcDriverWaitIdle_nid_postfix();
@@ -1434,6 +1475,8 @@ int main(int argc, char** argv) {
         testEndOfPipeLabelsWithoutWork();
         testLabelHeldAtSubmission();
         testLabelHeldWhileAnotherQueueResetsIt();
+        testEarlierLabelHeldWhileAnotherQueueResetsItInIndirectBuffer();
+        testLabelHeldWhileAnotherQueueResetsItInIndirectBuffer();
         testLabelTakenAndResetInOneSubmission();
         testLabelTakenAndResetByEarlierSubmission();
         testLabelTakesRetire();
