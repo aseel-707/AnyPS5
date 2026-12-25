@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetTransfer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GpuColorTransfer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/VertexOobTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexPlanScratch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
@@ -3936,6 +3937,12 @@ bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<c
     return true;
 }
 
+void traceVertexOobDraw(const std::shared_ptr<Pipeline>& pipeline, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const DrawInputs& inputs) {
+    if (!VertexOobTrace::Enabled()) return;
+    VertexOobTrace::Draw(pipeline, !draw.indirect && !inputs.indexInputBehindGpuWrite && !state.stages.mesh, inputs.maxIndex, draw.firstInstance, draw.instanceCount,
+        [&]() -> const auto& { return shaders.front().program->vertexAttributes; }, [](const char* line) { std::fputs(line, stderr); });
+}
+
 void recordDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawOutcome& outcome, DrawTimer& timer, double& ownWaitedMs, const DrawTraceContext* trace = nullptr) {
     std::uint32_t subdraw = 0;
     auto* recorder = record.recorder;
@@ -4234,6 +4241,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     }
     if (args != nullptr) CountIndirectDraw(record.indirect->path, record.indirect->readMs, rewritten);
     auto checkRecords = indirectRecordCheck(record.indirect);
+    traceVertexOobDraw(record.pipeline, state, draw, shaders, inputs);
     APS5_LOG_CHARS_OUT_DEBUG("Draw recorded");
     std::function<void(CommandState&)> storeProxies;
     const bool collapses = record.anchor != nullptr && record.anchor->collapse;
@@ -5946,6 +5954,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     }
     if (args != nullptr) CountIndirectDraw(indirect.path, indirect.readMs, rewritten);
     auto checkRecords = indirectRecordCheck(args != nullptr ? &indirect : nullptr);
+    traceVertexOobDraw(pipeline, state, draw, shaders, inputs);
     APS5_LOG_CHARS_OUT_DEBUG("Draw recorded");
     if (recorded) recorder->EndPassSamples();
     EndRenderPass(context, commands);
