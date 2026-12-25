@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -96,12 +97,28 @@ private:
 FlexibleAccountingGuard FlexibleAccountingLock();
 void ReleaseFlexibleMappingRangeLocked(const FlexibleAccountingGuard& lock, std::uintptr_t address, size_t len);
 void ReleaseFlexibleMappingRange(std::uintptr_t address, size_t len);
+class PreparedRangeNameDrop {
+public:
+    PreparedRangeNameDrop(std::uintptr_t address, size_t len);
+    ~PreparedRangeNameDrop() noexcept;
+    PreparedRangeNameDrop(const PreparedRangeNameDrop&) = delete;
+    PreparedRangeNameDrop& operator=(const PreparedRangeNameDrop&) = delete;
+    void Commit() noexcept;
+private:
+    struct SplitNode;
+    std::uintptr_t start;
+    std::uintptr_t end;
+    std::unique_ptr<SplitNode> split;
+};
 int DoMapShared(void** addr, size_t len, int prot, HostSharedMemory object);
-int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart = true);
-int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart = true);
+enum class PoolCommitment { None, Commit, Decommit };
+int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart = true, PoolCommitment commitment = PoolCommitment::None);
+int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart = true, PoolCommitment commitment = PoolCommitment::None);
 int DoMunmap(void* addr, size_t len);
 bool DoMunmapIfSerial(void* addr, size_t len, std::uint64_t mappingSerial, std::vector<std::pair<std::uintptr_t, std::size_t>>* unmappedPieces = nullptr);
 int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment, bool* refinedReservation = nullptr, MapReceipt* receipt = nullptr);
+bool GuestPoolCommit(std::uintptr_t addr);
+std::size_t PoolCommittedBytes();
 bool GuestProtection(uintptr_t addr, int* prot);
 bool GuestReservation(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t* end);
 bool GuestRangeMapped(std::uintptr_t start, std::uintptr_t end);

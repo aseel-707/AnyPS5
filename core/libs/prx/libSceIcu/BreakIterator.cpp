@@ -1122,6 +1122,11 @@ std::int32_t APS5_VABI ubrk_countAvailable() {
 }
 
 const char* APS5_VABI ubrk_getAvailable(std::int32_t index) {
+    const auto count = Icu::BreakIteratorBackend::CountAvailable();
+    if (index < 0 || index == count) {
+        if (count > 0) GuestFault_nid_no_patch(__func__);
+        return nullptr;
+    }
     return Icu::BreakIteratorBackend::GetAvailable(index);
 }
 

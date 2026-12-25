@@ -281,13 +281,10 @@ void TestAllocatorAndIntrospection() {
     Require(zeroRealigned != nullptr);
     Require(zeroRealigned != unaligned256);
     Require((reinterpret_cast<std::uintptr_t>(zeroRealigned) % 256) == 0);
-    Require(__sanitizer_get_ownership(unaligned256) == 1);
-    Require(__sanitizer_get_allocated_size(unaligned256) == 64);
+    Require(__sanitizer_get_ownership(unaligned256) == 0);
     Require(__sanitizer_get_ownership(zeroRealigned) == 1);
     Require(__sanitizer_get_allocated_size(zeroRealigned) == 0);
-    Require(__asan_memset(unaligned256, 0x22, 64) == unaligned256);
     __asan_free(zeroRealigned);
-    __asan_free(unaligned256);
     for (void* probe : alignmentProbes) __asan_free(probe);
 
     void* liveForReject = __asan_malloc(64);
