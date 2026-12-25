@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 #ifndef _WIN32
 #include <sys/mman.h>
@@ -15,6 +16,17 @@ namespace {
 
 void Require(bool value) {
     if (!value) std::abort();
+}
+
+template <typename Callable>
+bool Faults(Callable&& callable, const char* function) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 } // namespace
@@ -41,6 +53,9 @@ int main() {
     Require(errno == sentinelErrno);
 
     param[0] = 0x00;
+    errno = 71;
+    Require(Faults([] { sceNpTextToSpeechInitialize(reinterpret_cast<const void*>(std::uintptr_t{0x10})); }, "sceNpTextToSpeechInitialize"));
+    Require(errno == 71);
     for (int call = 0; call < 2; ++call) {
         Require(sceNpTextToSpeechCreateContext() == notInitialized);
         Require(sceNpTextToSpeechDestroyContext() == notInitialized);
@@ -55,7 +70,7 @@ int main() {
     }
 
     errno = sentinelErrno;
-    Require(sceNpTextToSpeechInitialize(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10u))) == invalidArgument);
+    Require(Faults([&] { sceNpTextToSpeechInitialize(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10u))); }, "sceNpTextToSpeechInitialize"));
     Require(errno == sentinelErrno);
     Require(sceNpTextToSpeechTerminate() == notInitialized);
 
@@ -69,13 +84,13 @@ int main() {
     Require(mprotect(base + pageSize, pageSize, PROT_NONE) == 0);
 
     errno = sentinelErrno;
-    Require(sceNpTextToSpeechInitialize(base + pageSize) == invalidArgument);
+    Require(Faults([&] { sceNpTextToSpeechInitialize(base + pageSize); }, "sceNpTextToSpeechInitialize"));
     Require(errno == sentinelErrno);
 
     base[pageSize - 2] = 0x00;
     base[pageSize - 1] = 0x00;
     errno = sentinelErrno;
-    Require(sceNpTextToSpeechInitialize(base + pageSize - 2) == invalidArgument);
+    Require(Faults([&] { sceNpTextToSpeechInitialize(base + pageSize - 2); }, "sceNpTextToSpeechInitialize"));
     Require(errno == sentinelErrno);
 
     Require(munmap(mapping, pageSize * 2) == 0);
@@ -101,7 +116,7 @@ int main() {
     Require(errno == sentinelErrno);
 
     errno = sentinelErrno;
-    Require(sceNpTextToSpeechInitialize(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10u))) == invalidArgument);
+    Require(Faults([&] { sceNpTextToSpeechInitialize(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10u))); }, "sceNpTextToSpeechInitialize"));
     Require(errno == sentinelErrno);
 
     Require(sceNpTextToSpeechInitialize(param) == alreadyInitialized);

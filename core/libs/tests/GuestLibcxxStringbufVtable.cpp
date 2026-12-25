@@ -3,6 +3,7 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/LibcxxStringbufSet.hpp"
 #include "prx/libc/include/LibcxxStringbufVtable.hpp"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>

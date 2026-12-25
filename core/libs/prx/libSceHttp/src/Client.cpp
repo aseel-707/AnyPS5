@@ -10,6 +10,7 @@
 #include <unistd.h>
 #endif
 
+#include "common/DnsOverride.hpp"
 #include "prx/libSceHttp/include/Client.hpp"
 #include "prx/libSceHttp/src/ClientParsing.hpp"
 #include "prx/libc/include/General.hpp"
@@ -243,7 +244,7 @@ public:
         addrinfo hint{};
         hint.ai_socktype = SOCK_STREAM;
         addrinfo* raw = nullptr;
-        if (getaddrinfo(url.host.c_str(), url.port.c_str(), &hint, &raw) != 0) throw HttpFailure("HTTP name resolution failed");
+        if (getaddrinfo(DnsOverride::LookupNode(url.host).c_str(), url.port.c_str(), &hint, &raw) != 0) throw HttpFailure("HTTP name resolution failed");
         const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(raw, freeaddrinfo);
         for (auto* address = raw; address != nullptr; address = address->ai_next) {
             socket = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
@@ -319,6 +320,19 @@ public:
             if (pending.size() > MaxLineBytes + (pending.ends_with('\r') ? 1 : 0)) throw HttpFailure("HTTP line exceeds limit");
             if (!Receive()) throw HttpFailure("truncated HTTP headers");
         }
+    }
+
+    std::string FieldLine(std::size_t limit, const char* excess) {
+        auto line = Line();
+        if (line.size() + 2 > limit) throw HttpFailure(excess);
+        while (!line.empty()) {
+            if (pending.empty() && !Receive()) throw HttpFailure("truncated HTTP headers");
+            if (pending.front() != ' ' && pending.front() != '\t') break;
+            line += ' ';
+            line += Trim(Line());
+            if (line.size() + 2 > limit) throw HttpFailure(excess);
+        }
+        return line;
     }
 
     void Append(std::vector<std::uint8_t>& body, std::uint64_t size, std::uint64_t maxSize) {
@@ -462,8 +476,7 @@ struct HttpClientState : Aps5HttpClient {
                 const auto responseTime = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
                 headers.clear();
                 for (;;) {
-                    const auto field = connection.Line();
-                    if (field.size() + 2 > MaxHeaderBytes - headerBytes) throw HttpFailure("HTTP headers exceed limit");
+                    const auto field = connection.FieldLine(MaxHeaderBytes - headerBytes, "HTTP headers exceed limit");
                     headerBytes += field.size() + 2;
                     if (field.empty()) break;
                     auto [name, value] = Field(field);
@@ -517,8 +530,7 @@ struct HttpClientState : Aps5HttpClient {
                     if (count == 0) {
                         std::size_t trailerBytes = 0;
                         for (;;) {
-                            const auto field = connection.Line();
-                            if (field.size() + 2 > MaxTrailerBytes - trailerBytes) throw HttpFailure("HTTP trailers exceed limit");
+                            const auto field = connection.FieldLine(MaxTrailerBytes - trailerBytes, "HTTP trailers exceed limit");
                             trailerBytes += field.size() + 2;
                             if (field.empty()) break;
                             auto [name, value] = Field(field);

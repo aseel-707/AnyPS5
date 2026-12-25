@@ -1,3 +1,4 @@
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include <cstdio>
 
 void CheckIcuCalendar();
@@ -21,6 +22,7 @@ void CheckIcuStringSearch();
 void CheckIcuUText();
 
 int main() {
+    ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     CheckIcuCalendar();
     CheckIcuCollator();
     CheckIcuDataMemory();

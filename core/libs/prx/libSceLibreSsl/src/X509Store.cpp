@@ -85,27 +85,39 @@ const LibreSslX509CertInfo& ObjectCertificateInfo(const LibreSslX509Object* obje
     return *info;
 }
 
-const LibreSslX509Name& ObjectSubject(const LibreSslX509Object* object, const char* function) {
-    const auto* name = static_cast<const LibreSslX509Name*>(ObjectCertificateInfo(object, function).subject);
-    if (!name) throw std::invalid_argument(std::string(function) + ": null object subject name");
+const LibreSslX509Crl& ObjectCrl(const LibreSslX509Object* object, const char* function) {
+    if (!object) throw std::invalid_argument(std::string(function) + ": null store object");
+    const auto* crl = static_cast<const LibreSslX509Crl*>(object->data);
+    if (!crl) throw std::invalid_argument(std::string(function) + ": null object CRL");
+    return *crl;
+}
+
+const LibreSslX509Name& ObjectName(const LibreSslX509Object* object, const char* function) {
+    const bool revocationList = object->type == LibreSslX509LookupCrl;
+    const char* role = revocationList ? "issuer" : "subject";
+    const auto* name = static_cast<const LibreSslX509Name*>(
+        revocationList ? ObjectCrl(object, function).crl->issuer : ObjectCertificateInfo(object, function).subject);
+    if (!name) throw std::invalid_argument(std::string(function) + ": null object " + role + " name");
     if (name->canonEnclen < 0)
         throw std::invalid_argument(std::string(function) + ": negative canonical encoding length");
     if (!name->canonEnc && name->canonEnclen != 0)
-        throw std::invalid_argument(std::string(function) + ": subject name without a canonical encoding");
+        throw std::invalid_argument(std::string(function) + ": " + role + " name without a canonical encoding");
     return *name;
 }
 
 int CompareObjectsImpl(const LibreSslX509Object* first, const LibreSslX509Object* second, const char* function) {
     if (first->type != second->type) return first->type < second->type ? -1 : 1;
     if (first->type == LibreSslX509LookupCrl) {
-        return LibreSslX509CrlCompare_nid_no_patch(
-            static_cast<const LibreSslX509Crl*>(first->data),
-            static_cast<const LibreSslX509Crl*>(second->data));
-    }
-    if (first->type != LibreSslX509LookupX509)
+        const LibreSslX509Crl& firstCrl = ObjectCrl(first, function);
+        const LibreSslX509Crl& secondCrl = ObjectCrl(second, function);
+        const bool firstHasInfo = firstCrl.crl != nullptr;
+        const bool secondHasInfo = secondCrl.crl != nullptr;
+        if (firstHasInfo != secondHasInfo) return firstHasInfo ? 1 : -1;
+        if (!firstHasInfo) return LibreSslX509CrlCompare_nid_no_patch(&firstCrl, &secondCrl);
+    } else if (first->type != LibreSslX509LookupX509)
         throw std::invalid_argument(std::string(function) + ": unsupported object type");
-    const auto& firstSubject = ObjectSubject(first, function);
-    const auto& secondSubject = ObjectSubject(second, function);
+    const auto& firstSubject = ObjectName(first, function);
+    const auto& secondSubject = ObjectName(second, function);
     if (firstSubject.canonEnclen != secondSubject.canonEnclen)
         return firstSubject.canonEnclen < secondSubject.canonEnclen ? -1 : 1;
     if (firstSubject.canonEnclen == 0) return 0;
@@ -114,9 +126,11 @@ int CompareObjectsImpl(const LibreSslX509Object* first, const LibreSslX509Object
 
 bool SameCertificate(const LibreSslX509Object* first, const LibreSslX509Object* second, const char* function) {
     if (first->type == LibreSslX509LookupCrl) {
-        return LibreSslX509CrlSame_nid_no_patch(
-            static_cast<const LibreSslX509Crl*>(first->data),
-            static_cast<const LibreSslX509Crl*>(second->data));
+        const LibreSslX509Crl& firstCrl = ObjectCrl(first, function);
+        const LibreSslX509Crl& secondCrl = ObjectCrl(second, function);
+        if (firstCrl.crl != nullptr && secondCrl.crl != nullptr)
+            return std::memcmp(firstCrl.sha1Hash, secondCrl.sha1Hash, sizeof(firstCrl.sha1Hash)) == 0;
+        return LibreSslX509CrlSame_nid_no_patch(&firstCrl, &secondCrl);
     }
     const auto& firstEncoding = ObjectCertificateInfo(first, function).enc;
     const auto& secondEncoding = ObjectCertificateInfo(second, function).enc;
@@ -665,6 +679,18 @@ int APS5_VABI X509_STORE_add_crl_nid_postfix(LibreSslX509Store* store, void* crl
         return 0;
     }
     return status == 1 ? 1 : 0;
+}
+
+int LibreSslX509StoreAddCertificateStrict_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate) {
+    return X509_STORE_add_cert_nid_postfix(store, certificate);
+}
+
+int LibreSslX509StoreAddCertificate_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate) {
+    return AddCertStatusImpl(store, certificate, "X509_STORE_add_cert") != 0 ? 1 : 0;
+}
+
+int LibreSslX509StoreAddCrl_nid_no_patch(LibreSslX509Store* store, LibreSslX509Crl* crl) {
+    return AddCrlStatusImpl(store, crl, "X509_STORE_add_crl") != 0 ? 1 : 0;
 }
 
 }
