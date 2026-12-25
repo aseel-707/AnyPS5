@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HeapOwners.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -2189,7 +2190,7 @@ public:
         SizeUnits(bytes);
         Require(awaitGuestSnapshot(), "depth memory cannot be compared during its write-back completion");
         if (guestSnapshot->bytes.size() != bytes) {
-            std::vector<std::byte> baseline(bytes);
+            OwnedBytes<HeapOwner::DepthPlaneCopies> baseline(bytes);
             GuestMemory::ReadCommittedCheckedUnsynced(resource.baseAddress, baseline);
             guestSnapshot->bytes.swap(baseline);
         }
@@ -2390,7 +2391,7 @@ public:
 
     bool stencilStale = false;
     std::uint64_t stencilGeneration = 0;
-    std::vector<std::byte> stencilBaseline;
+    OwnedBytes<HeapOwner::StencilPlaneCopies> stencilBaseline;
 
     bool GuestSnapshotReady() {
         return guestSnapshot == nullptr || awaitGuestSnapshot();
@@ -2600,7 +2601,7 @@ private:
         ~Syncing() { flag = previous; }
     };
     struct GuestSnapshot {
-        std::vector<std::byte> bytes;
+        OwnedBytes<HeapOwner::DepthPlaneCopies> bytes;
         std::shared_ptr<TextureWriteBackObserver> writeBacks;
     };
     std::shared_ptr<GuestSnapshot> guestSnapshot;
@@ -3264,7 +3265,7 @@ void DepthSurface::observeComparedUnits(std::uint64_t address, std::size_t bytes
                 changed[unit] = true;
             }
             if (observed != nullptr && !changed.empty() && changed[unit]) {
-                if (observed->empty()) *observed = guestSnapshot->bytes;
+                if (observed->empty()) observed->assign(guestSnapshot->bytes.begin(), guestSnapshot->bytes.end());
                 std::memcpy(observed->data() + offset, current.data(), count);
             }
             done += count;

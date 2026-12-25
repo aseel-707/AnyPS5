@@ -62,6 +62,7 @@
 #include <utility>
 #include "prx/libc/include/GuestAllocations.hpp"
 #ifdef _WIN32
+#include "prx/libSceAgcDriver/Execution/include/HeapOwners.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostMemorySplit.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <windows.h>
@@ -1893,6 +1894,14 @@ void reportHostResidency() {
     GuestArena::GuestArenaRange_nid_postfix(&arena.base, &arena.bytes);
     const auto split = MeasureHostMemorySplit(std::span(&arena, 1), reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)));
     std::fprintf(stderr, "%s\n", FormatHostMemorySplit(split).c_str());
+    auto owners = ReadHeapOwners();
+    owners.shaderResults = ShaderRecompiler::ResultMemoBytes();
+    owners.shaderResultTables = ShaderRecompiler::ResultMemoTableBytes();
+    owners.resourcePlans = ShaderRecompiler::ResourcePlanTotals().heldBytes;
+    owners.operatorNew = HostAllocatorHeld();
+    std::fprintf(stderr, "%s\n", FormatHeapOwners(owners, split.heapSummary).c_str());
+    std::array<HostAllocationSite, 16> sites;
+    std::fprintf(stderr, "%s\n", FormatHostAllocationSites(std::span(sites).first(HostAllocatorLargeSites(sites))).c_str());
     std::fprintf(stderr, "[hostmem] sampled snapshot copies %llu bytes, page digests %llu bytes, spare buffers %llu bytes\n", static_cast<unsigned long long>(held.copyBytes), static_cast<unsigned long long>(held.digestBytes), static_cast<unsigned long long>(spareBytes));
 }
 #endif

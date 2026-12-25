@@ -1,4 +1,6 @@
+#include "prx/libSceAgcDriver/Execution/include/HeapOwners.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
+#include <array>
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -598,9 +600,86 @@ void InlineAttachmentLists() {
     Check(emptyInline.Span().size() == 1 && emptyInline.Span()[0] == 9, "an attachment list without inline slots lost its fallback");
 }
 
+#ifdef _WIN32
+[[gnu::noinline]] void* AllocateAtOneSite(std::size_t bytes) {
+    void* block = ::operator new(bytes);
+    static_cast<char*>(block)[0] = 1;
+    return block;
 }
 
-int main() {
+[[gnu::noinline]] void* AllocateForFirstCaller(std::size_t bytes) {
+    void* block = AllocateAtOneSite(bytes);
+    static_cast<char*>(block)[1] = 1;
+    return block;
+}
+
+[[gnu::noinline]] void* AllocateForSecondCaller(std::size_t bytes) {
+    void* block = AllocateAtOneSite(bytes);
+    static_cast<char*>(block)[1] = 2;
+    return block;
+}
+
+void LargeBlocksNameTheirSites() {
+    constexpr std::size_t large = 24 * 1024 * 1024, count = 600;
+    static void* kept[count];
+    std::array<AgcDriver::HostAllocationSite, 4> sites{};
+    kept[0] = AllocateAtOneSite(large);
+    Check(AgcDriver::HostAllocatorLargeSites(sites) >= 1 && sites[0].blocks == 1 && sites[0].bytes >= large && sites[0].frames[1] != 0, "a large block is not listed with its callers");
+    ::operator delete(kept[0]);
+    sites = {};
+    AgcDriver::HostAllocatorLargeSites(sites);
+    Check(sites[0].bytes < large, "a freed large block is still listed");
+    constexpr std::size_t each = 1024 * 1024 + 4096;
+    for (auto& block : kept) block = AllocateAtOneSite(each);
+    AgcDriver::HostAllocatorLargeSites(sites);
+    Check(sites[0].blocks == count && sites[0].bytes >= count * each, "blocks of one call site are not listed together");
+    for (std::size_t index = 0; index < count; index += 2) ::operator delete(kept[index]);
+    AgcDriver::HostAllocatorLargeSites(sites);
+    Check(sites[0].blocks == count / 2, "freeing every other block lost count of a site");
+    for (std::size_t index = 1; index < count; index += 2) ::operator delete(kept[index]);
+    sites = {};
+    AgcDriver::HostAllocatorLargeSites(sites);
+    Check(sites[0].bytes < each * 2, "a site kept bytes after all its blocks were freed");
+    kept[0] = AllocateForFirstCaller(2 * large);
+    kept[1] = AllocateForSecondCaller(large);
+    AgcDriver::HostAllocatorLargeSites(sites);
+    Check(sites[0].blocks == 1 && sites[1].blocks == 1 && sites[1].bytes >= large && sites[0].bytes >= 2 * large, "two callers of one allocating function are not told apart");
+    Check(sites[0].frames[0] == sites[1].frames[0] && sites[0].frames[1] != sites[1].frames[1], "the callers of a large allocation are not listed from the innermost one");
+    ::operator delete(kept[0]);
+    ::operator delete(kept[1]);
+}
+
+void HeldBytesFollowTheHeap(bool traced) {
+    const auto before = AgcDriver::HostAllocatorHeld();
+    Check(before.has_value() == traced, "the allocator counts its bytes only while host memory is traced");
+    if (!before || !traced) return;
+    constexpr std::size_t large = 3 * 1024 * 1024, medium = 64 * 1024;
+    void* volatile largeBlock = ::operator new(large);
+    void* volatile mediumBlock = ::operator new(medium);
+    const auto held = AgcDriver::HostAllocatorHeld();
+    Check(held->large >= before->large + large && held->large < before->large + large + medium, "a large block is counted at its size");
+    Check(held->medium >= before->medium + medium && held->medium < before->medium + 2 * medium, "a medium block is counted at its size");
+    ::operator delete(largeBlock);
+    ::operator delete(mediumBlock, medium);
+    const auto after = AgcDriver::HostAllocatorHeld();
+    Check(after->large == before->large && after->medium == before->medium, "freed blocks leave the count");
+    constexpr std::size_t blocks = 4096, small = 512;
+    static void* kept[blocks];
+    for (auto& block : kept) block = ::operator new(small);
+    Check(AgcDriver::HostAllocatorHeld()->small >= after->small + blocks / 2 * small, "small blocks are counted");
+    const auto full = AgcDriver::HostAllocatorHeld()->small;
+    for (auto* block : kept) ::operator delete(block, small);
+    Check(AgcDriver::HostAllocatorHeld()->small < full, "small blocks returned to the heap leave the count");
+    LargeBlocksNameTheirSites();
+}
+#endif
+
+}
+
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+#ifdef _WIN32
+    HeldBytesFollowTheHeap(argc == 2 && std::strcmp(argv[1], "traced") == 0);
+#endif
     InlineAttachmentLists();
     OnFreshThread(EverySizeRoundTrips);
     OnFreshThread(SizedDeletesKeepTheirClass);

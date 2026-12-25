@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    find_package(Threads REQUIRED)
+    add_test_executable(agc_heap_owners_tests tests/HeapOwners.cpp Execution/src/HeapOwners.cpp)
+    target_include_directories(agc_heap_owners_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(agc_heap_owners_tests PRIVATE libc Threads::Threads)
+    add_test(NAME agc_heap_owners COMMAND agc_heap_owners_tests)
+    set_tests_properties(agc_heap_owners PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_heap_owners PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

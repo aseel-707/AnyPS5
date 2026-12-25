@@ -1,6 +1,9 @@
 #ifdef _WIN32
 
+#include "prx/libSceAgcDriver/Execution/include/HeapOwners.hpp"
+#include "prx/libc/include/Api.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -8,6 +11,8 @@
 #include <intrin.h>
 #include <malloc.h>
 #include <new>
+#include <span>
+#include <utility>
 #include <windows.h>
 #include <xmmintrin.h>
 
@@ -23,6 +28,136 @@ constexpr std::uintptr_t HeldBits = Granule - 1;
 constexpr std::size_t LargeThreadBytes = 4 * 1024 * 1024;
 constexpr std::size_t LargeClassBytes = 256 * 1024;
 constexpr std::uint32_t TrimInterval = 1u << 16;
+
+constexpr std::size_t LargestMedium = 1024 * 1024;
+
+std::atomic<std::int64_t> heldBytes[3];
+
+bool ReadTracing() noexcept {
+    const DWORD error = GetLastError();
+    SetLastError(ERROR_SUCCESS);
+    const bool set = GetEnvironmentVariableW(L"APS5_TRACE_HOST_MEMORY", nullptr, 0) != 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+    SetLastError(error);
+    return set;
+}
+
+bool Tracing() noexcept {
+    enum : int { Unknown, Off, On };
+    static constinit std::atomic<int> state{Unknown};
+    auto current = state.load(std::memory_order_relaxed);
+    if (current == Unknown) {
+        const int read = ReadTracing() ? On : Off;
+        current = state.compare_exchange_strong(current, read, std::memory_order_relaxed) ? read : current;
+    }
+    return current == On;
+}
+
+constexpr std::size_t SiteSlots = 1024;
+constexpr std::size_t BlockSlots = 16384;
+constexpr unsigned WalkedFrames = 32;
+
+struct SiteTable {
+    SRWLOCK lock = SRWLOCK_INIT;
+    AgcDriver::HostAllocationSite sites[SiteSlots];
+    std::size_t siteCount = 0;
+    void* blocks[BlockSlots] = {};
+    std::uint16_t blockSites[BlockSlots] = {};
+    std::size_t blockCount = 0;
+};
+
+constinit SiteTable siteTable;
+
+std::size_t BlockSlot(const void* block) noexcept {
+    return static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(block) >> 4) * 0x9e3779b97f4a7c15ull >> 50);
+}
+
+static_assert(BlockSlots == std::size_t{1} << (64 - 50));
+
+struct CallerWalk {
+    std::array<std::uint32_t, AgcDriver::HostAllocationSite::MaxFrames> frames{};
+    std::size_t kept = 0;
+    unsigned walked = 0;
+};
+
+std::pair<std::uintptr_t, std::uintptr_t> OwnModule() noexcept {
+    HMODULE handle = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<const wchar_t*>(&siteTable), &handle)) return {};
+    const auto base = reinterpret_cast<std::uintptr_t>(handle);
+    const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + static_cast<std::uintptr_t>(reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew));
+    return {base, base + headers->OptionalHeader.SizeOfImage};
+}
+
+_Unwind_Reason_Code APS5_VABI KeepCaller(_Unwind_Context* context, void* argument) {
+    static const auto module = OwnModule();
+    auto& walk = *static_cast<CallerWalk*>(argument);
+    const auto address = static_cast<std::uintptr_t>(_Unwind_GetIP_nid_postfix(context));
+    if (walk.walked != 0 && address >= module.first && address < module.second) walk.frames[walk.kept++] = static_cast<std::uint32_t>(address - module.first);
+    return walk.kept == walk.frames.size() || ++walk.walked == WalkedFrames ? _URC_NORMAL_STOP : _URC_NO_REASON;
+}
+
+void AddSite(void* block, std::size_t bytes, const std::array<std::uint32_t, AgcDriver::HostAllocationSite::MaxFrames>& frames) noexcept {
+    auto& table = siteTable;
+    AcquireSRWLockExclusive(&table.lock);
+    if (table.blockCount < BlockSlots / 2) {
+        std::size_t site = 0, unused = SiteSlots;
+        for (; site < table.siteCount && table.sites[site].frames != frames; ++site) {
+            if (table.sites[site].blocks == 0) unused = site;
+        }
+        if (site == table.siteCount) {
+            site = unused != SiteSlots ? unused : table.siteCount < SiteSlots ? table.siteCount++ : SiteSlots;
+            if (site != SiteSlots) table.sites[site].frames = frames;
+        }
+        if (site != SiteSlots) {
+            auto slot = BlockSlot(block);
+            while (table.blocks[slot] != nullptr) slot = (slot + 1) % BlockSlots;
+            table.blocks[slot] = block;
+            table.blockSites[slot] = static_cast<std::uint16_t>(site);
+            ++table.blockCount;
+            ++table.sites[site].blocks;
+            table.sites[site].bytes += bytes;
+        }
+    }
+    ReleaseSRWLockExclusive(&table.lock);
+}
+
+void RemoveSite(void* block, std::size_t bytes) noexcept {
+    auto& table = siteTable;
+    AcquireSRWLockExclusive(&table.lock);
+    auto slot = BlockSlot(block);
+    while (table.blocks[slot] != nullptr && table.blocks[slot] != block) slot = (slot + 1) % BlockSlots;
+    if (table.blocks[slot] == block) {
+        auto& site = table.sites[table.blockSites[slot]];
+        --site.blocks;
+        site.bytes -= bytes;
+        --table.blockCount;
+        auto hole = slot;
+        for (auto next = (slot + 1) % BlockSlots; table.blocks[next] != nullptr; next = (next + 1) % BlockSlots) {
+            if ((next - BlockSlot(table.blocks[next])) % BlockSlots < (next - hole) % BlockSlots) continue;
+            table.blocks[hole] = table.blocks[next];
+            table.blockSites[hole] = table.blockSites[next];
+            hole = next;
+        }
+        table.blocks[hole] = nullptr;
+    }
+    ReleaseSRWLockExclusive(&table.lock);
+}
+
+void Count(void* block, std::int64_t sign) noexcept {
+    const auto bytes = _msize(block);
+    heldBytes[bytes <= LargestCached ? 0 : bytes <= LargestMedium ? 1 : 2].fetch_add(sign * static_cast<std::int64_t>(bytes), std::memory_order_relaxed);
+    if (sign < 0 && bytes > LargestMedium) RemoveSite(block, bytes);
+}
+
+void* HeapAllocate(std::size_t bytes) noexcept {
+    void* block = std::malloc(bytes);
+    if (block != nullptr && Tracing()) Count(block, 1);
+    return block;
+}
+
+void HeapFree(void* block) noexcept {
+    if (Tracing()) Count(block, -1);
+    std::free(block);
+}
 
 constexpr std::uint16_t Depth(std::size_t sizeClass) {
     if (sizeClass >= SharedClasses) return static_cast<std::uint16_t>(std::max<std::size_t>(2, LargeClassBytes / ((sizeClass + 1) * Granule)));
@@ -102,7 +237,7 @@ void Drain(Cache* cache) noexcept {
     for (std::size_t sizeClass = 0; sizeClass < Classes; ++sizeClass) {
         while (FreeBlock* block = cache->heads[sizeClass]) {
             cache->heads[sizeClass] = Next(block);
-            std::free(block);
+            HeapFree(block);
         }
         cache->counts[sizeClass] = 0;
     }
@@ -182,7 +317,7 @@ void TrimLarge(Cache* cache) noexcept {
         while (FreeBlock* block = cache->heads[sizeClass]) {
             cache->heads[sizeClass] = Next(block);
             cache->largeBytes -= Held(block, sizeClass);
-            std::free(block);
+            HeapFree(block);
         }
         cache->counts[sizeClass] = 0;
     }
@@ -228,12 +363,12 @@ void* TryAllocate(std::size_t bytes) noexcept {
                 }
                 if (next != nullptr) _mm_prefetch(reinterpret_cast<const char*>(next), _MM_HINT_T0);
                 if (Held(block, sizeClass) >= bytes || _msize(block) >= bytes) return block;
-                if (sizeClass == 0 || !Keep(cache, block, sizeClass * Granule)) std::free(block);
+                if (sizeClass == 0 || !Keep(cache, block, sizeClass * Granule)) HeapFree(block);
             }
         }
-        return std::malloc((sizeClass + 1) * Granule);
+        return HeapAllocate((sizeClass + 1) * Granule);
     }
-    return std::malloc(bytes);
+    return HeapAllocate(bytes);
 }
 
 void* Allocate(std::size_t bytes) {
@@ -243,6 +378,15 @@ void* Allocate(std::size_t bytes) {
         if (handler == nullptr) throw std::bad_alloc();
         handler();
     }
+}
+
+[[gnu::always_inline]] inline void NameSite(void* block, std::size_t requested) {
+    if (requested <= LargestMedium || !Tracing()) return;
+    const DWORD error = GetLastError();
+    CallerWalk walk;
+    _Unwind_Backtrace_nid_postfix(KeepCaller, &walk);
+    AddSite(block, _msize(block), walk.frames);
+    SetLastError(error);
 }
 
 void Release(void* block, std::size_t bytes = 0) noexcept {
@@ -255,9 +399,32 @@ void Release(void* block, std::size_t bytes = 0) noexcept {
                 return;
         }
     }
-    std::free(block);
+    HeapFree(block);
 }
 
+}
+
+std::optional<AgcDriver::HostAllocatorHeldBytes> AgcDriver::HostAllocatorHeld() noexcept {
+    if (!Tracing()) return std::nullopt;
+    const auto held = [](int kind) { return static_cast<std::uint64_t>(std::max<std::int64_t>(0, heldBytes[kind].load(std::memory_order_relaxed))); };
+    return HostAllocatorHeldBytes{held(0), held(1), held(2)};
+}
+
+std::size_t AgcDriver::HostAllocatorLargeSites(std::span<HostAllocationSite> largest) noexcept {
+    std::size_t count = 0;
+    AcquireSRWLockShared(&siteTable.lock);
+    for (std::size_t index = 0; index < siteTable.siteCount; ++index) {
+        const auto& site = siteTable.sites[index];
+        if (site.blocks == 0) continue;
+        std::size_t at = count;
+        while (at > 0 && largest[at - 1].bytes < site.bytes) --at;
+        if (at == largest.size()) continue;
+        if (count < largest.size()) ++count;
+        for (auto move = count - 1; move > at; --move) largest[move] = largest[move - 1];
+        largest[at] = site;
+    }
+    ReleaseSRWLockShared(&siteTable.lock);
+    return count;
 }
 
 std::size_t HostAllocatorLargeBytes() noexcept {
@@ -275,8 +442,16 @@ std::size_t HostAllocatorDepotBytes(std::size_t blockBytes) noexcept {
     return bytes;
 }
 
-void* operator new(std::size_t bytes) { return Allocate(bytes); }
-void* operator new[](std::size_t bytes) { return Allocate(bytes); }
+void* operator new(std::size_t bytes) {
+    void* block = Allocate(bytes);
+    NameSite(block, bytes);
+    return block;
+}
+void* operator new[](std::size_t bytes) {
+    void* block = Allocate(bytes);
+    NameSite(block, bytes);
+    return block;
+}
 void* operator new(std::size_t bytes, const std::nothrow_t&) noexcept {
     try {
         return Allocate(bytes);

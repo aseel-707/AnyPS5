@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HeapOwners.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "ImageTableAbi.hpp"
@@ -94,6 +95,7 @@ void Driver::storeDispatchVariant(std::uint64_t key, std::shared_ptr<DispatchVar
             dispatchOrder.clear();
             dispatchCacheResultReferences.clear();
             dispatchCacheVariants = 0;
+            HeapOwnerBytes(HeapOwner::DispatchCache).fetch_sub(dispatchCacheVariantBytes, std::memory_order_relaxed);
             dispatchCacheVariantBytes = 0;
             dispatchCacheChunks.Clear();
         }
