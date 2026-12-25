@@ -156,6 +156,7 @@ public:
     static bool DispatchCacheSharedPages();
     static void ShareDispatchWords(DispatchVariant& variant);
     static std::uint64_t DispatchCacheBytes();
+    static std::uint64_t DefaultDispatchCacheBytes(std::uint64_t physicalBytes);
     static std::size_t DrawCacheEntries();
     static std::size_t DrawKeySightingKeys();
     static std::uint64_t DrawCacheBytes();
