@@ -1888,20 +1888,20 @@ public:
         NoteHostWrite();
     }
 
-    void TakeStorage() {
-        if (target.samples != 1) return;
+    bool TakeStorage() {
+        if (target.samples != 1) return true;
         unitsTracked = false;
-        if ((pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) return;
+        if ((pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) return true;
         const bool d16 = target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT;
         const auto bytes = DepthSliceBytes(target.extent, d16 ? 2u : 4u);
         auto storage = StorageTexture::FindPending(target.address, bytes);
         if (storage == nullptr) storage = StorageTexture::FindLive(target.address, bytes);
-        if (storage == nullptr || !storageFits(target, storage->Descriptor())) return;
+        if (storage == nullptr || !storageFits(target, storage->Descriptor())) return false;
         storage->Refresh();
         if (fallbackDepthFormat(target.format, hostFormat)) {
             copyPlaneConverted(depthPlane, storage, true, RecorderFor(context) == nullptr, nullptr);
             ForgetClear(VK_IMAGE_ASPECT_DEPTH_BIT);
-            return;
+            return true;
         }
         const bool direct = DirectDepthCopy(context, hostFormat, VK_IMAGE_ASPECT_DEPTH_BIT, storage->ImageFormat());
         if (!direct && depthPlane.staging == nullptr) depthPlane.staging = std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(target.extent.width) * target.extent.height * (d16 ? 2u : 4u), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -1948,7 +1948,7 @@ public:
             directDepthCopies.fetch_add(1, std::memory_order_relaxed);
             if (batch) batch->SubmitAndWait();
             else Recorder::CountBarriers(Recorder::CommandClass::Copy, discarding ? 3 : 2);
-            return;
+            return true;
         }
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, storage->Image(), VK_IMAGE_LAYOUT_GENERAL, depthPlane.staging->Handle(), 1, &colorRegion);
@@ -1978,6 +1978,7 @@ public:
         if (batch) batch->SubmitAndWait();
         else Recorder::CountBarriers(Recorder::CommandClass::Copy, target.stencilAddress == 0 ? 4 : 3);
         ForgetClear(VK_IMAGE_ASPECT_DEPTH_BIT);
+        return true;
     }
 
     std::shared_ptr<StorageTexture> Mirror(const GuestTextureResource& resource) {
@@ -2269,6 +2270,12 @@ public:
             copyPlane(mirrorPlane, mirror, false, false, true);
         }
         commitGuestSnapshot(changed, observed);
+        written = ++depthWrites;
+    }
+
+    void LoadFromMemory(const GuestTextureResource& resource) {
+        Syncing guard{syncing};
+        copyPlane(mirrorPlane, Mirror(resource), false, false, true);
         written = ++depthWrites;
     }
 
@@ -5221,13 +5228,14 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     const auto clearAspects = htileCleared | (cleared ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u);
     takePlanes(*surface, created, clearAspects);
     if (cleared || htileCleared != 0u) surface->expanded = false;
-    if (created && !inherits && target.htileAddress == 0) surface->TakeStorage();
+    const bool startsFromMemory = created && !inherits && target.htileAddress == 0 && !surface->TakeStorage() && (clearAspects & VK_IMAGE_ASPECT_DEPTH_BIT) == 0;
     if (cleared && (!created || inherits)) {
         if (target.samples != 1u && (!created || !surface->samplingActive)) surface->sampling.Refuse("native multisample depth fast-clear transition is not implemented");
         if (!created) surface->NoteHtileClear(VK_IMAGE_ASPECT_DEPTH_BIT);
     }
     if (!created) surface->NoteHtileClear(htileCleared);
     if (mirrorable(target)) surface->SyncFromMemory(mirrorResource(target), false, created && (clearAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0);
+    if (startsFromMemory && mirrorable(target) && context.detiler != nullptr && !GuestMemory::CommittedRanges(target.address, static_cast<std::size_t>(surface->MirrorBytes()), true).empty()) surface->LoadFromMemory(mirrorResource(target));
     if (surface->StencilMirrorable()) surface->SyncStencilFromMemory(stencilResource(target));
     surface->TakeStencilStorage();
     surface->ApplyFastClear();
