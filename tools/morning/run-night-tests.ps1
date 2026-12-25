@@ -17,11 +17,14 @@
 # It builds the branch once in your main-src/build-main (game libraries and the relinker only), runs God of War Ragnarok
 # once per variant (9 runs) and Astro Bot three times, then puts main-src back on the commit it was on.
 # The "base" run also samples the CPU of the queue worker and the draw committer and lists their hottest functions.
-# It writes one file to send back: night-tests-summary.txt. Screenshots and full logs stay on your PC.
+# It writes one file to send back: C:\anyps5-tests\night-tests-summary.txt (change with -OutRoot). Screenshots and full logs stay on your PC.
 # It downloads no game files and needs no passwords or keys.
 param(
     [Parameter(Mandatory = $true)][string]$GamesDir,
     [string]$Root = (Get-Location).Path,
+    # Where results, screenshots and the per-run game copies go. Keep it on the same drive as
+    # -GamesDir: title_run.py then links the game files instead of copying them.
+    [string]$OutRoot = "C:\anyps5-tests",
     [string]$GowTitleId = "PPSA08330",
     [string]$AstroTitleId = "PPSA21567",
     [string]$Ref = "claude/night-combined-10",
@@ -43,8 +46,9 @@ Set-StrictMode -Version 2
 
 $MainSrc = Join-Path $Root "main-src"
 $MainBuild = Join-Path $Root "build-main"
-$OutDir = Join-Path $Root "night-tests"
-$SummaryPath = Join-Path $Root "night-tests-summary.txt"
+New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
+$OutDir = Join-Path $OutRoot "night-tests"
+$SummaryPath = Join-Path $OutRoot "night-tests-summary.txt"
 $Summary = New-Object System.Collections.Generic.List[string]
 $script:OriginalHead = ""
 $script:OriginalBranch = ""
@@ -243,14 +247,19 @@ $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 if (Test-Path $OutDir) {
     $kept = "night-tests-$stamp"
     Rename-Item -Path $OutDir -NewName $kept
-    Write-Host "Earlier results kept in: $(Join-Path $Root $kept)" -ForegroundColor Yellow
+    Write-Host "Earlier results kept in: $(Join-Path $OutRoot $kept)" -ForegroundColor Yellow
 }
 if (Test-Path $SummaryPath) {
     $keptSummary = "night-tests-summary-$stamp.txt"
     Rename-Item -Path $SummaryPath -NewName $keptSummary
-    Write-Host "Earlier summary kept as: $(Join-Path $Root $keptSummary)" -ForegroundColor Yellow
+    Write-Host "Earlier summary kept as: $(Join-Path $OutRoot $keptSummary)" -ForegroundColor Yellow
 }
 if (-not (Test-Path $GamesDir)) { Stop-Test "GamesDir not found: $GamesDir" }
+$gamesDrive = [System.IO.Path]::GetPathRoot((Resolve-Path $GamesDir).Path)
+$outDrive = [System.IO.Path]::GetPathRoot((Resolve-Path $OutRoot).Path)
+if ($gamesDrive -ne $outDrive) {
+    Write-Host "Warning: games are on $gamesDrive but results go to $outDrive, so every run copies the game files instead of linking them (slow, uses disk space). Move the games to $outDrive or pass -OutRoot on $gamesDrive." -ForegroundColor Yellow
+}
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 Add-Line "AnyPS5 night tests: $Ref"
 Add-Line "Date: $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
