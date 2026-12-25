@@ -1060,7 +1060,6 @@ void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t
         return pointer;
     }
     if (!block.directRegistered) {
-        if (bytes == 0) return allocate(nullptr, alignment, 0, false);
         return reallocateMovedCpuBlock(pointer, block, alignment, bytes);
     }
     if (block.arenaBacked) ArenaHeap::Get().DrainPendingDirect();
@@ -1078,8 +1077,7 @@ void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t
         }
         if (bytes == 0) {
             if (alignment == 0 || (alignment & (alignment - 1)) != 0) throw std::invalid_argument("invalid guest heap alignment");
-            if (reinterpret_cast<std::uintptr_t>(pointer) % alignment != 0) return allocate(&mutation, alignment, 0, range.gpu);
-            return resizeDirectInPlace(mutation, pointer, 0, range.gpu);
+            if (reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0) return resizeDirectInPlace(mutation, pointer, 0, range.gpu);
         }
         if (alignment != 0 && (alignment & (alignment - 1)) == 0 && reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0 && keepsBlockSize(block, pointer, alignment, bytes))
             return resizeDirectInPlace(mutation, pointer, bytes, range.gpu);

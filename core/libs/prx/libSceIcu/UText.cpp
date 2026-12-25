@@ -1119,6 +1119,7 @@ void CloseProvider(UText* ut, const GuestUText& g, const char* caller) {
 extern "C" {
 
 UText* APS5_VABI utext_setup(UText* ut, std::int32_t extraSpace, std::int32_t* status) {
+    if (!status) return ut;
     const std::int32_t incoming = ReadStatus(status, __func__);
     if (incoming > 0) return ut;
     if (extraSpace < 0) {
@@ -1317,6 +1318,7 @@ UText* APS5_VABI utext_openUTF8_nid_postfix(UText* ut, const char* s, std::int64
 }
 
 UText* APS5_VABI utext_openUChars(UText* ut, const char16_t* s, std::int64_t length, std::int32_t* status) {
+    if (!status) return nullptr;
     const std::int32_t incoming = ReadStatus(status, __func__);
     if (incoming > 0) return nullptr;
     if (s == nullptr && length == 0) {
@@ -1424,6 +1426,7 @@ UText* APS5_VABI utext_openConstUnicodeString(UText* ut, const void* s, std::int
 
 UText* APS5_VABI utext_clone_nid_postfix(UText* dest, const UText* src, std::int8_t deep, std::int8_t readOnly,
                                          std::int32_t* status) {
+    if (!status) return dest;
     const std::int32_t incoming = ReadStatus(status, __func__);
     if (incoming > 0) return dest;
     const GuestUText srcGuest = LoadUText(src, __func__);
@@ -1750,6 +1753,7 @@ std::int32_t APS5_VABI utext_previous32From_nid_postfix(UText* ut, std::int64_t 
 
 std::int32_t APS5_VABI utext_extract_nid_postfix(UText* ut, std::int64_t nativeStart, std::int64_t nativeLimit,
                                                  char16_t* dest, std::int32_t destCapacity, std::int32_t* status) {
+    if (!status) return 0;
     const std::int32_t incoming = ReadStatus(status, __func__);
     if (incoming > 0) return 0;
     GuestUText g = LoadUText(ut, __func__);
@@ -1797,6 +1801,7 @@ std::int8_t APS5_VABI utext_hasMetaData_nid_postfix(const UText* ut) {
 std::int32_t APS5_VABI utext_replace_nid_postfix(UText* ut, std::int64_t nativeStart, std::int64_t nativeLimit,
                                                  const char16_t* replacementText, std::int32_t replacementLength,
                                                  std::int32_t* status) {
+    if (!status) return 0;
     const std::int32_t incoming = ReadStatus(status, __func__);
     if (incoming > 0) return 0;
     GuestUText g = LoadUText(ut, __func__);
@@ -1815,6 +1820,7 @@ std::int32_t APS5_VABI utext_replace_nid_postfix(UText* ut, std::int64_t nativeS
 
 void APS5_VABI utext_copy_nid_postfix(UText* ut, std::int64_t nativeStart, std::int64_t nativeLimit,
                                       std::int64_t destIndex, std::int8_t move, std::int32_t* status) {
+    if (!status) return;
     const std::int32_t incoming = ReadStatus(status, __func__);
     if (incoming > 0) return;
     GuestUText g = LoadUText(ut, __func__);
