@@ -46,19 +46,39 @@ void Driver::retireLabelTakes(std::uint32_t queue, std::uint64_t received) {
 }
 
 void Driver::noteLabelIssue(std::span<const std::uint32_t> packet, std::uint32_t queue) {
+#ifdef _WIN32
+    static const bool takeWide = [] {
+        const auto* value = std::getenv("APS5_TAKE_WIDE_LABEL_RESETS");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+#else
+    constexpr bool takeWide = false;
+#endif
+    noteLabelIssue(packet, queue, takeWide);
+}
+
+void Driver::noteLabelIssue(std::span<const std::uint32_t> packet, std::uint32_t queue, bool takeWide) {
     const auto mayTake = [&](std::uint64_t address, std::uint64_t bytes) {
         for (std::uint64_t offset = 0; offset < bytes; offset += 4) {
             if (labelTakes.MayHavePass(queue, address + offset)) return true;
         }
         return false;
     };
+    const auto worthChecking = [&](std::uint64_t address, std::uint64_t bytes) {
+        if (KeepsLabelStore(address, static_cast<std::size_t>(bytes))) return mayTake(address, bytes);
+        return takeWide && bytes > LabelStoreBytes && bytes % 4 == 0 && address % 4 == 0;
+    };
     const auto take = [&](std::uint64_t address, std::uint64_t bytes) {
+        if (bytes > LabelStoreBytes) {
+            labelTakes.TakeRange(queue, address, bytes);
+            return;
+        }
         for (std::uint64_t offset = 0; offset < bytes; offset += 4) labelTakes.Take(queue, address + offset);
     };
     switch ((packet[0] >> 8u) & 0xffu) {
         case 0x37: case 0x49: {
             const auto label = Pm4::DecodeLabelWrite(packet);
-            if (!label.has_value() || !KeepsLabelStore(label->address, label->Bytes().size()) || !mayTake(label->address, label->Bytes().size())) return;
+            if (!label.has_value() || !worthChecking(label->address, label->Bytes().size())) return;
             std::lock_guard lock(labelStoresMutex);
             take(label->address, label->Bytes().size());
             return;
@@ -67,7 +87,7 @@ void Driver::noteLabelIssue(std::span<const std::uint32_t> packet, std::uint32_t
         default: return;
     }
     auto stores = Pm4::DecodeStores(packet);
-    std::erase_if(stores, [&](const Pm4::PacketStore& store) { return store.conditional || !KeepsLabelStore(store.address, static_cast<std::size_t>(store.bytes)) || !mayTake(store.address, store.bytes); });
+    std::erase_if(stores, [&](const Pm4::PacketStore& store) { return store.conditional || !worthChecking(store.address, store.bytes); });
     if (stores.empty()) return;
     std::lock_guard lock(labelStoresMutex);
     for (const auto& store : stores) take(store.address, store.bytes);

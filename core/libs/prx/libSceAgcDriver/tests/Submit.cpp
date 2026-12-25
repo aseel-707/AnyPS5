@@ -45,6 +45,31 @@ static_assert(offsetof(Packet, flags) == 12);
 namespace AgcDriver::DriverDetail {
 
 struct DriverTestAccess {
+    static std::array<bool, 4> ReplayAfterWideIssue(std::span<const std::uint32_t> wait, std::span<const std::uint32_t> issue, bool takeWide) {
+        auto& driver = Driver::Get();
+        constexpr std::uint32_t consumer = 0x20, observer = 0x21, producer = 0;
+        const auto fields = Pm4::DecodeWait(wait);
+        const auto received = ++driver.eventSerial;
+        const std::uint32_t pulse = 1;
+        const auto rememberPulse = [&] { driver.noteLabelStore(fields.address, std::as_bytes(std::span(&pulse, 1)), ++driver.eventSerial, producer); };
+        const auto replays = [&](std::uint32_t reader) { return driver.storedSince(wait, fields.address, fields.bytes, received, reader); };
+        rememberPulse();
+        const bool before = replays(consumer);
+        driver.noteLabelPass(wait, consumer);
+        driver.noteLabelPass(wait, observer);
+        driver.noteLabelIssue(issue, consumer, takeWide);
+        const auto writes = Pm4::DecodeStores(issue);
+        if (writes.size() != 1 || writes[0].conditional || writes[0].bytes > 68) throw std::runtime_error("invalid wide-reset fixture");
+        const std::array<std::byte, 68> reset{};
+        driver.noteLabelStore(writes[0].address, std::span(reset).first(static_cast<std::size_t>(writes[0].bytes)), ++driver.eventSerial, consumer);
+        const bool old = replays(consumer), other = replays(observer);
+        rememberPulse();
+        const bool fresh = replays(consumer);
+        const auto finalStamp = driver.eventSerial.load();
+        driver.retireLabelTakes(consumer, finalStamp);
+        driver.retireLabelTakes(observer, finalStamp);
+        return {before, old, other, fresh};
+    }
     static std::uint64_t LabelTaken(std::uint32_t queue, const volatile std::uint32_t* address) {
         auto& driver = Driver::Get();
         std::lock_guard lock(driver.labelStoresMutex);
@@ -726,6 +751,22 @@ std::array<std::uint32_t, 7> dataFill(const void* destination, std::uint32_t val
     return {0xc0055000, 0x40300000, value, 0, static_cast<std::uint32_t>(to), static_cast<std::uint32_t>(static_cast<std::uint64_t>(to) >> 32u), bytes};
 }
 
+void testWideLabelTake() {
+    using AgcDriver::DriverDetail::DriverTestAccess;
+    alignas(64) std::array<std::uint32_t, 18> words{};
+    const auto write = writeData(words.data(), 0);
+    std::vector<std::uint32_t> wide(write.begin(), write.end());
+    wide.resize(4 + 17);
+    wide[0] += (17u - 1u) << 16u;
+    const auto dma = dataFill(words.data(), 0, 17 * sizeof(std::uint32_t));
+    const auto inside = waitEqual(&words[16], 1), outside = waitEqual(&words[17], 1);
+    for (const auto packet : {std::span<const std::uint32_t>(wide), std::span<const std::uint32_t>(dma)}) {
+        check(DriverTestAccess::ReplayAfterWideIssue(inside, packet, false) == std::array{true, true, true, true}, "off control unexpectedly consumed the old pulse");
+        check(DriverTestAccess::ReplayAfterWideIssue(outside, packet, true) == std::array{true, true, true, true}, "wide reset consumed a pass at its exclusive end");
+        check(DriverTestAccess::ReplayAfterWideIssue(inside, packet, true) == std::array{true, false, true, true}, "consumer replayed its old foreign pulse after a 68-byte reset, or lost a fresh/other-queue pulse");
+    }
+}
+
 void testLargeDataFill() {
     alignas(64) static volatile std::uint32_t filled = 0;
     constexpr std::size_t words = 65536;
@@ -1289,6 +1330,12 @@ void testAbPhasesFromCpuFlips() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--wide-label-take") {
+            testWideLabelTake();
+            LibcRunShutdown_nid_postfix();
+            std::puts("AGC wide label take tests passed");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--ab-cpu-flips") {
             testAbPhasesFromCpuFlips();
             LibcRunShutdown_nid_postfix();
