@@ -111,6 +111,7 @@ struct HostImportRequesterCounts {
     std::uint64_t failed = 0;
     std::uint64_t remembered = 0;
     std::uint64_t deferredByHostStores = 0;
+    std::uint64_t rememberedBytes = 0;
 };
 
 struct HostImportCounts {
@@ -125,6 +126,11 @@ struct HostImportCounts {
     std::uint64_t labelBytes = 0;
     std::uint64_t idleReleased = 0;
     std::uint64_t idleReleasedBytes = 0;
+    std::uint64_t evictions = 0;
+    std::uint64_t evictedImports = 0;
+    std::uint64_t evictedBytes = 0;
+    std::uint64_t fallbackCopies = 0;
+    std::uint64_t fallbackCopyBytes = 0;
 };
 
 const char* ImportRequesterName(ImportRequester requester);

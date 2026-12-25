@@ -2854,6 +2854,253 @@ void evictingRefusalWindowTests(const Context& context) {
     Require(HostImportFor(window.importing, window.Address(0), 16) != nullptr && window.Block(0, piece), "a 64 KiB range was answered from a refusal made without the import window instead of stepping down once the window was set");
 }
 
+void hostImportBudgetRejectAttributionTests(const Context& context) {
+    PieceWindow window(context);
+    constexpr auto piece = PieceWindow::Piece;
+    window.Add(0, piece);
+    window.Add(2 * piece, piece);
+    SetHostImportBudget(piece);
+    Require(HostImportFor(window.importing, window.Address(0), 16) != nullptr, "filler range inside budget was not imported");
+    const auto accessIndex = static_cast<std::size_t>(ImportRequester::Access);
+    const auto before = HostImportCounters();
+    for (int request = 0; request < 6; ++request) {
+        Require(HostImportFor(window.importing, window.Address(2 * piece), 16) == nullptr, "range over exhausted budget was unexpectedly imported");
+    }
+    const auto afterReject = HostImportCounters();
+    Require(afterReject.requesters[accessIndex].refused - before.requesters[accessIndex].refused == 6, "6 budget-rejected requests did not record 6 refusals");
+    Require(afterReject.requesters[accessIndex].remembered - before.requesters[accessIndex].remembered == 5, "5 repeated budget-rejected requests were not remembered");
+    Require(afterReject.requesters[accessIndex].rememberedBytes - before.requesters[accessIndex].rememberedBytes == 5 * piece, "remembered budget-rejected bytes did not match 5 repeated 64 KiB refusals");
+    Require(afterReject.evictions == before.evictions && afterReject.evictedImports == before.evictedImports && afterReject.evictedBytes == before.evictedBytes, "budget rejections without eviction were attributed as evictions");
+    Require(afterReject.fallbackCopies == before.fallbackCopies && afterReject.fallbackCopyBytes == before.fallbackCopyBytes, "budget rejections without fallback upload were attributed as fallback copies");
+    auto* words = reinterpret_cast<std::uint32_t*>(window.Address(2 * piece));
+    words[0] = 0x11223344u;
+    words[1] = 0x55667788u;
+    {
+        GuestBufferMemory upload(window.importing);
+        upload.AddWritable(window.Address(2 * piece), 64);
+        upload.Upload(true);
+        Require(upload.CopiedBytes() >= 64, "budget-rejected buffer did not fall back to a CPU copy");
+        upload.WriteBack();
+    }
+    Require(words[0] == 0x11223344u && words[1] == 0x55667788u, "fallback copy write-back corrupted guest memory");
+    const auto afterCopy = HostImportCounters();
+    Require(afterCopy.fallbackCopies > afterReject.fallbackCopies && afterCopy.fallbackCopyBytes >= afterReject.fallbackCopyBytes + 64, "fallback CPU copy was not attributed separately from budget rejections");
+    Require(afterCopy.evictions == afterReject.evictions, "fallback CPU copy was misattributed as eviction");
+    Require(FormatHostImportCounts(afterCopy).find("fallback copies") != std::string::npos, "FormatHostImportCounts omitted non-zero fallback copies");
+    words[0] = 0xaabbccddu;
+    {
+        GuestBufferMemory upload(window.importing);
+        upload.AddWritable(window.Address(2 * piece), 64);
+        upload.Upload(true);
+        upload.WriteBack();
+    }
+    Require(words[0] == 0xaabbccddu && words[1] == 0x55667788u, "mutated guest bytes were not preserved across repeated fallback copies");
+    NoteHostImportFrame();
+    NoteHostImportFrame();
+    Require(HostImportFor(window.importing, window.Address(2 * piece), 16) != nullptr, "budget-rejected range did not recover by evicting the aged filler");
+    const auto afterEvict = HostImportCounters();
+    Require(afterEvict.evictions == afterCopy.evictions + 1 && afterEvict.evictedImports >= afterCopy.evictedImports + 1 && afterEvict.evictedBytes >= afterCopy.evictedBytes + piece, "eviction was not attributed separately from budget rejections");
+    Require(FormatHostImportCounts(afterEvict).find("evictions") != std::string::npos, "FormatHostImportCounts omitted non-zero evictions");
+}
+
+void hostImportBudgetRejectRecoveryTests(const Context& context) {
+    constexpr std::size_t piece = 65536;
+    constexpr std::size_t largeBytes = std::size_t{128} << 20u;
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    auto* smallBlock = static_cast<std::uint8_t*>(::operator new(3 * piece, std::align_val_t{piece}));
+    auto* smallA = smallBlock;
+    auto* smallB = smallBlock + 2 * piece;
+    auto* large = static_cast<std::uint8_t*>(::operator new(largeBytes, std::align_val_t{piece}));
+    std::memset(smallA, 0x1a, piece);
+    std::memset(smallB, 0x2b, piece);
+    std::memset(large, 0x3c, piece);
+    struct Cleanup {
+        VkDevice device;
+        std::uint8_t* smallBlock;
+        std::uint8_t* smallA;
+        std::uint8_t* smallB;
+        std::uint8_t* large;
+        bool smallBAdded = true;
+        ~Cleanup() {
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(smallA);
+                if (smallBAdded) mutation.Remove(smallB);
+                mutation.Remove(large);
+            }
+            ClearHostImports(device);
+            SetHostImportBudget(0);
+            ::operator delete(smallBlock, std::align_val_t{piece});
+            ::operator delete(large, std::align_val_t{piece});
+        }
+    } cleanup{importing.device, smallBlock, smallA, smallB, large};
+    ClearHostImports(importing.device);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(smallA, piece, true, true, true);
+        mutation.Add(smallB, piece, true, true, true);
+        mutation.Add(large, largeBytes, true, true, true);
+    }
+    SetHostImportBudget(piece);
+    const auto addrA = reinterpret_cast<std::uintptr_t>(smallA);
+    const auto addrB = reinterpret_cast<std::uintptr_t>(smallB);
+    const auto addrLarge = reinterpret_cast<std::uintptr_t>(large) + 4096;
+    Require(HostImportFor(importing, addrA, 16) != nullptr, "initial 64 KiB import did not fit inside budget");
+    const auto accessIndex = static_cast<std::size_t>(ImportRequester::Access);
+    const auto before = HostImportCounters().requesters[accessIndex];
+    for (int request = 0; request < 8; ++request) {
+        Require(HostImportFor(importing, addrB, 16) == nullptr, "small range over full budget was unexpectedly imported");
+        Require(HostImportFor(importing, addrLarge, 16) == nullptr, "large windowed range over full budget was unexpectedly imported");
+    }
+    const auto after = HostImportCounters().requesters[accessIndex];
+    Require(after.refused - before.refused == 16 && after.remembered - before.remembered == 14, "repeated small and large budget rejections were not fast-pathed after the first refusal");
+    Require(after.rememberedBytes > before.rememberedBytes + 7 * piece, "remembered bytes did not account for both small and large windowed refusals");
+    {
+        GuestBufferMemory upload(importing);
+        upload.Upload(false);
+        upload.WriteBack();
+    }
+    NoteHostImportFrame();
+    NoteHostImportFrame();
+    Require(HostImportFor(importing, addrB, 16) != nullptr, "small range remained wedged after frame aging made filler evictable");
+    Require(HostImportFor(importing, addrA, 16) == nullptr && HostImportFor(importing, addrA, 16) == nullptr, "evicted smallA was imported while smallB filled the budget");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(smallB);
+        cleanup.smallBAdded = false;
+    }
+    Require(HostImportFor(importing, addrA, 16) != nullptr, "smallA did not recover after releasing smallB freed budget headroom");
+    Require(HostImportFor(importing, addrLarge, 16) == nullptr && HostImportFor(importing, addrLarge, 16) == nullptr, "large windowed range was imported while budget remained 64 KiB");
+    SetHostImportBudget(piece + (std::uint64_t{64} << 20u));
+    Require(HostImportFor(importing, addrLarge, 16) != nullptr, "large windowed range remained negatively cached after budget increased");
+}
+
+void hostImportStraddlingRefusalWindowTests(const Context& context) {
+    constexpr std::size_t piece = 65536;
+    constexpr std::size_t cellBytes = std::size_t{64} << 20u;
+    constexpr std::size_t largeBytes = 2 * cellBytes;
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    auto* large = static_cast<std::uint8_t*>(::operator new(largeBytes, std::align_val_t{piece}));
+    std::memset(large, 0x4d, piece);
+    std::memset(large + cellBytes - piece, 0x5e, 2 * piece);
+    struct Cleanup {
+        VkDevice device;
+        std::uint8_t* large;
+        ~Cleanup() {
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(large);
+            }
+            ClearHostImports(device);
+            SetHostImportBudget(0);
+            ::operator delete(large, std::align_val_t{piece});
+        }
+    } cleanup{importing.device, large};
+    ClearHostImports(importing.device);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(large, largeBytes, true, true, true);
+    }
+    SetHostImportBudget(cellBytes + (std::uint64_t{32} << 20u));
+    const auto base = reinterpret_cast<std::uintptr_t>(large);
+    Require(HostImportFor(importing, base + cellBytes - 16, 32) == nullptr, "straddling 128 MiB access over 96 MiB budget was unexpectedly imported");
+    const auto* cellImport = HostImportFor(importing, base + 4096, 16);
+    Require(cellImport != nullptr && cellImport->base == base && cellImport->bytes == cellBytes, "single-cell access inside 128 MiB range was falsely rejected after a larger straddling refusal");
+}
+
+void hostImportStalePathLiveImportTests(const Context& context) {
+    PieceWindow window(context);
+    constexpr auto piece = PieceWindow::Piece;
+    SetHostImportBudget(2 * piece);
+    window.Add(0, 2 * piece);
+    const auto* live = HostImportFor(window.importing, window.Address(0), 16);
+    Require(live != nullptr && live->base == window.Address(0) && live->bytes == 2 * piece, "initial two-piece import did not succeed");
+    {
+        GuestBufferMemory upload(window.importing);
+        upload.Upload(false);
+        upload.WriteBack();
+    }
+    window.Add(2 * piece, 2 * piece);
+    SetHostImportBudget(piece);
+    Require(HostImportFor(window.importing, window.Address(2 * piece), 16) == nullptr, "four-piece run over one-piece budget was unexpectedly imported");
+    window.Add(8 * piece, piece);
+    const auto* afterStale = HostImportFor(window.importing, window.Address(0), 16);
+    Require(afterStale == live, "stale-registry HostImportFor hid a live import behind an overlapping larger refusal");
+    window.Remove(8 * piece);
+    const auto* afterStaleJoined = HostImportJoinedFor(window.importing, window.Address(0), 16);
+    Require(afterStaleJoined == live, "stale-registry HostImportJoinedFor hid a live import behind an overlapping larger refusal");
+}
+
+void hostImportIdleReleaseClearsRefusalTests(const Context& context) {
+    constexpr std::size_t piece = 65536;
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    auto* blockA = static_cast<std::uint8_t*>(::operator new(piece, std::align_val_t{piece}));
+    auto* blockC = static_cast<std::uint8_t*>(::operator new(piece, std::align_val_t{piece}));
+    auto* blockB = static_cast<std::uint8_t*>(::operator new(2 * piece, std::align_val_t{piece}));
+    struct Cleanup {
+        VkDevice device;
+        std::uint8_t* a;
+        std::uint8_t* c;
+        std::uint8_t* b;
+        ~Cleanup() {
+            SetHostImportIdle(std::chrono::steady_clock::duration::zero());
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(a);
+                mutation.Remove(c);
+                mutation.Remove(b);
+            }
+            ClearHostImports(device);
+            SetHostImportBudget(0);
+            ::operator delete(a, std::align_val_t{piece});
+            ::operator delete(c, std::align_val_t{piece});
+            ::operator delete(b, std::align_val_t{piece});
+        }
+    } cleanup{importing.device, blockA, blockC, blockB};
+    ClearHostImports(importing.device);
+    SetHostImportIdle(std::chrono::steady_clock::duration::zero());
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(blockA, piece, true, true, true);
+        mutation.Add(blockC, piece, true, true, true);
+        mutation.Add(blockB, 2 * piece, true, true, true);
+    }
+    SetHostImportBudget(2 * piece);
+    const auto addrA = reinterpret_cast<std::uintptr_t>(blockA);
+    const auto addrC = reinterpret_cast<std::uintptr_t>(blockC);
+    const auto addrB = reinterpret_cast<std::uintptr_t>(blockB);
+    Require(HostImportFor(importing, addrA, 16) != nullptr, "idle-release refusal test failed to import blockA");
+    {
+        GuestBufferMemory upload(importing);
+        upload.Upload(false);
+        upload.WriteBack();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    NoteHostImportFrame();
+    NoteHostImportFrame();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    Require(HostImportFor(importing, addrC, 16) != nullptr, "idle-release refusal test failed to import blockC");
+    const auto accessCounts = [] { return HostImportCounters().requesters[static_cast<std::size_t>(ImportRequester::Access)]; };
+    const auto beforeRemember = accessCounts().remembered;
+    Require(HostImportFor(importing, addrB, 16) == nullptr, "blockB was unexpectedly imported while blockA and blockC filled the budget");
+    Require(HostImportFor(importing, addrB, 16) == nullptr, "second blockB lookup was unexpectedly imported");
+    const auto afterRemember = accessCounts().remembered;
+    Require(afterRemember == beforeRemember + 1, "repeated blockB refusal was not remembered");
+    const auto idleBefore = HostImportCounters().idleReleased;
+    SetHostImportIdle(std::chrono::milliseconds(50));
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(HostImportFor(importing, addrB, 16) == nullptr, "blockB was unexpectedly imported while blockC still pinned one piece");
+    }
+    const auto afterSweep = HostImportCounters();
+    Require(afterSweep.idleReleased == idleBefore + 1, "remembered refusal suppressed idle host-import release");
+    Require(afterSweep.requesters[static_cast<std::size_t>(ImportRequester::Access)].remembered == afterRemember, "idle release did not invalidate blockB remembered refusal");
+    Require(!HostImportCovers(importing, addrA, 16) && HostImportCovers(importing, addrC, 16), "idle sweep did not release only blockA");
+}
+
 void importDeviceBudgetTests() {
     constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
     constexpr std::uint64_t GiB = std::uint64_t{1} << 30u;
@@ -6290,6 +6537,11 @@ void RunHostImportValidityTests(const Context& context, const BdaTestAccess& acc
     importValidityHeldGrowthTests(context);
     importValidityGrowthBoundTests(context);
     importValidityCachedBudgetTests(context);
+    hostImportBudgetRejectAttributionTests(context);
+    hostImportBudgetRejectRecoveryTests(context);
+    hostImportStraddlingRefusalWindowTests(context);
+    hostImportStalePathLiveImportTests(context);
+    hostImportIdleReleaseClearsRefusalTests(context);
     std::cout << "host imports stay while their ranges are unchanged and retire when their backing changes\n";
 }
 
@@ -6667,6 +6919,11 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     evictingRefusalBlockRangesTests(context);
     evictingRefusalJoinTests(context);
     evictingRefusalStepDownTests(context);
+    hostImportBudgetRejectAttributionTests(context);
+    hostImportBudgetRejectRecoveryTests(context);
+    hostImportStraddlingRefusalWindowTests(context);
+    hostImportStalePathLiveImportTests(context);
+    hostImportIdleReleaseClearsRefusalTests(context);
     importDeviceBudgetTests();
     importMixedAllocationErrorTests(context);
     importCeilingTests(context, access, false);

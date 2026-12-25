@@ -263,7 +263,37 @@ struct RetiredImport;
 std::atomic<std::uint64_t> retiredPinnedBytes{0};
 std::atomic<std::uint64_t> retiredLabelBytes{0};
 std::atomic<bool> retiredPinnedReleased{false};
+std::atomic<std::uint64_t> fallbackCopies{0};
+std::atomic<std::uint64_t> fallbackCopyBytes{0};
 constexpr std::uint64_t HeapRetryBuilds = 64;
+
+using TraceClock = AgcDriver::TraceThread::Clock;
+
+AgcDriver::TraceThread* activeTraceThread() noexcept {
+    return AgcDriver::PerformanceTrace::Recording() ? AgcDriver::PerformanceTrace::Thread() : nullptr;
+}
+
+void traceBudgetReject(AgcDriver::TraceThread* trace, TraceClock::time_point start, std::uint64_t bytes, bool remembered) noexcept {
+    if (trace == nullptr) return;
+    trace->Add(remembered ? "HostImport.BudgetRejectRemembered" : "HostImport.BudgetReject", nullptr, start, TraceClock::now());
+    trace->Count(remembered ? "Graphics.HostImport.BudgetRejectRemembered" : "Graphics.HostImport.BudgetReject", 1);
+    trace->Count(remembered ? "Graphics.HostImport.BudgetRejectRemembered.bytes" : "Graphics.HostImport.BudgetReject.bytes", bytes);
+}
+
+void traceEvict(AgcDriver::TraceThread* trace, TraceClock::time_point start, std::uint64_t imports, std::uint64_t bytes) noexcept {
+    if (trace == nullptr || imports == 0) return;
+    trace->Add("HostImport.Evict", nullptr, start, TraceClock::now());
+    trace->Count("Graphics.HostImport.Evict", 1);
+    trace->Count("Graphics.HostImport.Evict.imports", imports);
+    trace->Count("Graphics.HostImport.Evict.bytes", bytes);
+}
+
+void traceFallbackCopy(AgcDriver::TraceThread* trace, TraceClock::time_point start, std::uint64_t bytes) noexcept {
+    if (trace == nullptr) return;
+    trace->Add("HostImport.FallbackCopy", nullptr, start, TraceClock::now());
+    trace->Count("Graphics.HostImport.FallbackCopy", 1);
+    trace->Count("Graphics.HostImport.FallbackCopy.bytes", bytes);
+}
 
 bool importUseTraced() {
     static const bool traced = std::getenv("APS5_TRACE_HOST_MEMORY") != nullptr;
@@ -362,8 +392,13 @@ struct EvictingRefusal {
     std::uint64_t floor;
     std::uint64_t ready;
     std::uint64_t readyHeld;
+    std::uint64_t rangeWindow;
+    std::uint64_t maxBytes;
+    std::uint64_t reserved;
+    std::uint64_t minRangeBytes;
     bool joined;
     bool immediate;
+    bool steppedDown;
 };
 
 #ifdef _WIN32
@@ -564,6 +599,9 @@ struct HostImports {
     std::map<std::uint64_t, std::uint64_t> spaceUses;
     bool dmaBufSelected = false;
     std::uint64_t budgetRefusals = 0;
+    std::uint64_t evictions = 0;
+    std::uint64_t evictedImports = 0;
+    std::uint64_t evictedBytes = 0;
     std::array<const HostImport*, 16> recentImports{};
     std::uint64_t recentEpoch = std::numeric_limits<std::uint64_t>::max();
     std::size_t recentSize = 0;
@@ -2300,7 +2338,10 @@ void rewatchRetired(const HostImports& state, std::vector<std::pair<std::uint64_
 }
 
 std::uint64_t retireLeastRecent(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t wanted, std::uint64_t begin, std::uint64_t end) {
+    auto* const trace = activeTraceThread();
+    const auto traceStart = trace != nullptr ? TraceClock::now() : TraceClock::time_point{};
     std::uint64_t freed = 0;
+    std::uint64_t evicted = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
     while (freed < wanted) {
         auto oldest = state.imports.end();
@@ -2310,10 +2351,17 @@ std::uint64_t retireLeastRecent(const Context& context, HostImports& state, cons
         }
         if (oldest == state.imports.end()) break;
         freed += oldest->second.pinnedBytes;
+        ++evicted;
         noteRetiredUnwatched(unwatched, oldest->second, lease);
         retireImport(context.device, state, oldest, lease);
     }
     rewatchRetired(state, std::move(unwatched));
+    if (evicted != 0) {
+        ++state.evictions;
+        state.evictedImports += evicted;
+        state.evictedBytes += freed;
+        traceEvict(trace, traceStart, evicted, freed);
+    }
     return freed;
 }
 
@@ -2583,7 +2631,7 @@ ImportRun windowRun(const HostImports& state, ImportRun run, std::uint64_t begin
 
 const HostImport* peekImport(const HostImports& state, std::uint64_t begin, std::uint64_t end);
 const HostImport* findImport(HostImports& state, std::uint64_t begin, std::uint64_t end);
-const HostImport* importRunAt(const Context& context, HostImports& state, ImportRun run, bool joined, std::uint64_t address, const GuestAllocations::Lease& lease, std::uint64_t end, bool evict, ImportRequester requester);
+const HostImport* importRunAt(const Context& context, HostImports& state, ImportRun run, bool joined, std::uint64_t address, const GuestAllocations::Lease& lease, std::uint64_t end, bool evict, ImportRequester requester, bool steppedDown = false);
 
 std::optional<std::pair<std::uint64_t, std::uint64_t>> desiredRun(const GuestAllocations::Lease& lease, std::uint64_t address, std::uint64_t alignment) {
     const auto limit = importMaxBytes.load(std::memory_order_relaxed);
@@ -2736,6 +2784,8 @@ struct ImportConstruction {
 void ensurePinWaiter();
 
 const HostImport* importAllocation(const Context& context, HostImports& state, std::uint64_t address, const GuestAllocations::Lease& lease, ImportRequester requester, std::uint64_t end = 0, bool evict = true, std::uint64_t largest = std::numeric_limits<std::uint64_t>::max()) {
+    auto* const trace = activeTraceThread();
+    const auto traceStart = trace != nullptr ? TraceClock::now() : TraceClock::time_point{};
     ensurePinWaiter();
 #ifdef _WIN32
     settleUnwatchedImports(context, state);
@@ -2760,7 +2810,9 @@ const HostImport* importAllocation(const Context& context, HostImports& state, s
         ++counts.refused;
         counts.refusedBytes += lease[index]->bytes;
         ++counts.remembered;
+        counts.rememberedBytes += lease[index]->bytes;
         ++state.budgetRefusals;
+        traceBudgetReject(trace, traceStart, lease[index]->bytes, true);
         return nullptr;
     }
     const auto bounds = importRunBounds(lease, address, largest, budget);
@@ -2772,7 +2824,7 @@ const HostImport* importAllocation(const Context& context, HostImports& state, s
     auto run = bounds.found ? leasedRun(lease, bounds.first, bounds.last) : ImportRun{};
     if (end != 0) run = windowRun(state, std::move(run), address, end, context.hostImportAlignment, window);
     if (run.ranges.empty()) return nullptr;
-    return importRunAt(context, state, std::move(run), false, address, lease, end, evict, requester);
+    return importRunAt(context, state, std::move(run), false, address, lease, end, evict, requester, largest != std::numeric_limits<std::uint64_t>::max());
 }
 
 struct ImportPiece {
@@ -2889,8 +2941,12 @@ const HostImport* importJoined(const Context& context, HostImports& state, std::
 
 bool reserveLabelImport(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t base, std::uint64_t bytes) {
     if (bytes > LabelImportLimit) return false;
+    auto* const trace = activeTraceThread();
+    const auto traceStart = trace != nullptr ? TraceClock::now() : TraceClock::time_point{};
     std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
     bool reserved = true;
+    std::uint64_t evicted = 0;
+    std::uint64_t freed = 0;
     while (state.labelBytes + bytes > LabelImportLimit) {
         auto oldest = state.imports.end();
         for (auto it = state.imports.begin(); it != state.imports.end(); ++it) {
@@ -2901,14 +2957,24 @@ bool reserveLabelImport(const Context& context, HostImports& state, const GuestA
             reserved = false;
             break;
         }
+        freed += oldest->second.pinnedBytes;
+        ++evicted;
         noteRetiredUnwatched(unwatched, oldest->second, lease);
         retireImport(context.device, state, oldest, lease);
     }
     rewatchRetired(state, std::move(unwatched));
+    if (evicted != 0) {
+        ++state.evictions;
+        state.evictedImports += evicted;
+        state.evictedBytes += freed;
+        traceEvict(trace, traceStart, evicted, freed);
+    }
     return reserved;
 }
 
-const HostImport* importRunAt(const Context& context, HostImports& state, ImportRun run, bool joined, std::uint64_t address, const GuestAllocations::Lease& lease, std::uint64_t end, bool evict, ImportRequester requester) {
+const HostImport* importRunAt(const Context& context, HostImports& state, ImportRun run, bool joined, std::uint64_t address, const GuestAllocations::Lease& lease, std::uint64_t end, bool evict, ImportRequester requester, bool steppedDown) {
+    auto* const perfTrace = activeTraceThread();
+    const auto traceStart = perfTrace != nullptr ? TraceClock::now() : TraceClock::time_point{};
     auto& counts = state.counts[static_cast<std::size_t>(requester)];
     const auto base = run.base;
     const auto bytes = run.bytes;
@@ -2928,6 +2994,23 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
 #ifdef __APPLE__
     if (GuestWriteWatch::GuestWriteWatchResolveReadTrapsLater_nid_postfix(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes))) return nullptr;
 #endif
+    const auto containing = std::find_if(run.ranges.begin(), run.ranges.end(), [address](const auto& range) { return address >= range->address && address < range->address + range->bytes; });
+    const auto budget = effectiveBudget(context, state);
+    if (const auto remembered = state.evictingRefusals.find({base, bytes}); evict && requester != ImportRequester::Label && !state.mirrorsYield && remembered != state.evictingRefusals.end()) {
+        const auto currentReserved = state.heapOwedBytes != 0 && requester != ImportRequester::Build && (base + bytes <= state.heapOwedBase || base >= state.heapOwedBase + state.heapOwedBytes) ? state.heapOwedBytes : 0;
+        if (remembered->second.joined == joined && currentReserved >= remembered->second.reserved && evictingRefusalCurrent(state, remembered->second, budget) && sameRun(remembered->second, run)) {
+            ++counts.refused;
+            counts.refusedBytes += bytes;
+            ++counts.remembered;
+            counts.rememberedBytes += bytes;
+            if (!joined && budget < remembered->second.budget) oweGrowth(context, state, lease, base, bytes, GrowthBlock::Budget, budget);
+            const auto room = remembered->second.room - std::min(remembered->second.room, remembered->second.budget - budget);
+            if (stepDown && containing != run.ranges.end() && room >= (*containing)->bytes) return importAllocation(context, state, address, lease, requester, end, evict, std::min(bytes / 2, room));
+            traceBudgetReject(perfTrace, traceStart, bytes, true);
+            return nullptr;
+        }
+        state.evictingRefusals.erase(remembered);
+    }
 #ifdef _WIN32
     if (aliasOverlapsDirectImport(state, base, bytes)) {
         const auto pages = importPages(base, bytes);
@@ -2937,20 +3020,6 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     if (const auto failed = failures.find(base); !stepDown && failed != failures.end()) {
         if (sameRun(failed->second, run)) return nullptr;
         failures.erase(failed);
-    }
-    const auto budget = effectiveBudget(context, state);
-    const auto containing = std::find_if(run.ranges.begin(), run.ranges.end(), [address](const auto& range) { return address >= range->address && address < range->address + range->bytes; });
-    if (const auto remembered = state.evictingRefusals.find({base, bytes}); evict && requester != ImportRequester::Label && !state.mirrorsYield && remembered != state.evictingRefusals.end()) {
-        if (remembered->second.joined == joined && evictingRefusalCurrent(state, remembered->second, budget) && sameRun(remembered->second, run)) {
-            ++counts.refused;
-            counts.refusedBytes += bytes;
-            ++counts.remembered;
-            if (!joined) oweGrowth(context, state, lease, base, bytes, GrowthBlock::Budget, budget);
-            const auto room = remembered->second.room - std::min(remembered->second.room, remembered->second.budget - budget);
-            if (stepDown && containing != run.ranges.end() && room >= (*containing)->bytes) return importAllocation(context, state, address, lease, requester, end, evict, std::min(bytes / 2, room));
-            return nullptr;
-        }
-        state.evictingRefusals.erase(remembered);
     }
     if (requester == ImportRequester::ColorTarget) {
 #ifdef _WIN32
@@ -2998,6 +3067,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     if (label && !reserveLabelImport(context, state, lease, base, bytes)) {
         ++counts.refused;
         counts.refusedBytes += bytes;
+        traceBudgetReject(perfTrace, traceStart, bytes, false);
         return nullptr;
     }
     const auto evictable = !label && evict && live + bytes > budget ? std::min(evictableBytes(state, base, base + bytes, ready, readyHeld), freed ? std::numeric_limits<std::uint64_t>::max() : immediate ? allowance - retired - replaced : 0) : 0;
@@ -3035,10 +3105,15 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             std::fprintf(stderr, "[gpu] host import budget: %llu MiB pinned of %llu MiB (%s); %llu imports (%llu MiB) refused so far, %llu of them remembered, last 0x%llx+0x%llx by %s\n", static_cast<unsigned long long>(pinned >> 20u), static_cast<unsigned long long>(budget >> 20u), budgetSource(context, state, budget).c_str(), static_cast<unsigned long long>(refused), static_cast<unsigned long long>(refusedBytes >> 20u), static_cast<unsigned long long>(remembered), static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), ImportRequesterName(requester));
         }
         const auto room = budget + evictable > live ? budget + evictable - live : 0;
-        if (evict) state.evictingRefusals.insert_or_assign(std::pair{base, bytes}, EvictingRefusal{base, bytes, GuestAllocations::Mapped(run.ranges.begin(), run.ranges.end()), state.epoch, state.framesEnded, pinned, budget, room, importWindow.load(std::memory_order_relaxed), state.buildFloor, ready, readyHeld, joined, freed});
+        if (evict) {
+            std::uint64_t minRangeBytes = std::numeric_limits<std::uint64_t>::max();
+            for (const auto& range : run.ranges) minRangeBytes = std::min(minRangeBytes, range->bytes);
+            state.evictingRefusals.insert_or_assign(std::pair{base, bytes}, EvictingRefusal{base, bytes, GuestAllocations::Mapped(run.ranges.begin(), run.ranges.end()), state.epoch, state.framesEnded, pinned, budget, room, importWindow.load(std::memory_order_relaxed), state.buildFloor, ready, readyHeld, rangeImportWindow.load(std::memory_order_relaxed), importMaxBytes.load(std::memory_order_relaxed), reserved, minRangeBytes, joined, freed, steppedDown});
+        }
         if (stepDown && containing != run.ranges.end() && room >= (*containing)->bytes) return importAllocation(context, state, address, lease, requester, end, evict, std::min(bytes / 2, room));
         if (containing != run.ranges.end() && run.ranges.size() > 1) remember((*containing)->address, (*containing)->bytes, GuestAllocations::Mapped{*containing});
         ++state.budgetRefusals;
+        traceBudgetReject(perfTrace, traceStart, bytes, false);
         return nullptr;
     }
 #ifdef _WIN32
@@ -3532,8 +3607,65 @@ const HostImport* findImport(HostImports& state, std::uint64_t begin, std::uint6
     return entry;
 }
 
+const EvictingRefusal* rememberedEvictingRefusal(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end, ImportRequester requester) {
+    if (state.evictingRefusals.empty() || requester == ImportRequester::Label || state.mirrorsYield) return nullptr;
+    auto it = state.evictingRefusals.upper_bound({begin, std::numeric_limits<std::uint64_t>::max()});
+    if (it == state.evictingRefusals.begin()) return nullptr;
+    --it;
+    while (it->second.joined || it->second.steppedDown || it->second.base + it->second.bytes < end) {
+        if (it == state.evictingRefusals.begin() || it->second.base + it->second.bytes <= begin) return nullptr;
+        --it;
+    }
+    const auto& refusal = it->second;
+    if (refusal.base > begin || refusal.base + refusal.bytes < end) return nullptr;
+    if (refusal.rangeWindow != rangeImportWindow.load(std::memory_order_relaxed) || refusal.maxBytes != importMaxBytes.load(std::memory_order_relaxed)) {
+        state.evictingRefusals.erase(it);
+        return nullptr;
+    }
+    const auto budget = effectiveBudget(context, state);
+    const auto reserved = state.heapOwedBytes != 0 && requester != ImportRequester::Build && (refusal.base + refusal.bytes <= state.heapOwedBase || refusal.base >= state.heapOwedBase + state.heapOwedBytes) ? state.heapOwedBytes : 0;
+    if (!evictingRefusalCurrent(state, refusal, budget) || reserved < refusal.reserved) {
+        state.evictingRefusals.erase(it);
+        return nullptr;
+    }
+    const bool stepDown = refusal.ranges.size() > 1 && refusal.window != 0;
+    const auto room = refusal.room - std::min(refusal.room, refusal.budget - budget);
+    if (stepDown && room >= refusal.minRangeBytes) return nullptr;
+    if (refusal.ranges.size() == 1 && refusal.rangeWindow != 0) {
+        const auto range = refusal.ranges.front().lock();
+        if (!range) {
+            state.evictingRefusals.erase(it);
+            return nullptr;
+        }
+        if (range->bytes > refusal.rangeWindow) {
+            if (refusal.bytes > refusal.rangeWindow) return nullptr;
+            const auto bounds = importWindowBounds(*range, begin, end, context.hostImportAlignment, refusal.rangeWindow);
+            if (!bounds || bounds->first > refusal.base || bounds->second < refusal.base + refusal.bytes) return nullptr;
+        }
+    }
+    if (budget < refusal.budget) {
+        if (const auto grown = state.growth.find(refusal.base); grown != state.growth.end() && grown->second.end == refusal.base + refusal.bytes && grown->second.blocked == GrowthBlock::Budget) {
+            grown->second.budget = budget;
+            state.growthFloor = std::min(state.growthFloor, budget);
+        }
+    }
+    return &refusal;
+}
+
 const HostImport* importAccess(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end, const GuestAllocations::Lease& lease, ImportRequester requester) {
-    if (!runCovers(lease, begin, end)) return findImport(state, begin, end);
+    if (const auto* entry = findImport(state, begin, end)) return entry;
+    auto* const trace = activeTraceThread();
+    const auto traceStart = trace != nullptr ? TraceClock::now() : TraceClock::time_point{};
+    if (const auto* refused = rememberedEvictingRefusal(context, state, begin, end, requester)) {
+        auto& counts = state.counts[static_cast<std::size_t>(requester)];
+        ++counts.refused;
+        counts.refusedBytes += refused->bytes;
+        ++counts.remembered;
+        counts.rememberedBytes += refused->bytes;
+        traceBudgetReject(trace, traceStart, refused->bytes, true);
+        return nullptr;
+    }
+    if (!runCovers(lease, begin, end)) return nullptr;
     const auto* entry = importAllocation(context, state, begin, lease, requester, end);
     return entry != nullptr && findImport(state, begin, end) == entry ? entry : nullptr;
 }
@@ -6024,7 +6156,7 @@ const char* ImportRequesterName(ImportRequester requester) {
 HostImportCounts HostImportCounters() {
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
-    return {state.imports.size(), state.liveBytes, state.counts, state.growth.size(), state.budgetChecks, retiredPinnedBytes.load(std::memory_order_acquire), state.credited, state.creditedBytes, state.labelBytes, state.idleReleased, state.idleReleasedBytes};
+    return {state.imports.size(), state.liveBytes, state.counts, state.growth.size(), state.budgetChecks, retiredPinnedBytes.load(std::memory_order_acquire), state.credited, state.creditedBytes, state.labelBytes, state.idleReleased, state.idleReleasedBytes, state.evictions, state.evictedImports, state.evictedBytes, fallbackCopies.load(std::memory_order_relaxed), fallbackCopyBytes.load(std::memory_order_relaxed)};
 }
 
 std::string FormatHostImportCounts(const HostImportCounts& counts) {
@@ -6069,6 +6201,16 @@ std::string FormatHostImportCounts(const HostImportCounts& counts) {
         char idle[96];
         std::snprintf(idle, sizeof(idle), "; %llu (%.1f MiB) released while idle", static_cast<unsigned long long>(counts.idleReleased), counts.idleReleasedBytes / 1048576.0);
         requesters += idle;
+    }
+    if (counts.evictions != 0) {
+        char evicted[96];
+        std::snprintf(evicted, sizeof(evicted), "; %llu evictions (%llu imports, %.1f MiB)", static_cast<unsigned long long>(counts.evictions), static_cast<unsigned long long>(counts.evictedImports), counts.evictedBytes / 1048576.0);
+        requesters += evicted;
+    }
+    if (counts.fallbackCopies != 0) {
+        char copies[96];
+        std::snprintf(copies, sizeof(copies), "; %llu fallback copies (%.1f MiB)", static_cast<unsigned long long>(counts.fallbackCopies), counts.fallbackCopyBytes / 1048576.0);
+        requesters += copies;
     }
     return text + requesters;
 }
@@ -6151,21 +6293,32 @@ std::uint64_t HostImportsSettled() {
 
 const HostImport* HostImportFor(const Context& context, std::uint64_t address, std::size_t bytes, ImportRequester requester) {
     if (context.hostImportAlignment == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return nullptr;
+    auto* const trace = activeTraceThread();
+    const auto traceStart = trace != nullptr ? TraceClock::now() : TraceClock::time_point{};
     ensurePinWaiter();
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
 #ifdef _WIN32
     settleUnwatchedImports(context, state);
 #endif
+    const auto end = address + bytes;
     const bool sweep = idleSweepDue(state);
-    // A hit is only valid while the registry has not changed since the imports were reconciled.
     if (!sweep && (!importsStale(context, state) || refreshedFromLoggedChanges(context, state))) {
-        if (const auto* entry = findImport(state, address, address + bytes)) return entry;
+        if (const auto* entry = findImport(state, address, end)) return entry;
+        if (const auto* refused = rememberedEvictingRefusal(context, state, address, end, requester)) {
+            auto& counts = state.counts[static_cast<std::size_t>(requester)];
+            ++counts.refused;
+            counts.refusedBytes += refused->bytes;
+            ++counts.remembered;
+            counts.rememberedBytes += refused->bytes;
+            traceBudgetReject(trace, traceStart, refused->bytes, true);
+            return nullptr;
+        }
     }
     const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
     refreshImports(context, state, lease);
-    if (sweep) retireIdleImports(context, state, lease, address, address + bytes);
-    return importAccess(context, state, address, address + bytes, lease, requester);
+    if (sweep) retireIdleImports(context, state, lease, address, end);
+    return importAccess(context, state, address, end, lease, requester);
 }
 
 void RequireGpuLockBeforeImports(const char* where) {
@@ -9148,6 +9301,8 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
 
 void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     AgcDriver::PerformanceTimer cpuCopyTiming("GuestBuffer.CpuCopy");
+    auto* const trace = activeTraceThread();
+    const auto traceStart = trace != nullptr ? TraceClock::now() : TraceClock::time_point{};
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto bytes = region.end - region.begin;
     const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | (addressable ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u);
@@ -9288,6 +9443,9 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferUpload, readBytes);
     region.snapshot.clear();
     if (uploadGeneration != 0 && uploadUnchanged(region.begin, region.sparse, region.backed, static_cast<std::size_t>(allocated), uploadGeneration)) insertUploaded(context, region.begin, region.backed, static_cast<std::size_t>(allocated), usage, region.buffer, uploadGeneration);
+    fallbackCopies.fetch_add(1, std::memory_order_relaxed);
+    fallbackCopyBytes.fetch_add(readBytes, std::memory_order_relaxed);
+    traceFallbackCopy(trace, traceStart, readBytes);
     if (profile) readUs.fetch_add(microsecondsSince(readStart), std::memory_order_relaxed);
     if (profile) {
         static AgcDriver::Mutex reasonsMutex;
