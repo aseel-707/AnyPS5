@@ -253,10 +253,18 @@ bool WritesMemory(IrOpcode opcode) {
         image == ImageAccess::Write || image == ImageAccess::Atomic || opcode == IrOpcode::Barrier || opcode == IrOpcode::StoreVectorWindow || opcode == IrOpcode::StoreSplitState;
 }
 
+bool TwoLaneBdaGroupingDisabled() {
+    static const bool disabled = std::getenv("APS5_NO_TWO_LANE_BDA_GROUPING") != nullptr;
+    return disabled;
+}
+
 std::vector<std::pair<const IrValue*, std::uint32_t>> AdjacentBdaLoads(const SpirvEmitterState& state, const IrValue& inst, const MemoryInfo& mem) {
     std::vector<std::pair<const IrValue*, std::uint32_t>> members;
     const IrBlock* block = inst.Parent();
-    if (block == nullptr || state.laneCount != 1u || (mem.offset & 3u) != 0u) return members;
+    const bool sharedTwoLane = state.laneCount == 2u && !TwoLaneBdaGroupingDisabled() &&
+        inst.Type() != IrType::Void && !IrOpcodeHasSideEffects(inst.Opcode()) &&
+        state.sharedLaneValues.contains(&inst);
+    if (block == nullptr || (state.laneCount != 1u && !sharedTwoLane) || (mem.offset & 3u) != 0u) return members;
     const auto& instructions = block->Instructions();
     auto next = std::find(instructions.begin(), instructions.end(), &inst);
     if (next == instructions.end()) return members;
@@ -267,6 +275,7 @@ std::vector<std::pair<const IrValue*, std::uint32_t>> AdjacentBdaLoads(const Spi
             if (WritesMemory(other->Opcode())) break;
             continue;
         }
+        if (sharedTwoLane && !state.sharedLaneValues.contains(other)) continue;
         const auto& otherMemory = state.program.Resources().memoryInfo.at(other->Flags<MemoryFlags>().index);
         if (otherMemory.planningOnly || otherMemory.kind != mem.kind || otherMemory.addressIsFull != mem.addressIsFull || otherMemory.coherent != mem.coherent || other->ArgumentCount() != inst.ArgumentCount()) continue;
         bool sameArguments = true;
