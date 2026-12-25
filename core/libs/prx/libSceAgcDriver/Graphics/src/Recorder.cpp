@@ -2033,13 +2033,13 @@ bool Recorder::storedBytesLocked(std::uint64_t address, std::span<std::byte> byt
     return true;
 }
 
-Recorder::OwnLabel Recorder::UnlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue) {
+Recorder::OwnLabel Recorder::UnlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue, bool allQueues) {
     std::lock_guard tableLock(labelTableMutex);
     if (labelTableOwner == nullptr) return {};
-    return labelTableOwner->unlandedOwnLabel(address, bytes, queue);
+    return labelTableOwner->unlandedOwnLabel(address, bytes, queue, allQueues);
 }
 
-Recorder::OwnLabel Recorder::unlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue) const {
+Recorder::OwnLabel Recorder::unlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue, bool allQueues) const {
     OwnLabel own;
     if ((labels.empty() && queuedLabels.empty()) || (bytes != 4 && bytes != 8) || address % 4 != 0) return own;
     for (std::size_t offset = 0; offset < bytes; offset += 4) {
@@ -2047,7 +2047,7 @@ Recorder::OwnLabel Recorder::unlandedOwnLabel(std::uint64_t address, std::size_t
         const LabelEntry* entry = nullptr;
         if (const auto found = labels.find(dword); found != labels.end()) entry = &found->second;
         if (const auto queued = queuedLabels.find(dword); queued != queuedLabels.end() && (entry == nullptr || queued->second.stamp > entry->stamp)) entry = &queued->second;
-        if (entry == nullptr || entry->queue != queue || entry->overwritten) continue;
+        if (entry == nullptr || (!allQueues && entry->queue != queue) || entry->overwritten) continue;
         own.value |= static_cast<std::uint64_t>(entry->value) << (offset * 8u);
         own.mask |= 0xffffffffull << (offset * 8u);
     }

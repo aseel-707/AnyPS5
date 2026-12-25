@@ -159,8 +159,13 @@ void PollSleep() {
 #endif
 }
 
+bool CrossQueueUnlandedLabelCheck() {
+    static const bool enabled = std::getenv("APS5_NO_CROSS_QUEUE_UNLANDED_LABEL_CHECK") == nullptr;
+    return enabled;
+}
+
 bool OwnStoreRejects(std::span<const std::uint32_t> packet, std::uint64_t awaited, std::size_t bytes, std::uint32_t queue) {
-    const auto own = Graphics::Recorder::UnlandedOwnLabel(awaited, bytes, queue);
+    const auto own = Graphics::Recorder::UnlandedOwnLabel(awaited, bytes, queue, CrossQueueUnlandedLabelCheck());
     if (own.mask == 0) return false;
     const std::uint64_t memory = Pm4::LoadLabel(awaited, bytes);
     return !Pm4::WaitComparesValue(packet, (memory & ~own.mask) | own.value);
