@@ -69,7 +69,12 @@ bool NanTest(const Module& module, std::uint32_t id) {
     return magnitude != module.definitions.end() && magnitude->second.opcode == spv::OpBitwiseAnd && magnitude->second.operands.size() == 2 && Constant(module, magnitude->second.operands[1], 0x7fffffffu);
 }
 
-std::uint32_t NanSelectsOnResult(const Module& module, std::uint32_t result) {
+bool IsNanOp(const Module& module, std::uint32_t id) {
+    const auto compare = module.definitions.find(id);
+    return compare != module.definitions.end() && compare->second.opcode == spv::OpIsNan;
+}
+
+std::uint32_t NanSelectsOnResult(const Module& module, std::uint32_t result, bool inlineNanRepairs) {
     std::uint32_t value = result;
     std::uint32_t selects = 0;
     for (bool advanced = true; advanced;) {
@@ -82,7 +87,7 @@ std::uint32_t NanSelectsOnResult(const Module& module, std::uint32_t result) {
                 advanced = true;
                 break;
             }
-            if (instruction.opcode == spv::OpSelect && instruction.operands.size() == 3 && instruction.operands[2] == value && NanTest(module, instruction.operands[0])) {
+            if (instruction.opcode == spv::OpSelect && instruction.operands.size() == 3 && instruction.operands[2] == value && (inlineNanRepairs ? IsNanOp(module, instruction.operands[0]) : NanTest(module, instruction.operands[0]))) {
                 value = user->second;
                 ++selects;
                 advanced = true;
@@ -93,7 +98,7 @@ std::uint32_t NanSelectsOnResult(const Module& module, std::uint32_t result) {
     return selects;
 }
 
-std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code) {
+std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code, bool inlineNanRepairs) {
     const std::array<std::uint32_t, 4> userData{0x10000000u, 0x00100000u, 0x40u, 0x00027facu};
     const std::array<std::uint32_t, 2> capabilities{1u, 61u};
     const std::array<std::string_view, 1> extensions{"SPV_KHR_storage_buffer_storage_class"};
@@ -112,6 +117,7 @@ std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code) {
     request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
     request.target.maxWorkgroupInvocations = 1024;
     request.target.maxWorkgroupSharedMemoryBytes = 49152;
+    request.target.inlineNanRepairs = inlineNanRepairs;
     request.layout = {0, 0, 0, 128};
     request.useCache = false;
     const auto result = Recompile(request);
@@ -129,20 +135,22 @@ alignas(256) constexpr std::array<std::uint32_t, 11> Chain{
 
 int main() {
     try {
-        const auto module = Parse(Recompiled(Chain));
         bool passed = true;
-        for (std::size_t kind = 0; kind < 2; ++kind) {
-            const char* name = kind == 0 ? "v_add_f32" : "v_sub_f32/v_subrev_f32";
-            if (module.results[kind].empty()) {
-                std::printf("FAIL: no %s result in the module\n", name);
-                passed = false;
-                continue;
-            }
-            for (const auto result : module.results[kind]) {
-                const auto selects = NanSelectsOnResult(module, result);
-                if (selects != 1u) {
-                    std::printf("FAIL: the %s result %u passes %u NaN selects before the register holds it, expected 1\n", name, result, selects);
+        for (const bool inlineNanRepairs : {false, true}) {
+            const auto module = Parse(Recompiled(Chain, inlineNanRepairs));
+            for (std::size_t kind = 0; kind < 2; ++kind) {
+                const char* name = kind == 0 ? "v_add_f32" : "v_sub_f32/v_subrev_f32";
+                if (module.results[kind].empty()) {
+                    std::printf("FAIL: no %s result in the module (inlineNanRepairs=%d)\n", name, inlineNanRepairs ? 1 : 0);
                     passed = false;
+                    continue;
+                }
+                for (const auto result : module.results[kind]) {
+                    const auto selects = NanSelectsOnResult(module, result, inlineNanRepairs);
+                    if (selects != 1u) {
+                        std::printf("FAIL: the %s result %u passes %u NaN selects before the register holds it (inlineNanRepairs=%d), expected 1\n", name, result, selects, inlineNanRepairs ? 1 : 0);
+                        passed = false;
+                    }
                 }
             }
         }

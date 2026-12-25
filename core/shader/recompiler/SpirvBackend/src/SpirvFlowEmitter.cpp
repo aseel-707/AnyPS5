@@ -994,6 +994,7 @@ const IrValue* RegionNanCondition(const IrValue* test) {
 }
 
 const IrValue* RegionNanSource(const IrValue* select) {
+    if (select->Opcode() == IrOpcode::NanPropagateF32 && select->Flags<std::uint64_t>() == 0u) return select->Argument(0)->Resolve();
     if (select->Opcode() != IrOpcode::SelectU32 && select->Opcode() != IrOpcode::SelectF32) return nullptr;
     return select->Flags<std::uint64_t>() == 0u ? RegionNanCondition(select->Argument(0)) : nullptr;
 }
@@ -1016,6 +1017,7 @@ bool RegionArithmetic(const IrValue* inst) {
         case IrOpcode::SelectU32:
         case IrOpcode::SelectF32:
         case IrOpcode::SelectU1:
+        case IrOpcode::NanPropagateF32:
         case IrOpcode::IAdd32:
         case IrOpcode::ISub32:
         case IrOpcode::FPMul32:
@@ -1124,6 +1126,7 @@ private:
         switch (value->Opcode()) {
             case IrOpcode::FPAbs32:
             case IrOpcode::FPNeg32: return Bound(value->Argument(0));
+            case IrOpcode::NanPropagateF32: return Bound(value->Argument(0));
             case IrOpcode::FPMul32: return Join(Bound(value->Argument(0)), Bound(value->Argument(1)), true, false);
             case IrOpcode::FPAdd32:
             case IrOpcode::FPSub32: return Join(Bound(value->Argument(0)), Bound(value->Argument(1)), false, true);
@@ -1216,7 +1219,7 @@ bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>
         EmitLabel(state, fast);
     } else for (const auto* value : sources) if (!members.contains(value)) accumulate(value);
     for (const auto* value : suffix) {
-        if (bypassed.contains(value)) ctx.Define(*value, ctx.Def(value->Argument(2)));
+        if (bypassed.contains(value)) ctx.Define(*value, ctx.Def(value->Argument(value->Opcode() == IrOpcode::NanPropagateF32 ? 0u : 2u)));
         else EmitDirectInstruction(ctx, *value);
         if (!entryGuard && uniqueSources.contains(value)) accumulate(value);
     }
