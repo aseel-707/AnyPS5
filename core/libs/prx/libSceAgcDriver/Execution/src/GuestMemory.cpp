@@ -2510,7 +2510,11 @@ void notePrefetchRange(std::uint64_t first, std::uint64_t stop) {
     last = bump;
 }
 
+#ifdef _WIN32
+Observation observe(std::uint64_t address, std::size_t bytes, bool memoized, std::size_t batchCapacity = SIZE_MAX) {
+#else
 Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
+#endif
     using Status = Observation::Status;
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return {Status::Uncovered, 0};
     auto& tracker = Tracker();
@@ -2574,7 +2578,50 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     std::size_t done = 0;
     auto status = Status::Complete;
     for (auto& run : runs) {
+#ifdef _WIN32
+        static const bool singlePass = std::getenv("APS5_NO_SINGLE_PASS_COLLECT") == nullptr;
+        bool complete;
+        const auto size = run.stop - run.first;
+        const bool fits = !tracker.pages.empty() && size / WritePageBytes < tracker.pages.size();
+        const bool aligned = run.first % WritePageBytes == 0 && size % WritePageBytes == 0;
+        if (singlePass && batchCapacity != 0 && fits && aligned && (run.first < first || run.stop > stop)) {
+            const Run retry{std::max(first, run.first), std::min(stop, run.stop), true};
+            struct Attempt {
+                WriteTracker& tracker;
+                Run& run;
+                Run exact;
+            } attempt{tracker, run, retry};
+            const auto refused = [](void* context, void** pages, std::size_t count, bool unreported) {
+                auto& state = *static_cast<Attempt*>(context);
+                auto& owner = state.tracker;
+                StampRuns stamps{owner, StampKind::Cpu};
+                const auto generation = owner.generation.load(std::memory_order_relaxed);
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto page = reinterpret_cast<std::uintptr_t>(pages[i]);
+                    if (unreported) stampWrittenRun(&stamps, page, page + WritePageBytes);
+                    else owner.refused[owner.blockOf(page)] = generation;
+                }
+            };
+            const auto beginRetry = [](void* context) {
+                auto& state = *static_cast<Attempt*>(context);
+                state.run = state.exact;
+                ++state.tracker.generation;
+            };
+            ++tracker.generation;
+            observationPoint(1);
+            std::size_t count = std::min(batchCapacity, tracker.pages.size());
+            complete = GuestArena::GuestArenaCollectWidenedWrites_nid_no_patch(run.first, run.stop - run.first, retry.first, retry.stop - retry.first, tracker.pages.data(), &count, refused, beginRetry, &attempt);
+            StampRuns stamps{tracker, StampKind::Cpu};
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto page = reinterpret_cast<std::uintptr_t>(tracker.pages[i]);
+                stampWrittenRun(&stamps, page, page + WritePageBytes);
+            }
+            if (!complete) noteRefusedWalk(tracker, run.first, run.stop, true);
+            else if (stamps.stamped != 0) collectDirty.fetch_add(1, std::memory_order_relaxed);
+        } else complete = walkWrites(tracker, run.first, run.stop, StampKind::Cpu);
+#else
         bool complete = walkWrites(tracker, run.first, run.stop, StampKind::Cpu);
+#endif
         if (!complete && (run.first < first || run.stop > stop)) {
             run = {std::max(first, run.first), std::min(stop, run.stop), true};
             complete = walkWrites(tracker, run.first, run.stop, StampKind::Cpu);
@@ -2671,6 +2718,12 @@ std::uint64_t CollectWritesUncached(std::uint64_t address, std::size_t bytes) {
     const auto observation = observe(address, bytes, false);
     return observation.status == Observation::Status::Complete ? observation.generation : 0;
 }
+
+#ifdef _WIN32
+std::uint64_t CollectWidenedForTest(std::uint64_t address, std::size_t bytes, std::size_t capacity) {
+    return observe(address, bytes, true, capacity).generation;
+}
+#endif
 
 void SetObservationHookForTest(void (*hook)(int point)) {
     observationHook.store(hook, std::memory_order_release);

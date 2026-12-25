@@ -770,6 +770,52 @@ public:
         return admission == Admission::Empty;
     }
 
+    bool CollectWidened(std::uintptr_t address, std::size_t bytes, std::uintptr_t requested, std::size_t length, void** pages, std::size_t* count, void (*refused)(void*, void**, std::size_t, bool), void (*retry)(void*), void* context) {
+        std::lock_guard lock(mutex);
+        const auto capacity = *count;
+        if (capacity == 0) return false;
+        const auto attempt = [&](std::uintptr_t first, std::uintptr_t stop, bool skipRefused) {
+            *count = capacity;
+            disown(first, stop);
+            const auto admission = admit(first, stop, true, Collection::All, skipRefused);
+            if (!ownedHostStores.empty() && overlapsOwnedRange(ownedHostStores, first, stop))
+                return collectBesideHostStores(first, stop, pages, count, true, Collection::All, skipRefused, admission);
+            if (admission == Admission::Walk) return collect(first, stop, pages, count, true, Collection::All, skipRefused);
+            *count = 0;
+            return admission == Admission::Empty;
+        };
+        const auto end = address + bytes;
+        if (attempt(address, end, false)) return true;
+        if (*count != 0) refused(context, pages, *count, true);
+        for (auto cursor = address; cursor < end;) {
+            attempt(cursor, end, true);
+            if (*count != 0) refused(context, pages, *count, true);
+            if (*count < capacity) break;
+            cursor = reinterpret_cast<std::uintptr_t>(pages[*count - 1]) + subpageBytes;
+        }
+        for (bool unreported : {true, false}) {
+            std::size_t listed = 0;
+            for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
+                auto& view = it->second;
+                if (view.resident || !view.page->comparedWhenShared) continue;
+                const auto mask = subpagesOf(it->first, address, end) & (unreported ? view.unreported : allSubpages);
+                for (std::size_t sub = 0; sub < subpages; ++sub) {
+                    const auto bit = static_cast<std::uint8_t>(1u << sub);
+                    if ((mask & bit) == 0) continue;
+                    if (listed == capacity) {
+                        refused(context, pages, listed, unreported);
+                        listed = 0;
+                    }
+                    pages[listed++] = reinterpret_cast<void*>(it->first + sub * subpageBytes);
+                    if (unreported) view.unreported &= static_cast<std::uint8_t>(~bit);
+                }
+            }
+            refused(context, pages, listed, unreported);
+        }
+        retry(context);
+        return attempt(requested, requested + length, false);
+    }
+
     std::uint64_t AliasSerial() const { return aliasSerial.load(std::memory_order_acquire); }
 
     bool AliasRanges(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp = nullptr) {
