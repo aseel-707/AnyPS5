@@ -11,12 +11,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <string_view>
 #include <limits>
 #include <new>
 #include <source_location>
 #include <string>
 #include <utility>
 #include <vector>
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 
 U_CAPI int32_t U_EXPORT2 u_strcmpCodePointOrder(const UChar* s1, const UChar* s2);
 U_CAPI int32_t U_EXPORT2 u_strncmpCodePointOrder(const UChar* s1, const UChar* s2, int32_t n);
@@ -68,9 +72,10 @@ void Throws(TCall call) {
     const auto beforeNotImpl = NotImplementedCalls_nid_no_patch();
     errno = EINVAL;
     try { call(); }
-    catch (const std::exception&) {
+    catch (const std::exception& error) {
         Require(errno == EINVAL);
         Require(NotImplementedCalls_nid_no_patch() == beforeNotImpl);
+        Require(std::string_view(error.what()).find("faults on") != std::string_view::npos);
         return;
     }
     Require(false);
@@ -345,6 +350,58 @@ void MappedSubstrings() {
     Require(sceKernelReleaseDirectMemory(physical, bytes) == 0);
 }
 
+void UnreadableText() {
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t bytes = 2 * page;
+    constexpr std::size_t unitsPerPage = page / sizeof(char16_t);
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, bytes, 0, 0, &physical) == 0);
+    void* mapping = nullptr;
+    Require(sceKernelMapDirectMemory(&mapping, bytes, 3, 0, physical, 0) == 0 && mapping);
+    auto* data = static_cast<char16_t*>(mapping);
+    auto* tail = data + unitsPerPage - 2;
+    auto* head = data + unitsPerPage;
+    {
+        const GuestArena::HostWrite access(data, bytes);
+        Require(access.Open());
+        tail[0] = u'x';
+        tail[1] = 0xd800;
+        head[0] = 0xdc00;
+        head[1] = u'b';
+    }
+    const char16_t prefix[]{u'x', 0xd800, 0};
+    const char16_t longer[]{u'x', 0xd800, u'b', 0};
+    Require(sceKernelMprotect(head, page, 0) == 0);
+    Require(u_strchr_nid_postfix(tail, u'x') == tail);
+    Require(u_memchr_nid_postfix(tail, u'x', 4) == tail);
+    Require(u_memchr_nid_postfix(tail, 0xd800, 2) == tail + 1);
+    Require(u_strFindFirst_nid_postfix(tail, 4, u"x", 1) == tail);
+    Require(u_strFindFirst_nid_postfix(tail, 2, prefix, 2) == tail);
+    Throws([&] { u_strFindFirst_nid_postfix(tail, 4, prefix, 2); });
+    Require(u_strcmpCodePointOrder_nid_postfix(tail, u"y") < 0);
+    Require(u_strncmpCodePointOrder_nid_postfix(tail, prefix, 2) == 0);
+    Throws([&] { u_strchr_nid_postfix(tail, u'z'); });
+    Throws([&] { u_strrchr_nid_postfix(tail, u'x'); });
+    Throws([&] { u_memchr_nid_postfix(tail, u'z', 4); });
+    Throws([&] { u_memchr_nid_postfix(tail, 0xd800, 3); });
+    Throws([&] { u_memrchr_nid_postfix(tail, u'x', 4); });
+    Throws([&] { u_strFindFirst_nid_postfix(tail, -1, u"z", -1); });
+    Throws([&] { u_strFindFirst_nid_postfix(tail, 4, prefix, -1); });
+    Throws([&] { u_strFindLast_nid_postfix(tail, -1, u"x", -1); });
+    Throws([&] { u_strcmpCodePointOrder_nid_postfix(tail, prefix); });
+    Throws([&] { u_strncmpCodePointOrder_nid_postfix(tail, longer, 3); });
+    Require(sceKernelMprotect(head, page, 1) == 0);
+    Require(sceKernelMprotect(data, page, 0) == 0);
+    Require(u_memrchr_nid_postfix(tail, u'b', 4) == head + 1);
+    Require(u_strFindLast_nid_postfix(tail, 4, u"b", 1) == head + 1);
+    Require(u_memrchr_nid_postfix(head, 0xdc00, 2) == head);
+    Throws([&] { u_memrchr_nid_postfix(tail, u'z', 4); });
+    Throws([&] { u_memrchr_nid_postfix(head - 1, 0xdc00, 2); });
+    Require(sceKernelMprotect(data, page, 3) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), bytes) == 0);
+    Require(sceKernelReleaseDirectMemory(physical, bytes) == 0);
+}
+
 void Comparisons() {
     const char16_t supplementary[]{0xd800, 0xdc00, 0};
     const char16_t bmp[]{0xe000, 0, 0};
@@ -418,6 +475,41 @@ void Comparisons() {
 
 } // namespace
 
+void WrappingText() {
+    constexpr std::uintptr_t reach = std::uintptr_t{1} << 32;
+    std::array<char16_t, 16> local{};
+    char16_t* units = local.data();
+#ifndef _WIN32
+    constexpr std::size_t bytes = 0x10000;
+    void* mapped = MAP_FAILED;
+    for (std::uintptr_t hint = 0x1000000; hint < 0xfff00000 && mapped == MAP_FAILED; hint += 0x100000) {
+        mapped = mmap(reinterpret_cast<void*>(hint), bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped != MAP_FAILED && reinterpret_cast<std::uintptr_t>(mapped) >= reach - bytes) {
+            munmap(mapped, bytes);
+            mapped = MAP_FAILED;
+        }
+    }
+    if (mapped != MAP_FAILED) units = static_cast<char16_t*>(mapped);
+#endif
+    units[8] = u'x';
+    const auto address = reinterpret_cast<std::uintptr_t>(units + 8);
+    constexpr std::int32_t farthest = std::numeric_limits<std::int32_t>::max() - 1;
+    if (address < reach - 0x100) {
+        Throws([&] { u_memrchr_nid_postfix(nullptr, u'x', static_cast<std::int32_t>(address / sizeof(char16_t)) + 1); });
+        const auto wrapping = address - static_cast<std::uintptr_t>(farthest) * sizeof(char16_t);
+        Require(wrapping > address);
+        Throws([&] { u_memrchr_nid_postfix(reinterpret_cast<const char16_t*>(wrapping), u'x', farthest + 1); });
+        Throws([&] { u_memset_nid_postfix(reinterpret_cast<char16_t*>(wrapping), u'y', farthest + 1); });
+    } else {
+        std::puts("no memory below 4 GiB: only the wrapping write is checked");
+        Throws([&] { u_memset_nid_postfix(reinterpret_cast<char16_t*>(std::numeric_limits<std::uintptr_t>::max() - 0x101), u'y', farthest + 1); });
+    }
+    Require(units[8] == u'x');
+#ifndef _WIN32
+    if (mapped != MAP_FAILED) Require(munmap(mapped, bytes) == 0);
+#endif
+}
+
 int main() {
     Memory();
     MappedMemory();
@@ -426,5 +518,7 @@ int main() {
     Characters();
     Substrings();
     MappedSubstrings();
+    UnreadableText();
     Comparisons();
+    WrappingText();
 }

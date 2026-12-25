@@ -139,14 +139,6 @@ std::tm toHostTm(const GuestTm& guest) {
     host.tm_wday = guest.tm_wday;
     host.tm_yday = guest.tm_yday;
     host.tm_isdst = guest.tm_isdst;
-#ifndef _WIN32
-    host.tm_gmtoff = static_cast<long>(guest.tm_gmtoff);
-#ifdef __APPLE__
-    host.tm_zone = const_cast<char*>(guest.tm_zone);
-#else
-    host.tm_zone = guest.tm_zone;
-#endif
-#endif
     return host;
 }
 
@@ -549,7 +541,10 @@ void formatTime(FormatBuffer<TChar>& buffer, const TFormatChar* format, const Gu
         }
         ++format;
         if (*format == 'E' || *format == 'O') {
-            if (format[1] == '\0') throw std::invalid_argument("strftime: the format ends after an E or O modifier");
+            if (format[1] == '\0') {
+                if constexpr (std::is_same_v<TFormatChar, char>) GuestFault_nid_no_patch("strftime");
+                throw std::invalid_argument("strftime: the format ends after an E or O modifier");
+            }
             ++format;
         }
         if constexpr (std::is_same_v<TChar, char>) {
@@ -800,13 +795,6 @@ GuestTm* APS5_VABI localtime_s_nid_postfix(const int64_t* timer, GuestTm* result
     }
     host.tm_year = static_cast<int>(year);
     copyCalendarFields(host, local);
-    long standardBias = 0;
-    long daylightBias = 0;
-    _get_timezone(&standardBias);
-    _get_dstbias(&daylightBias);
-    const bool daylight = host.tm_isdst > 0;
-    local.tm_gmtoff = -static_cast<std::int64_t>(standardBias + (daylight ? daylightBias : 0));
-    local.tm_zone = GuestZoneName(daylight ? 1 : 0);
 #else
     const std::time_t t = static_cast<std::time_t>(seconds);
     if (localtime_r(&t, &host) == nullptr) {
@@ -814,8 +802,6 @@ GuestTm* APS5_VABI localtime_s_nid_postfix(const int64_t* timer, GuestTm* result
         return nullptr;
     }
     copyCalendarFields(host, local);
-    local.tm_gmtoff = host.tm_gmtoff;
-    local.tm_zone = host.tm_zone;
 #endif
     errno = callerError;
     return copyTmOut(result, local);
@@ -831,8 +817,6 @@ GuestTm* APS5_VABI gmtime_s_nid_postfix(const int64_t* timer, GuestTm* result) {
     GuestTm local{};
     if (!utcCalendarFields(seconds, local)) return nullptr;
     local.tm_isdst = -1;
-    local.tm_gmtoff = 0;
-    local.tm_zone = "UTC";
     return copyTmOut(result, local);
 }
 
@@ -975,7 +959,10 @@ size_t APS5_VABI strftime_nid_postfix(char* str, size_t count, const char* forma
 size_t APS5_VABI wcsftime_nid_postfix(std::uint16_t* str, size_t count, const std::uint16_t* format, const GuestTm* timeptr) {
     if (format == nullptr) throw std::invalid_argument("wcsftime: null format");
     if (timeptr == nullptr) throw std::invalid_argument("wcsftime: null time");
-    if (str == nullptr) return 0;
+    if (str == nullptr) {
+        if (count != 0) GuestFault_nid_no_patch(__func__);
+        return 0;
+    }
     const int callerError = errno;
     GuestTm time{};
     if (!GuestCopyIn_nid_no_patch(&time, timeptr, sizeof(time))) throw std::invalid_argument("wcsftime: unreadable time");
