@@ -3786,6 +3786,7 @@ void StorageTexture::captureGuestBytes(const std::vector<bool>* layers, bool kee
         if (!selected[layer]) continue;
         layerOriginal[layer] = true;
         cancelStoredSave(layer);
+        if (!keepWritten) forgetKeptAtUnwatch(layer);
     }
 }
 
