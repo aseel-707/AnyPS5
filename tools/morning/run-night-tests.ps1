@@ -17,14 +17,16 @@
 # It builds the branch once in your main-src/build-main (game libraries and the relinker only), runs God of War Ragnarok
 # once per variant (9 runs) and Astro Bot three times, then puts main-src back on the commit it was on.
 # The "base" run also samples the CPU of the queue worker and the draw committer and lists their hottest functions.
-# It writes one file to send back: C:\anyps5-tests\night-tests-summary.txt (change with -OutRoot). Screenshots and full logs stay on your PC.
+# It writes one file to send back: night-tests-summary.txt, in the run folder on the games drive and a copy in C:\anyps5-tests. Screenshots and full logs stay on your PC.
 # It downloads no game files and needs no passwords or keys.
 param(
     [Parameter(Mandatory = $true)][string]$GamesDir,
     [string]$Root = (Get-Location).Path,
-    # Where results, screenshots and the per-run game copies go. Keep it on the same drive as
-    # -GamesDir: title_run.py then links the game files instead of copying them.
-    [string]$OutRoot = "C:\anyps5-tests",
+    # Where the run folders go (screenshots, logs and the game files title_run.py links in).
+    # Empty means "anyps5-tests" on the drive of -GamesDir, so the 66 GB game is linked, never copied.
+    [string]$OutRoot = "",
+    # Where a copy of night-tests-summary.txt is also kept.
+    [string]$SummaryCopyDir = "C:\anyps5-tests",
     [string]$GowTitleId = "PPSA08330",
     [string]$AstroTitleId = "PPSA21567",
     [string]$Ref = "claude/night-combined-10",
@@ -46,6 +48,10 @@ Set-StrictMode -Version 2
 
 $MainSrc = Join-Path $Root "main-src"
 $MainBuild = Join-Path $Root "build-main"
+if (-not $OutRoot) {
+    if (Test-Path $GamesDir) { $OutRoot = Join-Path ([System.IO.Path]::GetPathRoot((Resolve-Path $GamesDir).Path)) "anyps5-tests" }
+    else { $OutRoot = Join-Path $Root "anyps5-tests" }
+}
 New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
 $OutDir = Join-Path $OutRoot "night-tests"
 $SummaryPath = Join-Path $OutRoot "night-tests-summary.txt"
@@ -102,7 +108,15 @@ $Patterns = [ordered]@{
 }
 
 function Add-Line([string]$text) { $Summary.Add($text); Write-Host $text }
-function Save-Summary { Set-Content -Path $SummaryPath -Value $Summary -Encoding UTF8 }
+function Save-Summary {
+    Set-Content -Path $SummaryPath -Value $Summary -Encoding UTF8
+    if ($SummaryCopyDir) {
+        try {
+            New-Item -ItemType Directory -Force -Path $SummaryCopyDir | Out-Null
+            Set-Content -Path (Join-Path $SummaryCopyDir "night-tests-summary.txt") -Value $Summary -Encoding UTF8
+        } catch { }
+    }
+}
 function Restore-Source {
     if ([string]::IsNullOrEmpty($script:OriginalHead)) { return }
     $target = if ([string]::IsNullOrEmpty($script:OriginalBranch)) { $script:OriginalHead } else { $script:OriginalBranch }
@@ -258,7 +272,8 @@ if (-not (Test-Path $GamesDir)) { Stop-Test "GamesDir not found: $GamesDir" }
 $gamesDrive = [System.IO.Path]::GetPathRoot((Resolve-Path $GamesDir).Path)
 $outDrive = [System.IO.Path]::GetPathRoot((Resolve-Path $OutRoot).Path)
 if ($gamesDrive -ne $outDrive) {
-    Write-Host "Warning: games are on $gamesDrive but results go to $outDrive, so every run copies the game files instead of linking them (slow, uses disk space). Move the games to $outDrive or pass -OutRoot on $gamesDrive." -ForegroundColor Yellow
+    Write-Host "Stopped: games are on $gamesDrive but -OutRoot is on $outDrive. Every run would copy the whole game there. Leave -OutRoot empty or put it on $gamesDrive." -ForegroundColor Red
+    exit 1
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 Add-Line "AnyPS5 night tests: $Ref"
