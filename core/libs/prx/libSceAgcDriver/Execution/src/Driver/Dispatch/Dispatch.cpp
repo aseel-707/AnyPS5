@@ -89,6 +89,19 @@ std::size_t ColdIndirectCheckWords() {
     return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{32768};
 }
 
+// APS5_COLD_INDIRECT_PREBUILD=1: a cold indirect dispatch the CPU check found empty starts building its
+// compute pipeline in the background. Without it, a program whose arguments stay empty never gets a
+// pipeline, so every one of its dispatches reads the arguments on the CPU again, and that read waits
+// for the GPU work that writes them. Once the pipeline is ready the dispatch takes the GPU indirect
+// path and the GPU skips the empty work itself.
+bool ColdIndirectPrebuild() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_COLD_INDIRECT_PREBUILD");
+        return text != nullptr && text[0] == '1' && text[1] == '\0';
+    }();
+    return enabled;
+}
+
 enum class ItemFallback : std::size_t { Miss, Reads, NoRecipe, Writes, Verify, Count };
 std::atomic<void (*)(std::span<const Graphics::GuestMemorySnapshot>)> dispatchItemHook{nullptr};
 
@@ -935,6 +948,16 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         std::array<std::uint32_t, 3> counts{};
         if (localDevice->CheckColdIndirectArguments(indirectArguments, counts) == VulkanDevice::ColdIndirectResult::Empty) {
             noteColdIndirectSkip(address, compiledResult->spirv.size(), indirectArguments, counts);
+            if (ColdIndirectPrebuild() && localDevice->ComputePipelineAhead(*compiledResult) == VulkanDevice::PipelineAhead::Start) {
+                try {
+                    SubmitComputePrebuild([localDevice, compiledResult, address] {
+                        try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (...) {}
+                    });
+                } catch (...) {
+                    localDevice->AbandonComputePipelineAhead(*compiledResult);
+                    throw;
+                }
+            }
             auto& resolved = resolvedAhead();
             resolved.erase(currentPacketOffset());
             if (resolved.empty()) gateOpened() = true;

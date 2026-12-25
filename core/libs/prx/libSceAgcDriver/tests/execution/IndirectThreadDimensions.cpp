@@ -304,6 +304,35 @@ ShaderRecompiler::RecompileResult Recompile(AgcDriver::VulkanDevice& device, std
     return ShaderRecompiler::Recompile(request);
 }
 
+// With APS5_COLD_INDIRECT_PREBUILD=1 a cold dispatch the CPU check finds empty starts its pipeline in the
+// background, so the next dispatches of the program skip the CPU check and run through the GPU path.
+void RunColdPrebuild(Slot& slot) {
+    ScopedEnvironment zeroThreshold("APS5_COLD_INDIRECT_CHECK_WORDS", "0");
+    for (const auto initiator : {GroupCounts, ThreadDimensions}) {
+        const std::string mode = (initiator & 0x20u) != 0 ? "thread dimensions" : "group counts";
+        const Shape empty{"cold empty GPU indirect with prebuild", {0u, 1u, 1u}, {5u, 1u, 1u}};
+        const auto beforePipelines = AgcDriver::VulkanDevice::ComputePipelineCounts();
+        const auto beforeCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+        RunSubmitted(slot, empty, true, initiator, {0xffffffffu, 0xffffffffu, 0xffffffffu});
+        const auto afterCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+        Require(afterCold.checked - beforeCold.checked == 1u && afterCold.emptySkipped - beforeCold.emptySkipped == 1u, "cold empty GPU indirect with prebuild (" + mode + ") did not skip once at the cold check");
+        const auto start = std::chrono::steady_clock::now();
+        while (AgcDriver::VulkanDevice::ComputePipelineCounts().ahead == beforePipelines.ahead) {
+            Require(std::chrono::steady_clock::now() - start < std::chrono::seconds(30), "cold empty GPU indirect with prebuild (" + mode + ") did not build its compute pipeline in the background");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const auto built = AgcDriver::VulkanDevice::ComputePipelineCounts();
+        Require(built.created - beforePipelines.created == 1u, "cold empty GPU indirect with prebuild (" + mode + ") created " + std::to_string(built.created - beforePipelines.created) + " compute pipelines, expected 1");
+        const auto beforeWarmCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+        RunSubmitted(slot, empty, true, initiator, {0xffffffffu, 0xffffffffu, 0xffffffffu});
+        RunSubmitted(slot, Shape{"prebuilt non-empty GPU indirect", {2u, 1u, 1u}, {5u, 1u, 1u}}, true, initiator, {0u, 0u, 0u});
+        const auto afterWarmCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+        Require(afterWarmCold.checked == beforeWarmCold.checked, "prebuilt GPU indirect (" + mode + ") ran " + std::to_string(afterWarmCold.checked - beforeWarmCold.checked) + " cold checks, expected 0");
+        Require(AgcDriver::VulkanDevice::ComputePipelineCounts().created == built.created, "prebuilt GPU indirect (" + mode + ") created another compute pipeline");
+        std::cout << "cold empty GPU indirect with prebuild (" << mode << "): passed\n";
+    }
+}
+
 void RunCpuFallback(Slot& slot, const Shape& shape) {
     AgcDriverShutdown_nid_postfix();
     Reset(slot);
@@ -335,7 +364,8 @@ void RunCpuFallback(Slot& slot, const Shape& shape) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool coldPrebuild = argc > 1 && std::string(argv[1]) == "--cold-prebuild";
     try {
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -348,6 +378,13 @@ int main() {
         Require(block != nullptr, "cannot allocate guest memory");
         GuestAllocations::Mutation().Add(block, GuestBytes, true, true, true);
         auto* slot = new (block) Slot{};
+        if (coldPrebuild) {
+            WarmAddressWriter(*slot);
+            RunColdPrebuild(*slot);
+            std::cout << "cold indirect prebuild tests passed\n";
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
         const bool gpuThreadDimensions = std::getenv("APS5_NO_GPU_THREAD_DIMENSIONS") == nullptr;
         const bool gpuIndirect = std::getenv("APS5_NO_GPU_INDIRECT") == nullptr;
         if (!gpuThreadDimensions) {
