@@ -423,15 +423,12 @@ IrValue* TranslationContext::propagatedNanResultF32(std::initializer_list<IrValu
         return result;
     }
     ++program.Metadata().nanSpeculationRepairedOps;
-    const auto isNan = [&](IrValue& bits) -> IrValue& { return ir.UGreaterThan(ir.BitwiseAnd(bits, ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u)); };
-    IrValue* nan = &ir.Constant(0xffc00000u);
-    for (auto source = sources.end(); source != sources.begin();) {
-        --source;
-        IrValue& sourceBits = ir.BitCastU32(**source);
-        nan = &ir.Select(isNan(sourceBits), quietNan32(IrU32(sourceBits)).Value(), *nan);
-    }
-    IrValue& bits = ir.BitCastU32(*result);
-    return &ir.BitCastF32(ir.Select(isNan(bits), *nan, bits));
+    std::array<IrValue*, 3> operands{};
+    std::uint32_t count = 0u;
+    for (IrValue* source : sources) operands.at(count++) = source;
+    for (auto index = count; index < operands.size(); ++index) operands[index] = operands[0];
+    const std::uint32_t flags = (ieeeMode ? 1u : 0u) | (count << 1u);
+    return &ir.Emit(IrOpcode::NanPropagateF32, IrType::F32, {result, &ir.Constant(flags), &ir.ConstantBool(false), operands[0], operands[1], operands[2]});
 }
 
 IrValue& TranslationContext::invalidProductF32(IrValue* lhs, IrValue* rhs, bool flushInputs) {
