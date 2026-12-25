@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
@@ -195,6 +196,22 @@ public:
             std::vector<const char*> extensionNames{VK_EXT_ROBUSTNESS_2_EXTENSION_NAME};
             if (hasExtension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) extensionNames.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
             if (enabled12.timelineSemaphore == VK_TRUE && hasExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) extensionNames.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+            VkPhysicalDeviceCustomBorderColorFeaturesEXT customBorder{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+            if (hasExtension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME)) {
+                VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &customBorder};
+                function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(context.physical, &query);
+            }
+            if (customBorder.customBorderColors == VK_TRUE && customBorder.customBorderColorWithoutFormat == VK_TRUE) {
+                VkPhysicalDeviceCustomBorderColorPropertiesEXT limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT};
+                VkPhysicalDeviceProperties2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &limits};
+                function<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(context.physical, &query);
+                context.customBorderColor = true;
+                context.maxCustomBorderColorSamplers = limits.maxCustomBorderColorSamplers;
+                context.customBorderColorSamplers = &customBorderSamplers;
+                extensionNames.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+                customBorder.pNext = nullptr;
+                enabledRobustness.pNext = &customBorder;
+            }
             VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enabled12};
             device.queueCreateInfoCount = 1;
             device.pQueueCreateInfos = &queue;
@@ -260,6 +277,7 @@ private:
     PFN_vkGetInstanceProcAddr instanceProc = nullptr;
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties properties{};
+    std::atomic<std::uint32_t> customBorderSamplers{0};
     Context context{};
     bool timeline = false;
 };
@@ -1296,6 +1314,8 @@ void driverTests(const Device& device) {
         const std::array<std::uint32_t, 4> biasedSampler{0x92u, 0u, 256u, 0u};
         const std::array<std::uint32_t, 4> unnormalizedSampler{0x92u | (1u << 15u), 0u, 0u, 0u};
         const std::array<std::uint32_t, 4> reductionSampler{0x92u | (1u << 29u), 0u, 0u, 0u};
+        AgcDriver::Graphics::SamplerCache samplerCache;
+        context.samplerCache = &samplerCache;
         BindlessTable samplerTable(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 1024u), std::min(capacities.storageImages, 64u)});
         TextureService::Options options;
         options.worker = false;
@@ -1340,6 +1360,49 @@ void driverTests(const Device& device) {
         Require(reductionValue.has_value() && reductionValue->fault != 0u && samplerService.Rejection(reductionValue->fault).value_or("").find("min or max reduction") != std::string::npos, "a min/max reduction table S# was not refused with its reason");
         const auto refusalTotals = samplerService.Totals();
         Require(refusalTotals.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::Sampler)] == 2u, "table S# refusals were not counted as sampler refusals");
+        {
+            const std::array<std::uint32_t, 4> borderSampler{0x1b6u, 0x00fff000u, 0x0a500000u, 0xc0000001u};
+            using Color = std::array<std::uint32_t, 4>;
+            constexpr std::uint32_t One = 0x3f800000u;
+            alignas(16) std::array<Color, 2> graphicsColors{Color{}, Color{One, One, 0u, One}};
+            alignas(16) std::array<Color, 2> computeColors{Color{}, Color{One, One, 0u, One}};
+            const std::array<BindlessTableRegistration, 1> borderTables{BindlessTableRegistration{reinterpret_cast<std::uint64_t>(samplerRecords.data()), 1u, 32u, {BindlessUse{Interface, Abi::DirectSamplerClass, borderSampler}}}};
+            const auto key = Abi::MakeKey(std::span<const std::uint32_t, 8>(floatDescriptor), Interface, Abi::DirectSamplerClass, borderSampler);
+            const auto graphics = AgcDriver::Graphics::WithBorderColorTable(serving, reinterpret_cast<std::uint64_t>(graphicsColors.data()));
+            const auto compute = AgcDriver::Graphics::WithBorderColorTable(serving, reinterpret_cast<std::uint64_t>(computeColors.data()));
+            const auto serve = [&](const AgcDriver::Graphics::Context& target) {
+                AgcDriver::Graphics::ServeBindlessTables(target, recorder, borderTables);
+                const auto value = samplerService.Find(key);
+                Require(value.has_value(), "a table border color sampler left no entry");
+                return *value;
+            };
+            const auto reason = [&](const DeviceImageValue& value) { return samplerService.Rejection(value.fault).value_or("no refusal"); };
+            const auto finish = [&] {
+                static_cast<void>(recorder.Commands());
+                recorder.Submit();
+                recorder.Sync();
+            };
+            AgcDriver::Graphics::PrimeBindlessTables(serving, borderTables);
+            Require(reason(serve(serving)).find("table base register was never written") != std::string::npos, "a border color without a table base was not refused by name");
+            finish();
+            const auto first = serve(graphics);
+            if (context.customBorderColor) {
+                Require(first.fault == 0u && first.samplerSlot != 0u, "a sampler that reads the border color table was refused: " + reason(first));
+                const auto shared = serve(compute);
+                const auto describe = [&](const DeviceImageValue& value) { return "slot " + std::to_string(value.slot) + ", mode " + std::to_string(value.mode) + ", fault " + std::to_string(value.fault) + ", sampler slot " + std::to_string(value.samplerSlot); };
+                Require(shared == first, "two tables that hold the same color did not share the entry: " + describe(first) + " became " + describe(shared) + " (" + reason(shared) + ")");
+                computeColors[1] = {One, 0u, 0u, One};
+                Require(reason(serve(compute)).find("different colors for unfinished GPU work") != std::string::npos, "two colors for one entry in unfinished work were not refused");
+                finish();
+                const auto changed = serve(compute);
+                Require(changed.fault == 0u && changed.samplerSlot != 0u, "a changed color was not taken after the earlier work finished: " + reason(changed));
+                finish();
+                Require(serve(graphics).fault == 0u, "the first color was not taken again after the second one's work finished");
+            } else {
+                Require(reason(first).find("VK_EXT_custom_border_color") != std::string::npos, "a device without custom border colors did not name the missing extension: " + reason(first));
+            }
+            std::cout << "border color table: " << (context.customBorderColor ? "read, shared, refused while two colors are in flight, changed after they finished" : "refused without VK_EXT_custom_border_color") << "\n";
+        }
         recorder.Sync();
         std::cout << "driver table S#: " << samplerTotals.imageSlots << " image slot, " << samplerTotals.samplerSlots << " sampler slots (filter + LOD bias), 2 sampler refusals\n";
     }

@@ -5,7 +5,11 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
 
 namespace ShaderRecompiler {
 struct BindlessInterface;
@@ -30,10 +34,15 @@ public:
     BindlessResolution Commit(const BindlessPrepared& prepared) override;
     bool Current(const BindlessResolution& resolution) override;
     bool RefreshGeneration(BindlessPrepared& prepared) override;
+    void SetBorderColor(std::uint32_t index, const BindlessBorderColor& color) override;
 
 private:
+    std::optional<BindlessBorderColor> borderColor(std::span<const std::uint32_t> sampler);
+
     Context context;
     InterfaceLookup lookup;
+    std::mutex borderMutex;
+    std::map<std::uint32_t, BindlessBorderColor> borderColors;
 };
 
 }

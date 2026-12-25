@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "BindlessImageAbi.hpp"
@@ -83,6 +84,11 @@ bool KeyMatchesUse(const DeviceImageKeys::Key& key, const BindlessUse& use) {
     return std::equal(use.sampler.begin(), use.sampler.end(), key.begin() + Abi::SamplerWord);
 }
 
+std::optional<std::uint32_t> KeyBorderColor(const DeviceImageKeys::Key& key) {
+    if (key[Abi::SamplerClassWord] == Heap::NoSamplerClass) return std::nullopt;
+    return BorderColorTableIndex(std::span<const std::uint32_t>(key).subspan(Abi::SamplerWord, Abi::SamplerWords));
+}
+
 }
 
 BindlessRefusalKind ClassifyBindlessRefusal(std::string_view reason) {
@@ -131,7 +137,7 @@ void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<c
     std::vector<std::uint64_t> served;
     served.reserve(tables.size());
     for (const auto& registration : tables) served.push_back(context.textureService->Register(registration));
-    context.textureService->Serve(served, recorder);
+    context.textureService->Serve(served, recorder, context.borderColorTable);
 }
 
 bool BindlessStatsRequested() {
@@ -196,10 +202,15 @@ std::uint64_t TextureService::Register(const BindlessTableRegistration& registra
     tracked.evictionEpoch = evictionEpoch;
     ids.emplace(registration, id);
     ++totals.registered;
+    for (const auto& use : registration.uses) {
+        if (use.samplerClass == Heap::NoSamplerClass) continue;
+        if (const auto index = BorderColorTableIndex(use.sampler); index.has_value()) tracked.borderColors.insert(*index);
+    }
     if (options.lazy) {
         tracked.state = TableState::Done;
         return id;
     }
+    if (std::any_of(tracked.borderColors.begin(), tracked.borderColors.end(), [&](std::uint32_t index) { return !borderEntries.contains(index); })) return id;
     queue.push_back(id);
     changed.notify_all();
     return id;
@@ -1020,12 +1031,43 @@ void TextureService::checkMapping(Recorder& recorder) {
     retireNow(recorder);
 }
 
-void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& recorder) {
+void TextureService::bindBorderColors(std::span<const std::uint64_t> served, std::optional<std::uint64_t> base, Recorder& recorder, Lock& lock) {
+    std::set<std::uint32_t> indices;
+    for (const auto id : served) {
+        const auto found = tables.find(id);
+        if (found != tables.end()) indices.insert(found->second.borderColors.begin(), found->second.borderColors.end());
+    }
+    for (const auto index : indices) {
+        const auto name = "border color table entry " + std::to_string(index);
+        BindlessBorderColor wanted;
+        if (!base.has_value()) wanted.refusal = "a sampler reads " + name + ", but the table base register was never written";
+        else if (!memory->Read(BorderColorTableEntry(*base, index), wanted.color)) wanted = {{}, "a sampler reads " + name + ", which is not mapped"};
+        const auto known = borderEntries.contains(index);
+        auto& entry = borderEntries[index];
+        const auto completed = recorder.CompletedThrough();
+        std::erase_if(entry.uses, [&](const auto& use) { return use.second <= completed; });
+        entry.uses[wanted] = recorder.OpenSerial();
+        if (entry.uses.size() > 1u) wanted = {{}, "a sampler reads " + name + ", which holds different colors for unfinished GPU work; the bindless heap keeps one color per entry"};
+        if (known && entry.current == wanted) continue;
+        entry.current = wanted;
+        resolver->SetBorderColor(index, wanted);
+        std::vector<DeviceImageKeys::Key> readers;
+        for (const auto& [key, value] : entries) {
+            if (KeyBorderColor(key) == index) readers.push_back(key);
+        }
+        for (const auto& key : readers) {
+            if (entries.contains(key)) replace(key, recorder, lock);
+        }
+    }
+}
+
+void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& recorder, std::optional<std::uint64_t> borderColorTable) {
     Require(GuestMemory::GpuMutex().HeldByThisThread(), "the texture service publishes only under the GPU lock");
     const auto started = std::chrono::steady_clock::now();
     {
         Lock lock(mutex);
         const auto serial = recorder.OpenSerial();
+        bindBorderColors(served, borderColorTable, recorder, lock);
         for (const auto id : served) {
             auto found = tables.find(id);
             Require(found != tables.end(), "the texture service was asked to serve a table it does not hold (unregistered or unmapped)");
