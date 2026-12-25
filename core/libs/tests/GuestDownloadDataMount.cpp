@@ -2,6 +2,7 @@
 #include "prx/libc/include/General.hpp"
 #include "tests/CommandLineArgument.hpp"
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -25,6 +26,14 @@ static void WriteParamSfo(const std::filesystem::path& path) {
 int main(int argc, char** argv) {
     Require(argc == 2);
     const std::string_view mode = argv[1];
+    if (mode == "metadata-startup-probe") {
+        std::fputs("[test] entered main\n", stderr);
+        return 0;
+    }
+    if (mode == "metadata-startup-write-sfo") {
+        WriteParamSfo("app0/sce_sys/param.sfo");
+        return 0;
+    }
     if (mode == "blocked") {
         Require(std::filesystem::is_regular_file("download0") && std::filesystem::is_regular_file("data"));
         Require(std::filesystem::is_regular_file("devlog"));

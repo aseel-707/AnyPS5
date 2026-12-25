@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -61,6 +62,26 @@ ParsedParamJson parseParams(const std::filesystem::path& paramJson, const std::f
     throw AppMetadataNotFound();
 }
 
+#ifdef _WIN32
+std::optional<ParsedParamJson> readWindowsStartupMetadata(const std::filesystem::path& app0) {
+    const auto directory = app0 / "sce_sys";
+    try {
+        if (!std::filesystem::is_directory(app0)) return std::nullopt;
+        return parseParams(directory / "param.json", directory / "param.sfo");
+    } catch (const AppMetadataNotFound&) {
+        std::fputs("[app-metadata] app0/sce_sys/param.json and app0/sce_sys/param.sfo are missing. "
+                   "Restore the title's original metadata for applications that need a title ID or display name.\n", stderr);
+    } catch (const std::runtime_error& error) {
+        const char* detail = error.what();
+        int length = 0;
+        while (length < 200 && static_cast<unsigned char>(detail[length]) >= 0x20 && detail[length] != 0x7f) ++length;
+        std::fprintf(stderr, "[app-metadata] Cannot read title metadata in app0/sce_sys: %.*s. "
+                     "Check the original metadata; param.json takes precedence when present.\n", length, detail);
+    }
+    return std::nullopt;
+}
+#endif
+
 void ensureTitleLoaded() {
     std::lock_guard lock(g_metadataMutex);
     if (g_titleLoaded) return;
@@ -106,9 +127,15 @@ const bool g_sandboxApp0Mounted = [] {
     const StartupErrnoGuard restoreErrno{};
     try {
         const auto run = std::filesystem::current_path();
+#ifdef _WIN32
+        const auto startup = readWindowsStartupMetadata(run / "app0");
+        if (!startup) return false;
+        const auto& parsed = *startup;
+#else
         const auto metadata = run / "app0" / "sce_sys";
         if (!std::filesystem::exists(metadata / "param.json") && !std::filesystem::exists(metadata / "param.sfo")) return false;
         const auto parsed = parseParams(metadata / "param.json", metadata / "param.sfo");
+#endif
         if (parsed.titleId.empty()) return false;
         AddPathAlias_nid_no_patch((std::string("/mnt/sandbox/") + parsed.titleId + "_000/app0").c_str(), (run / "app0").string().c_str());
         return true;
