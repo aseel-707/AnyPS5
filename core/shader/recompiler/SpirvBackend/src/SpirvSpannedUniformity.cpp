@@ -732,6 +732,10 @@ bool SpannedSnapshotLoadsEnabled(const char* optOut) {
     return optOut == nullptr;
 }
 
+bool SpannedHostSnapshotsEnabled(const char* optOut) {
+    return optOut == nullptr || optOut[0] == '\0' || (optOut[0] == '0' && optOut[1] == '\0');
+}
+
 std::optional<std::string> SpannedBarrierInDivergentFlow(std::span<const std::uint32_t> words, std::span<const std::uint32_t> snapshotVariables, bool unreachableExits, std::span<const std::uint32_t> inlinedFunctions) {
     bool barrier = false;
     for (std::size_t cursor = 5u; !barrier && cursor < words.size();) {
