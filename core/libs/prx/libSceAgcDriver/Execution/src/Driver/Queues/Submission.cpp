@@ -1421,11 +1421,10 @@ void Driver::noteHeldAtSubmit(Submission& submission, std::size_t cursor) {
     const auto address = wait.address;
     const std::size_t bytes = wait.bytes;
     if (address % bytes != 0 || !GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return;
-    const auto worker = workers.find(submission.queue);
     for (std::size_t offset = 0; offset < bytes; offset += 4) {
         const auto dword = address + offset;
         if (std::find(submission.labelWrites.begin(), submission.labelWrites.end(), dword) != submission.labelWrites.end()) return;
-        if (worker != workers.end() && worker->second.unfinishedWrites.contains(dword)) return;
+        if (std::ranges::any_of(workers, [dword](const auto& entry) { return entry.second.unfinishedWrites.contains(dword); })) return;
     }
     if (Pm4::WaitComparesValue(packet, Pm4::LoadLabel(address, bytes))) submission.heldAtSubmit.insert(cursor);
 }

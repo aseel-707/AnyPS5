@@ -488,6 +488,22 @@ void testLabelHeldAtSubmission() {
     AgcDriverWaitIdle_nid_postfix();
 }
 
+void testLabelHeldWhileAnotherQueueResetsIt() {
+    alignas(64) static volatile std::uint32_t resetGate = 0, waitGate = 0, label = 1, reset = 0, waiting = 0, done = 0;
+    submit(0, commands(waitEqual(&resetGate, 1), writeData(&label, 0), writeData(&reset, 1)));
+    submit(0x20, commands(waitEqual(&waitGate, 1), writeData(&waiting, 1), waitEqual(&label, 1), writeData(&done, 1)));
+    resetGate = 1;
+    waitFor(&reset, 1, "queue 0 never reset the label");
+    waitFor(&label, 0, "the label reset never landed");
+    waitGate = 1;
+    waitFor(&waiting, 1, "consumer never reached its label wait");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    check(done == 0, "a wait passed on the value another queue's earlier submission was still going to reset");
+    submit(0, commands(writeData(&label, 1)));
+    waitFor(&done, 1, "consumer did not resume after the label's new store");
+    AgcDriverWaitIdle_nid_postfix();
+}
+
 void testLabelTakenAndResetInOneSubmission() {
     alignas(64) static volatile std::uint32_t gate = 0, label = 0, first = 0, waiting = 0, second = 0;
     submit(0x20, commands(waitEqual(&gate, 1), waitEqual(&label, 1), writeData(&label, 0), writeData(&first, 1), writeData(&waiting, 1), waitEqual(&label, 1), writeData(&second, 1)));
@@ -1417,6 +1433,7 @@ int main(int argc, char** argv) {
         testLabelStoredSinceSubmission();
         testEndOfPipeLabelsWithoutWork();
         testLabelHeldAtSubmission();
+        testLabelHeldWhileAnotherQueueResetsIt();
         testLabelTakenAndResetInOneSubmission();
         testLabelTakenAndResetByEarlierSubmission();
         testLabelTakesRetire();
