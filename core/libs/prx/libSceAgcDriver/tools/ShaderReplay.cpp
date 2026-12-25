@@ -168,6 +168,7 @@ bool Replay(const std::filesystem::path& path) {
     if (g_f16HostNans) request.request.target.float16HostNans = true;
     if (g_spannedShuffleThroughMemory) request.request.target.spannedShuffleThroughMemory = true;
     if (g_twoLaneSpanReadInline) request.request.target.twoLaneSpanReadInline = true;
+    if (std::getenv("APS5_NO_MESH_ZERO_POSITION_CLIP") != nullptr) request.request.target.meshZeroPositionClip = false;
     if (g_inlineNanRepairs) request.request.target.inlineNanRepairs = true;
     if (g_shaderFma) {
         request.supportedCapabilities.push_back(spv::CapabilityFMAKHR);

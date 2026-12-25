@@ -1045,7 +1045,8 @@ void EmitAuxPositionExport(SpirvValueEmitContext& ctx, std::uint32_t data, const
     }
 }
 
-void StoreZeroPositionClipDistance(SpirvEmitterState& state, std::uint32_t position) {
+// -1 when every component of the clip position is +0 or -0, so the primitive is clipped away, else 0.
+std::uint32_t ZeroPositionClipDistance(SpirvEmitterState& state, std::uint32_t position) {
     const auto bits = state.module.AllocateId();
     state.module.AddFunction(spv::OpBitcast, TypeU32Vector(state, 4u), bits, position);
     std::uint32_t combined = 0u;
@@ -1064,9 +1065,14 @@ void StoreZeroPositionClipDistance(SpirvEmitterState& state, std::uint32_t posit
     }
     const auto allZero = state.module.AllocateId();
     const auto distance = state.module.AllocateId();
-    const auto pointer = state.module.AllocateId();
     state.module.AddFunction(spv::OpIEqual, TypeBool(state), allZero, combined, ConstantU32(state, 0u));
     state.module.AddFunction(spv::OpSelect, TypeF32(state), distance, allZero, ConstantF32Value(state, -1.0f), ConstantF32Value(state, 0.0f));
+    return distance;
+}
+
+void StoreZeroPositionClipDistance(SpirvEmitterState& state, std::uint32_t position) {
+    const auto distance = ZeroPositionClipDistance(state, position);
+    const auto pointer = state.module.AllocateId();
     state.module.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassOutput, TypeF32(state)), pointer, state.clipDistanceVariable, ConstantU32(state, *state.zeroPositionClipIndex));
     state.module.AddFunction(spv::OpStore, pointer, distance);
 }
@@ -1409,18 +1415,30 @@ void DefineMeshOutputs(SpirvEmitterState& state) {
             cullDistanceCount = std::max(cullDistanceCount, output.index + 1u);
         }
     }
+    // NVIDIA draws a vertex at clip position (0,0,0,0) at the viewport centre, where AMD hardware
+    // clips the primitive away; a vertex no lane exported keeps the null position too. One more clip
+    // distance, -1 at such a vertex, clips it as vertex programs do (see ZeroPositionClipDistance).
+    // The recompiler enables it only when the guest leaves a distance free and the outputs fit.
+    const bool exportsPosition = std::ranges::any_of(state.outputs, [](const SpirvOutputBinding& output) { return output.kind == StageOutputKind::Position; });
+    if (state.meshZeroPositionClip && exportsPosition && !state.meshBarycentricVertex && clipDistanceCount + cullDistanceCount < 8u) {
+        state.meshZeroPositionClipIndex = clipDistanceCount;
+        clipDistanceCount += 1u;
+    }
+    const auto defineDistances = [&](bool clip) {
+        auto& variable = clip ? state.clipDistanceVariable : state.cullDistanceVariable;
+        if (variable == 0u) {
+            const auto distances = state.module.Type(spv::OpTypeArray, TypeF32(state), ConstantU32(state, clip ? clipDistanceCount : cullDistanceCount));
+            variable = MeshArray(state, spv::StorageClassOutput, distances, mesh.maxVertices);
+            state.interfaceVariables.push_back(variable);
+            state.module.AddName(variable, clip ? "gl_ClipDistance" : "gl_CullDistance");
+            state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBuiltIn, clip ? spv::BuiltInClipDistance : spv::BuiltInCullDistance);
+        }
+        return variable;
+    };
+    if (state.meshZeroPositionClipIndex) defineDistances(true);
     for (auto& output : state.outputs) {
         if (IsMeshDistance(output.kind)) {
-            const bool clip = output.kind == StageOutputKind::ClipDistance;
-            auto& variable = clip ? state.clipDistanceVariable : state.cullDistanceVariable;
-            if (variable == 0u) {
-                const auto distances = state.module.Type(spv::OpTypeArray, TypeF32(state), ConstantU32(state, clip ? clipDistanceCount : cullDistanceCount));
-                variable = MeshArray(state, spv::StorageClassOutput, distances, mesh.maxVertices);
-                state.interfaceVariables.push_back(variable);
-                state.module.AddName(variable, clip ? "gl_ClipDistance" : "gl_CullDistance");
-                state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBuiltIn, clip ? spv::BuiltInClipDistance : spv::BuiltInCullDistance);
-            }
-            output.variableId = variable;
+            output.variableId = defineDistances(output.kind == StageOutputKind::ClipDistance);
             output.meshDataVariable = MeshArray(state, spv::StorageClassPrivate, TypeF32(state), state.laneCount);
             continue;
         }
@@ -1650,6 +1668,14 @@ void EmitMeshEntryPoint(SpirvEmitterState& state) {
                 const auto value = MeshLoad(state, output.meshDataVariable, spv::StorageClassPrivate, type, ConstantU32(state, half));
                 const auto pointer = IsMeshDistance(output.kind) ? MeshDistancePointer(state, output, index) : MeshElement(state, output.variableId, spv::StorageClassOutput, type, index);
                 state.module.AddFunction(spv::OpStore, pointer, value);
+            }
+            if (state.meshZeroPositionClipIndex) {
+                const auto position = std::ranges::find_if(state.outputs, [](const SpirvOutputBinding& output) { return output.kind == StageOutputKind::Position; });
+                const auto value = MeshLoad(state, position->meshDataVariable, spv::StorageClassPrivate, TypeF32Vector(state, 4u), ConstantU32(state, half));
+                const auto distance = ZeroPositionClipDistance(state, value);
+                const auto pointer = state.module.AllocateId();
+                state.module.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassOutput, TypeF32(state)), pointer, state.clipDistanceVariable, index, ConstantU32(state, *state.meshZeroPositionClipIndex));
+                state.module.AddFunction(spv::OpStore, pointer, distance);
             }
             if (!emulating) {
                 return;
