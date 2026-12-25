@@ -1,0 +1,6 @@
+add_test_executable(agc_vertex_fetch_bounds_tests EXCLUDE_FROM_ALL tests/VertexFetchBounds.cpp)
+target_include_directories(agc_vertex_fetch_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+set_target_properties(agc_vertex_fetch_bounds_tests PROPERTIES CXX_EXTENSIONS OFF EXCLUDE_FROM_ALL OFF)
+configure_host_test_executable(agc_vertex_fetch_bounds_tests)
+add_test(NAME agc_vertex_fetch_bounds COMMAND agc_vertex_fetch_bounds_tests)
+set_tests_properties(agc_vertex_fetch_bounds PROPERTIES TIMEOUT 10)
