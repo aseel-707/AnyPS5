@@ -26,7 +26,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
+#include <optional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -52,6 +54,32 @@ struct DriverTestAccess {
     }
     static bool FindWaitProducer(std::uint64_t address, std::size_t bytes, std::uint64_t& token) {
         return Driver::Get().findWaitProducer(address, bytes, token);
+    }
+    static std::optional<std::uint32_t> HistoryWriter(std::span<const std::uint32_t> packet, std::initializer_list<LabelStore> low, std::initializer_list<LabelStore> high, std::uint64_t received, std::uint32_t queue, std::uint64_t taken) {
+        auto& driver = Driver::Get();
+        const auto fields = Pm4::DecodeWait(packet);
+        {
+            std::lock_guard lock(driver.labelStoresMutex);
+            const auto put = [&](std::uint64_t address, std::initializer_list<LabelStore> stores) {
+                if (stores.size() > LabelStoreHistory) throw std::runtime_error("too many test history entries");
+                if (stores.size() == 0) {
+                    driver.labelStores.erase(address);
+                    return;
+                }
+                auto& row = driver.labelStores[address];
+                row.fill({});
+                std::copy(stores.begin(), stores.end(), row.begin());
+            };
+            put(fields.address, low);
+            put(fields.address + 4, high);
+            if (taken != 0) {
+                driver.labelTakes.Pass(queue, fields.address, taken);
+                driver.labelTakes.Take(queue, fields.address);
+            }
+        }
+        std::uint32_t writer = 0;
+        if (driver.storedSince(packet, fields.address, fields.bytes, received, queue, &writer)) return writer;
+        return std::nullopt;
     }
     static std::uint64_t AwaitedAddress(std::uint32_t queue) {
         const auto& driver = Driver::Get();
@@ -425,6 +453,82 @@ void testEndOfPipeLabelsWithoutWork() {
     check(sceAgcDriverDeleteEqEvent(eq, 0) == 0, "graphics event deletion failed");
     owner.reset();
     check(sceKernelDeleteEqueue(eq) == 0, "event queue deletion failed");
+}
+
+void testWideWaitHistory() {
+    using AgcDriver::DriverDetail::DriverTestAccess;
+    using AgcDriver::DriverDetail::LabelStore;
+    alignas(8) static std::uint32_t words[2]{};
+    constexpr std::uint32_t own = 0x20, foreign = 0x28;
+    const auto at = [](std::uint64_t stamp, std::uint32_t value, std::uint32_t queue) { return LabelStore{stamp, 0, value, queue}; };
+    const auto one = waitEqual64(words, 1, 0xffffffffu);
+    const auto pair = waitEqual64(words, 0x200000001ull, ~0ull);
+    const auto upper = waitEqual64(words, 0x200000000ull, 0xffffffff00000000ull);
+    const auto write = [&](std::span<const std::uint32_t> packet, std::initializer_list<LabelStore> low, std::initializer_list<LabelStore> high, std::uint64_t received = 10, std::uint32_t queue = 0x20, std::uint64_t taken = 0) {
+        return DriverTestAccess::HistoryWriter(packet, low, high, received, queue, taken);
+    };
+    check(!write(one, {at(12, 0, own), at(11, 1, own)}, {}), "own overwritten 1 satisfied a later WAIT64");
+    check(write(one, {at(12, 0, foreign), at(11, 1, foreign)}, {}) == foreign, "lost a foreign post-acceptance pulse");
+    check(!write(one, {at(12, 0, foreign), at(11, 1, foreign)}, {}, 11), "foreign pulse from before acceptance passed");
+    check(write(one, {at(14, 0, own), at(13, 1, own), at(12, 1, foreign)}, {}) == foreign, "stale own value hid a qualifying foreign pulse");
+    check(write(pair, {at(11, 1, own)}, {at(11, 2, own)}) == own, "coherent own 64-bit store was rejected");
+    check(!write(pair, {at(11, 1, foreign)}, {at(12, 2, foreign)}), "different store stamps produced a torn history hit");
+    check(!write(pair, {at(11, 1, own)}, {at(12, 0, own), at(11, 2, own)}), "later own high-dword write did not invalidate a wide history hit");
+    check(!write(pair, {at(12, 0, own), at(11, 1, own)}, {at(11, 2, own)}), "later own low-dword write did not invalidate a wide history hit");
+    check(write(upper, {at(12, 9, own), at(11, 1, own)}, {at(11, 2, own)}) == own, "a change outside the mask invalidated a wide history hit");
+    check(write(pair, {at(13, 9, foreign), at(11, 1, foreign)}, {at(11, 2, foreign)}) == foreign, "lost a coherent wide foreign pulse after a one-dword write");
+    check(!write(waitEqual(words, 1), {at(12, 0, own), at(11, 1, own)}, {}), "32-bit sibling accepted an overwritten own value");
+    check(!write(pair, {at(11, 1, foreign)}, {at(11, 2, foreign)}, 10, own, 11), "a consumed foreign pulse was reused");
+    check(write(pair, {at(11, 1, foreign)}, {at(11, 2, foreign)}, 10, 0x21) == foreign, "one consumer consumed another queue's pulse");
+}
+
+void testWideWaitAtomicPoll() {
+    namespace Pm4 = AgcDriver::Pm4;
+    constexpr std::uint64_t a = 0xaaaaaaaa55555555ull, b = 0x55555555aaaaaaaaull;
+    alignas(8) std::uint64_t label = a;
+    const auto packet = waitEqual64(reinterpret_cast<std::uint32_t*>(&label), 0xaaaaaaaaaaaaaaaaull, ~0ull);
+    std::atomic_ref<std::uint64_t> live(label);
+    std::atomic<unsigned> rounds{0};
+    std::jthread writer([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            live.store(b, std::memory_order_release);
+            live.store(a, std::memory_order_release);
+            rounds.fetch_add(1, std::memory_order_release);
+        }
+    });
+    while (rounds.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+    const auto start = rounds.load(std::memory_order_acquire);
+    for (unsigned reads = 0; reads < 10000 || start == rounds.load(std::memory_order_acquire); ++reads) {
+        const auto sampled = Pm4::LoadLabel(reinterpret_cast<std::uintptr_t>(&label), Pm4::WaitAwaitedBytes(packet));
+        check((sampled == a || sampled == b) && !Pm4::WaitSatisfiedUnchecked(packet), "wide CPU poll saw a torn value from aligned atomic stores");
+    }
+}
+
+void testParkedWideWaits() {
+    using AgcDriver::DriverDetail::DriverTestAccess;
+    constexpr std::uint32_t consumer = 0x20;
+    const auto parked = [](const void* label) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        do {
+            if (DriverTestAccess::AwaitedAddress(consumer) == reinterpret_cast<std::uintptr_t>(label)) return true;
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        } while (std::chrono::steady_clock::now() < end);
+        return false;
+    };
+    alignas(8) static std::uint32_t low = 0, first = 0, second = 0;
+    alignas(8) static std::uint64_t full = 0;
+    submit(consumer, commands(writeData(&low, 1), writeData(&low, 0), waitEqual64(&low, 1, 0xffffffffu), writeData(&first, 1)));
+    const bool firstParked = parked(&low);
+    submit(0x28, commands(endOfPipeLabel(&low, 1, 0)));
+    AgcDriverWaitIdle_nid_postfix();
+    check(firstParked && first == 1, "own 1->0 did not park until another queue's RELEASE_MEM");
+
+    const auto expect = 0x200000001ull;
+    submit(consumer, commands(waitEqual64(reinterpret_cast<std::uint32_t*>(&full), expect, ~0ull), writeData(&second, 1)));
+    const bool secondParked = parked(&full);
+    std::atomic_ref<std::uint64_t>(full).store(expect, std::memory_order_release);
+    AgcDriverWaitIdle_nid_postfix();
+    check(secondParked && second == 1, "parked full-width wait did not wake on an unsignalled CPU store");
 }
 
 void testLabelStoredSinceSubmission() {
@@ -1309,6 +1413,14 @@ int main(int argc, char** argv) {
             testReadOnlyResummarize();
             LibcRunShutdown_nid_postfix();
             std::puts("Read-only resummarize submission passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--wide-wait-history") {
+            testWideWaitHistory();
+            testWideWaitAtomicPoll();
+            testParkedWideWaits();
+            LibcRunShutdown_nid_postfix();
+            std::puts("Wide wait history, CPU polling and parked queue tests passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--wait-producer-chain") {
