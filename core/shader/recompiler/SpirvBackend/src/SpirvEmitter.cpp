@@ -10,6 +10,7 @@
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -422,8 +423,16 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     if (info != nullptr) info->keptPastUnreachable.clear();
     if (state.spannedWave) {
         static const bool snapshotLoads = SpannedSnapshotLoadsEnabled(std::getenv("APS5_NO_SPANNED_SNAPSHOT_LOADS"));
-        const std::uint32_t snapshotVariables[] = {state.flattenedSrtVariable};
-        const auto snapshots = snapshotLoads && state.flattenedSrtVariable != 0u ? std::span<const std::uint32_t>(snapshotVariables) : std::span<const std::uint32_t>();
+        static const bool hostSnapshots = SpannedHostSnapshotsEnabled(std::getenv("APS5_NO_SPANNED_HOST_SNAPSHOTS"));
+        std::array<std::uint32_t, 4> snapshotVariables{};
+        std::size_t snapshotCount = 0u;
+        if (snapshotLoads && state.flattenedSrtVariable != 0u) snapshotVariables[snapshotCount++] = state.flattenedSrtVariable;
+        if (snapshotLoads && hostSnapshots) {
+            for (const auto variable : {state.shaderDataStorageVariable, state.bdaPagetableVariable, state.tableMapVariable}) {
+                if (variable != 0u) snapshotVariables[snapshotCount++] = variable;
+            }
+        }
+        const std::span<const std::uint32_t> snapshots(snapshotVariables.data(), snapshotCount);
         const bool safeUnreachable = target.spannedUnreachableStays || !SpannedUnreachableOutsideSpecializedSwitch(words).has_value();
         if (auto reason = SpannedBarrierInDivergentFlow(words, snapshots, !safeUnreachable, outlined)) throw SpannedWaveUnsupported(*reason);
         if (target.spannedUnreachableStays) {

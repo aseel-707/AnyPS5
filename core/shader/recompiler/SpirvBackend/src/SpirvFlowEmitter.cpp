@@ -5,6 +5,7 @@
 #include "SpirvBackend/SpirvEmitterHelpers.hpp"
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvRuntimeBuffer.hpp"
+#include "SpirvBackend/SpirvSpannedUniformity.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvSubgroup.hpp"
 #include <array>
 #include <cstdio>
@@ -200,18 +201,19 @@ std::uint32_t EmitSpannedUniformBool(SpirvEmitterState& state, std::uint32_t pre
     return Binary(state, spv::OpINotEqual, TypeBool(state), EmitBinaryU32(state, spv::OpBitwiseAnd, low, ConstantU32(state, 1u)), ConstantU32(state, 0u));
 }
 
-bool SpannedConditionNeedsBroadcast(const IrValue* value, int depth = 0) {
+bool SpannedConditionNeedsBroadcast(const IrValue* value, bool trustHostSnapshots, int depth = 0) {
     if (value == nullptr || depth > 16) return true;
     value = value->Resolve();
     if (value->HasImmediate()) return false;
     const auto op = value->Opcode();
-    if (op == IrOpcode::Phi || op == IrOpcode::ReadConst || op == IrOpcode::LoadVectorWindow || op == IrOpcode::LoadSplitState || op == IrOpcode::GetUserData ||
+    if (op == IrOpcode::Phi || op == IrOpcode::LoadVectorWindow || op == IrOpcode::LoadSplitState ||
+        (!trustHostSnapshots && (op == IrOpcode::ReadConst || op == IrOpcode::GetUserData)) ||
         BufferAccessOf(op) != BufferAccess::None || SharedAccessOf(op) != SharedAccess::None ||
         AddressOpcodeInfoOf(op).access != AddressAccess::None || ImageOpcodeInfoOf(op).access != ImageAccess::None) {
         return true;
     }
     for (std::size_t index = 0; index < value->ArgumentCount(); ++index) {
-        if (SpannedConditionNeedsBroadcast(value->Argument(index), depth + 1)) return true;
+        if (SpannedConditionNeedsBroadcast(value->Argument(index), trustHostSnapshots, depth + 1)) return true;
     }
     return false;
 }
@@ -1802,8 +1804,9 @@ void PlanSpannedUniformBranches(SpirvEmitterState& state) {
             if (term.falseBlock != term.trueBlock) addSucc(term.falseBlock);
             if (IsWaveMaskBranch(term.condition)) {
                 hasBarrier[index] = 1u;
-            } else if (info.condition != nullptr && term.trueBlock != term.falseBlock && SpannedConditionNeedsBroadcast(info.condition)) {
-                canBroadcast[index] = 1u;
+            } else if (info.condition != nullptr && term.trueBlock != term.falseBlock) {
+                static const bool trustHostSnapshots = SpannedSnapshotLoadsEnabled(std::getenv("APS5_NO_SPANNED_SNAPSHOT_LOADS")) && SpannedHostSnapshotsEnabled(std::getenv("APS5_NO_SPANNED_HOST_SNAPSHOTS"));
+                if (SpannedConditionNeedsBroadcast(info.condition, trustHostSnapshots)) canBroadcast[index] = 1u;
             }
         } else if (term.kind == TerminatorKind::IndirectBranch) {
             for (const auto target : term.indirectTargets) addSucc(target);

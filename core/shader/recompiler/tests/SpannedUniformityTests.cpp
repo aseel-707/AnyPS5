@@ -33,6 +33,7 @@ enum Id : std::uint32_t {
     Storage,
     PhysicalPointer,
     Snapshot,
+    HostSnapshot,
     Writable,
     PrivatePointer,
     Parity,
@@ -71,6 +72,8 @@ public:
         emit(spv::OpTypePointer, {PhysicalPointer, spv::StorageClassPhysicalStorageBuffer, Uint});
         emit(spv::OpVariable, {StoragePointer, Snapshot, spv::StorageClassStorageBuffer});
         emit(spv::OpDecorate, {Snapshot, spv::DecorationNonWritable});
+        emit(spv::OpVariable, {StoragePointer, HostSnapshot, spv::StorageClassStorageBuffer});
+        emit(spv::OpDecorate, {HostSnapshot, spv::DecorationNonWritable});
         emit(spv::OpVariable, {StoragePointer, Writable, spv::StorageClassStorageBuffer});
     }
 
@@ -513,6 +516,23 @@ int main() {
     };
     expect("a barrier under a snapshot word read at a uniform index with the default", joined(snapshotRead(Snapshot)), false, snapshotsFor(nullptr));
     expect("a barrier under a snapshot word read at a uniform index with the opt-out set", joined(snapshotRead(Snapshot)), true, snapshotsFor("1"));
+    const auto expectHostSwitch = [&](const char* label, const char* optOut, bool expected) {
+        if (ShaderRecompiler::SpannedHostSnapshotsEnabled(optOut) != expected) {
+            std::fprintf(stderr, "FAIL: %s\n", label);
+            failed = true;
+        }
+    };
+    expectHostSwitch("SpannedHostSnapshotsEnabled(nullptr) is true", nullptr, true);
+    expectHostSwitch("SpannedHostSnapshotsEnabled(\"\") is true", "", true);
+    expectHostSwitch("SpannedHostSnapshotsEnabled(\"0\") is true", "0", true);
+    expectHostSwitch("SpannedHostSnapshotsEnabled(\"1\") is false", "1", false);
+    const std::uint32_t listedSnapshots[] = {Snapshot, HostSnapshot};
+    const auto hostSnapshotsFor = [&](const char* optOut) {
+        return ShaderRecompiler::SpannedHostSnapshotsEnabled(optOut) ? std::span<const std::uint32_t>(listedSnapshots) : std::span<const std::uint32_t>(listedSnapshot);
+    };
+    expect("a barrier under a host snapshot word read at a uniform index after a device-address store with the default", joined(snapshotRead(HostSnapshot)), false, hostSnapshotsFor(nullptr));
+    expect("a barrier under a host snapshot word read at a uniform index after a device-address store with opt-out 0", joined(snapshotRead(HostSnapshot)), false, hostSnapshotsFor("0"));
+    expect("a barrier under a host snapshot word read at a uniform index after a device-address store with opt-out 1", joined(snapshotRead(HostSnapshot)), true, hostSnapshotsFor("1"));
     const auto guarded = guardedUnreachable(spv::OpSpecConstant, false);
     expect("a barrier in a loop on a private word stored after a per-lane guard holding an OpUnreachable, counted as an exit", guarded, true);
     expect("a barrier in a loop on a private word stored after a per-lane guard holding an OpUnreachable, not counted as an exit", guarded, false, {}, false);
