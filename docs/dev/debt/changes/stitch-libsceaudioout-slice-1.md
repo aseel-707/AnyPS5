@@ -21,7 +21,7 @@
 ## remove [sceAudioOutGetFocusEnablePid]
 ## remove [sceAudioOut2PortRegister]
 ## remove [sceAudioOut2PortUnregister]
-## remove `sceAudioOut2GetSystemDebugState`
+## remove `1kUphng3rOk`
 ## remove `sceAudioOut2GetLoContextParam`
 ## remove `sceAudioOut2LoPortGetParam`
 ## remove `sceAudioOut2GetLoContextHandle`
