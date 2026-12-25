@@ -17,6 +17,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DrawBindingSet.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
@@ -3771,8 +3772,13 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
         }
         bindings.reserve(plannedBindings);
         allocations.reserve(plannedAllocations);
+#ifdef _WIN32
+        static const bool indexed = DrawBindingSet::Requested(std::getenv("APS5_DRAW_BINDING_MASK"));
+        DrawBindingSet occupied(plannedBindings, target != nullptr && indexed);
+#else
         std::vector<std::uint32_t> occupied;
         occupied.reserve(plannedBindings);
+#endif
         for (const auto& shader : shaders) {
             Require(shader.program != nullptr, "missing compiled shader");
             ShaderRecompiler::RuntimeAbi::RequireVersion(shader.program->runtimeAbiVersion);
@@ -3814,8 +3820,12 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                     table.firstSampler = firstSampler;
                     continue;
                 }
+#ifdef _WIN32
+                Require(occupied.Insert(binding.binding), "duplicate shader binding");
+#else
                 Require(std::find(occupied.begin(), occupied.end(), binding.binding) == occupied.end(), "duplicate shader binding");
                 occupied.push_back(binding.binding);
+#endif
                 if (binding.role == ShaderRecompiler::DescriptorRole::SamplerTable) {
                     addSamplerTable(binding, flags, tableStage(shader));
                     continue;
