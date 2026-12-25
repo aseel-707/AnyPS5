@@ -405,7 +405,32 @@ bool IsWithinAnyRoot(const std::filesystem::path& candidate, const std::vector<s
     return false;
 }
 
-bool ReadSymlinkEntry(const std::filesystem::path& path, std::filesystem::path& target, bool& isSymlink) {
+#ifdef _WIN32
+bool IsVolumeDeviceMountTarget(const std::wstring& value) {
+    constexpr std::wstring_view prefix = LR"(\Device\Volume{)";
+    constexpr std::size_t guidLength = 36;
+    if (value.size() != prefix.size() + guidLength + 2) return false;
+    auto lowerAscii = [](wchar_t ch) {
+        return (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch - L'A' + L'a') : ch;
+    };
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        if (lowerAscii(value[i]) != lowerAscii(prefix[i])) return false;
+    }
+    if (value[prefix.size() + guidLength] != L'}' || value.back() != L'\\') return false;
+    for (std::size_t i = 0; i < guidLength; ++i) {
+        const wchar_t ch = value[prefix.size() + i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (ch != L'-') return false;
+        } else {
+            const bool hex = (ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'f') || (ch >= L'A' && ch <= L'F');
+            if (!hex) return false;
+        }
+    }
+    return true;
+}
+#endif
+
+bool ReadSymlinkEntry(const std::filesystem::path& path, std::filesystem::path& target, bool& isSymlink, bool allowVolumeMount = false) {
     const RestoreErrno restore;
     isSymlink = false;
     std::error_code error;
@@ -502,6 +527,7 @@ bool ReadSymlinkEntry(const std::filesystem::path& path, std::filesystem::path& 
         if (!extractName(sizeof(header), header.substituteNameOffset, header.substituteNameLength, true, junctionTarget)) {
             return false;
         }
+        if (allowVolumeMount && IsVolumeDeviceMountTarget(junctionTarget)) return true;
         if (!isAbsoluteDriveOrUnc(junctionTarget)) return false;
         target = StripVerbatimPrefix(std::filesystem::path(std::move(junctionTarget)));
         isSymlink = true;
@@ -510,6 +536,7 @@ bool ReadSymlinkEntry(const std::filesystem::path& path, std::filesystem::path& 
     CloseHandle(handle);
     return false;
 #else
+    (void)allowVolumeMount;
     const auto status = std::filesystem::symlink_status(path, error);
     if (error) return true;
     if (!std::filesystem::is_symlink(status)) return true;
@@ -598,7 +625,21 @@ std::error_code CheckContainedUnderRoots(
         }
         std::filesystem::path target;
         bool isSymlink = false;
-        if (!ReadSymlinkEntry(probePath, target, isSymlink)) return std::make_error_code(std::errc::permission_denied);
+        bool allowVolumeMount = false;
+#ifdef _WIN32
+        const auto normalizedProbe = NormalizeRoot(probePath);
+        const auto samePath = [](const std::filesystem::path& left, const std::filesystem::path& right) {
+            const auto remainder = StripLexicalPrefix(left, right);
+            return remainder && remainder->empty();
+        };
+        for (const auto& allowed : allowedRoots) {
+            if (samePath(normalizedProbe, allowed) || samePath(normalizedProbe, NormalizeRoot(allowed / "app0"))) {
+                allowVolumeMount = true;
+                break;
+            }
+        }
+#endif
+        if (!ReadSymlinkEntry(probePath, target, isSymlink, allowVolumeMount)) return std::make_error_code(std::errc::permission_denied);
         if (!isSymlink) continue;
         if (enteredAllowedRoot && !insideNow) return std::make_error_code(std::errc::permission_denied);
         if (++hops > MaxSymlinkHops) {
