@@ -2423,8 +2423,10 @@ void CheckDirectoryDescriptorCaseFoldedAlias() {
     std::error_code identityError;
     Require(!std::filesystem::equivalent(tree / "Mount", tree / "mount", identityError) && !identityError);
     const std::string mount = "/anyps5-dirfd-case-mount-" + stamp;
+    const std::string ownerMount = "/anyps5-dirfd-case-owner-" + stamp;
     AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(tree / "Mount").string().c_str());
-    const int directory = sceKernelOpen(std::filesystem::absolute(tree / "mount" / "sub").string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    AddPathAlias_nid_no_patch(ownerMount.c_str(), std::filesystem::canonical(tree / "mount").string().c_str());
+    const int directory = sceKernelOpen((ownerMount + "/sub").c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(directory >= 0);
     const int opened = openat_nid_postfix(directory, "marker.txt", SCE_KERNEL_O_RDONLY);
     Require(opened >= 0);
@@ -2434,6 +2436,7 @@ void CheckDirectoryDescriptorCaseFoldedAlias() {
     FileStat status{};
     Require(fstatat_nid_postfix(directory, "marker.txt", &status, 0) == 0 && status.st_size == 5);
     Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(ownerMount.c_str());
     RemovePathAlias_nid_no_patch(mount.c_str());
     Require(std::filesystem::remove_all(tree) != 0);
 }

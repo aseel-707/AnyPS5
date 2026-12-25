@@ -861,9 +861,6 @@ int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std
     int error = 0;
     const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
     if (base == nullptr) return SceErrorFromErrno(error);
-    const std::filesystem::path basePath(reinterpret_cast<const char8_t*>(base));
-    std::string normalizedPath(path);
-    for (auto& character : normalizedPath) if (character == '\\') character = '/';
     const bool followFinal = (flags & SCE_KERNEL_O_NOFOLLOW) == 0 &&
         (flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) != (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL);
 #ifdef _WIN32
@@ -871,12 +868,14 @@ int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std
     if (followFinal) {
         const bool module = (flags & (SCE_KERNEL_O_ACCMODE | SCE_KERNEL_O_CREAT)) == SCE_KERNEL_O_RDONLY;
         if (const int resolveError = ResolveDirectoryPathError_nid_no_patch(directory, path, native, module, true)) return SceKernelError(resolveError);
-    } else {
-        native = basePath / std::filesystem::path(reinterpret_cast<const char8_t*>(normalizedPath.c_str()));
-        if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, native, false)) return SceKernelError(containmentError);
+    } else if (const int resolveError = ResolveDirectoryPathNoFollowError_nid_no_patch(directory, path, native, false, true)) {
+        return SceKernelError(resolveError);
     }
     return OpenNativeLocked(native, flags, mode);
 #else
+    const std::filesystem::path basePath(reinterpret_cast<const char8_t*>(base));
+    std::string normalizedPath(path);
+    for (auto& character : normalizedPath) if (character == '\\') character = '/';
     const auto native = basePath / std::filesystem::path(reinterpret_cast<const char8_t*>(normalizedPath.c_str()));
     if ((flags & SCE_KERNEL_O_DIRECTORY) != 0) flags &= ~SCE_KERNEL_O_CREAT;
     if (AppArchiveHasDirectory_nid_no_patch(native)) {

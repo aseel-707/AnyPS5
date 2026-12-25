@@ -1305,14 +1305,19 @@ std::optional<std::filesystem::path> CanonicalHostDirectory(const std::filesyste
     return std::nullopt;
 }
 
+std::filesystem::path DirectoryUnderRoot(const std::filesystem::path& root, const std::filesystem::path& relative) {
+    return relative == "." ? root : root / relative;
+}
+
 std::optional<DirectoryBase> GuestDirectoryForHostBase(const WorkingDirectory& state, const std::filesystem::path& base) {
     const auto normalizedBase = CanonicalHostDirectory(base);
     if (!normalizedBase) return std::nullopt;
     if (const auto relative = RelativeWithinRoot(*normalizedBase, state.root)) {
         const std::string guest = *relative == "." ? std::string("/") : "/" + PathToUtf8(*relative);
-        return DirectoryBase{*normalizedBase, guest, 0};
+        return DirectoryBase{DirectoryUnderRoot(state.root, *relative), guest, 0};
     }
     std::optional<std::string> bestAliasGuest;
+    std::filesystem::path bestAliasHost;
     std::size_t bestAliasHostLength = 0;
     std::size_t bestAliasDepth = 0;
     {
@@ -1326,12 +1331,13 @@ std::optional<DirectoryBase> GuestDirectoryForHostBase(const WorkingDirectory& s
             const auto hostLength = PathToUtf8(*aliasRoot).size();
             if (bestAliasGuest && hostLength <= bestAliasHostLength) continue;
             bestAliasHostLength = hostLength;
+            bestAliasHost = DirectoryUnderRoot(*aliasRoot, *relative);
             bestAliasDepth = SplitNames(TrimSlashes(prefix.c_str())).size();
             if (*relative == ".") bestAliasGuest = "/" + prefix;
             else bestAliasGuest = "/" + prefix + "/" + PathToUtf8(*relative);
         }
     }
-    if (bestAliasGuest) return DirectoryBase{*normalizedBase, *bestAliasGuest, bestAliasDepth};
+    if (bestAliasGuest) return DirectoryBase{bestAliasHost, *bestAliasGuest, bestAliasDepth};
     return std::nullopt;
 }
 }

@@ -2766,9 +2766,11 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         endif()
     endforeach()
     if(WIN32)
-        add_test(NAME guest_kernel_app_archive_short COMMAND guest_kernel_app_archive_tests short)
-        set_tests_properties(guest_kernel_app_archive_short PROPERTIES TIMEOUT 20 ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+        foreach(mode short junction)
+            add_test(NAME guest_kernel_app_archive_${mode} COMMAND guest_kernel_app_archive_tests ${mode})
+            set_tests_properties(guest_kernel_app_archive_${mode} PROPERTIES TIMEOUT 20 ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+        endforeach()
     endif()
     add_test_executable(guest_socket_on_non_socket_tests ${LIBS_INCLUDE_DIR}/tests/GuestSocketOnNonSocket.cpp)
     target_include_directories(guest_socket_on_non_socket_tests PRIVATE ${LIBS_INCLUDE_DIR})

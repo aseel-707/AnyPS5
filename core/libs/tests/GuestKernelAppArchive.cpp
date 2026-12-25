@@ -1527,6 +1527,10 @@ void ArchivedDirectoryDescriptorResolution() {
     char parentText[3]{};
     Check(sceKernelRead(parentFile, parentText, sizeof(parentText)) == sizeof(parentText) && std::memcmp(parentText, "zar", 3) == 0);
     Check(sceKernelClose(parentFile) == 0);
+    const int unfollowed = OpenInDirectory_nid_no_patch(parent, "Data/Small.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW, 0);
+    Check(unfollowed >= 0);
+    Check(sceKernelClose(unfollowed) == 0);
+    Check(StatInDirectory_nid_no_patch(parent, "Data/Small.txt", &status, false) == 0 && status.st_size == 3);
     Check(sceKernelClose(parent) == 0);
     const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const std::filesystem::path shadow = std::filesystem::current_path() / ("shadow-app0-" + stamp);
@@ -1566,11 +1570,13 @@ std::optional<std::filesystem::path> ShortHostRoot(const std::filesystem::path& 
 
 int main(int argc, char** argv) {
     if (argc != 2) {
-        std::fprintf(stderr, "usage: guest_kernel_app_archive_tests archive|plain|mmap|mmap-failure|mmap-damaged|short\n");
+        std::fprintf(stderr, "usage: guest_kernel_app_archive_tests archive|plain|mmap|mmap-failure|mmap-damaged|short|junction\n");
         return 2;
     }
     const std::string mode = argv[1];
     const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-kernel-app-archive");
+    auto linked = root;
+    linked += "-linked";
     if (mode == "archive") {
         Archive(root);
         ArchivedDirectoryDescriptorResolution();
@@ -1584,8 +1590,14 @@ int main(int argc, char** argv) {
         Refusals();
         Locks();
 #ifdef _WIN32
-    } else if (mode == "short") {
-        if (const auto shortRoot = ShortHostRoot(root)) std::filesystem::current_path(*shortRoot);
+    } else if (mode == "short" || mode == "junction") {
+        if (mode == "junction") {
+            const auto command = L"cmd /c mklink /J \"" + linked.wstring() + L"\" \"" + root.wstring() + L"\"";
+            Check(_wsystem(command.c_str()) == 0);
+            std::filesystem::current_path(linked);
+        } else if (const auto shortRoot = ShortHostRoot(root)) {
+            std::filesystem::current_path(*shortRoot);
+        }
         Archive(root);
         ArchivedDirectoryDescriptorResolution();
         FileNumbers();
@@ -1610,6 +1622,7 @@ int main(int argc, char** argv) {
     }
     std::error_code error;
     std::filesystem::current_path(std::filesystem::temp_directory_path(), error);
+    std::filesystem::remove(linked, error);
     std::filesystem::remove_all(root, error);
     return 0;
 }
