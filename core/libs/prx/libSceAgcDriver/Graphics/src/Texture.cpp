@@ -6780,8 +6780,9 @@ std::vector<std::uint32_t> StorageTexture::prepareStoredSave(const std::vector<b
 
 void StorageTexture::commitStoredSave(const std::vector<std::uint32_t>& units, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& stored) {
     auto* recorder = recorderFor(context);
+    const auto saved = std::exchange(savedBytes, nullptr);
     if (writeBackObserver) {
-        writeBackObserver->Record(recorder, [bytes = savedBytes, base = descriptor.baseAddress, stored](const TextureWriteBackObserver::Sink& sink) {
+        writeBackObserver->Record(recorder, [bytes = saved, base = descriptor.baseAddress, stored](const TextureWriteBackObserver::Sink& sink) {
             const auto data = bytes->Bytes();
             for (const auto& [begin, end] : stored) {
                 sink(begin, data.subspan(static_cast<std::size_t>(begin - base), static_cast<std::size_t>(end - begin)));
@@ -6801,10 +6802,10 @@ void StorageTexture::commitStoredSave(const std::vector<std::uint32_t>& units, c
     }
     if (recorder == nullptr) {
         for (const auto unit : units) savedTicket[unit] = ticket;
-        applyStoredSave(ticket, units, savedBytes);
+        applyStoredSave(ticket, units, saved);
         return;
     }
-    recorder->OnComplete([texture = weak_from_this(), bytes = savedBytes, ticket, units] {
+    recorder->OnComplete([texture = weak_from_this(), bytes = saved, ticket, units] {
         if (auto alive = texture.lock()) alive->applyStoredSave(ticket, units, bytes);
     });
     for (const auto unit : units) savedTicket[unit] = ticket;

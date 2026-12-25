@@ -603,6 +603,7 @@ public:
     VkImage Image() const { return image; }
     const GuestTextureResource& Descriptor() const { return descriptor; }
     std::size_t GuestCopyCapacity() const { return original.capacity(); }
+    bool HoldsSaveBuffer() const { return savedBytes != nullptr; }
     std::uint32_t ImageLayers() const { return geometry.imageLayers; }
     std::uint32_t ImageDepth() const { return geometry.imageDepth; }
     VkFormat ImageFormat() const { return imageFormat; }
