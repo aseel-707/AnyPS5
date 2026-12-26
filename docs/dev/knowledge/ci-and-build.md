@@ -33,6 +33,23 @@ Known CI failures on the fork, their causes and fixes, and what the CI timing is
 ### 2026-12-20 to 2026-12-22: CI changes that merged
 - #205 raised the Windows ccache limit to 2 GB. #217 reuses curl's configure results on Windows. #214 logs a shadow test selection on Windows PRs. #215 runs the Gemini review only when asked in a comment.
 
+## Building and testing on the owner's PC
+
+### 2026-12-26: use tools/agent_build.ps1 for every local build and test
+- Why: a full local build from an empty tree takes about 85 minutes and the full local suite 54 to 115 minutes (measured 2026-12-21, `-j` 8). GitHub does the full Windows run in about 31 minutes (run 51975177536: build 9 minutes, tests 18) and a PR's Windows check in about 11 (run 51975034198), without using the PC.
+- What the script does:
+  - Takes one machine-wide lock (`Global\AnyPS5AgentBuild`), so only one agent builds, tests or runs the game at a time. `C:\workspace\anyps5-build-lock.txt` names the holder. An agent that waits more than `-WaitMinutes` (30) gets exit code 3: push the branch and let GitHub test it.
+  - Uses one shared ccache folder (`C:\ccache\anyps5`, 25 GB, `CCACHE_BASEDIR=C:\workspace`) for every worktree, so a new tree rebuilds from the cache. A warm rebuild measured 20 to 25 minutes on 2026-12-21.
+  - Builds and runs only what the change reaches, with `tools/select_tests.py` and a test graph it dumps after the first full build of the tree. `-Tests <regex>` builds and runs one focused set; `-Gpu` adds the validation-layer settings from AGENTS.md; `-FullTests` runs the whole suite and is for the owner's request only.
+- Each agent keeps one fixed worktree and build folder under `C:\workspace` (for example `C:\workspace\wt-sonnet` and `C:\workspace\build-sonnet`) and switches branches inside it, instead of making a new tree per PR.
+- A tree configured before ccache was set up does not use it. Configure a new build folder with the script once; the first build there is a full one.
+- Needs: `ccache` on `PATH`, `ninja`, `cmake`, `git` and `python`. Without ccache the script still runs, without the shared cache.
+- Examples:
+  - `.\tools\agent_build.ps1 -Src C:\workspace\wt-sonnet -Build C:\workspace\build-sonnet -Agent Sonnet`
+  - `.\tools\agent_build.ps1 -Src C:\workspace\wt-gpt -Build C:\workspace\build-gpt -Agent GPT -Tests '^guest_import_audit$'`
+  - `.\tools\agent_build.ps1 -Src C:\workspace\wt-gemini -Build C:\workspace\build-gemini -Agent Gemini -Gpu -Tests 'agc_driver_resident_heap_mirror'`
+- Status: not yet run on the PC. The first run reports whether the lock, cache and selection work as described.
+
 ## Things to know
 
 - **GitHub's Windows runners have no Vulkan GPU.** GPU tests skip there (2,255 of 7,673 tests skipped on #248), so a green Windows check does not cover AGC or shader changes on a real GPU. Run those on the owner's PC with the validation layer set as [AGENTS.md](../../../AGENTS.md) says.
