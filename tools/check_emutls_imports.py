@@ -19,6 +19,7 @@ DLL_NAME = re.compile(r"^\s*DLL Name:\s*(\S+)\s*$", re.IGNORECASE)
 SYMBOL_NAME = re.compile(rf"\b{SYMBOL}\b")
 
 ALLOWED = {
+    "libSceAddressSanitizer.prx",
     "libSceAgcDriver.prx",
     "libSceAudioOut.prx",
     "libSceAvPlayer.native.prx",
@@ -34,6 +35,7 @@ ALLOWED = {
     "libSceJpegEnc.prx",
     "libSceJpegParser.prx",
     "libSceJsc.prx",
+    "libSceJson.prx",
     "libSceJson2.prx",
     "libSceLibcInternal.prx",
     "libSceLibreSsl.prx",
@@ -57,6 +59,7 @@ ALLOWED = {
     "libSceUserService.prx",
     "libSceVcodec.prx",
     "libSceVideoOut.prx",
+    "libSceVorbisDec.prx",
     "libSceZlib.prx",
     "libc.prx",
     "libcairo.prx",
