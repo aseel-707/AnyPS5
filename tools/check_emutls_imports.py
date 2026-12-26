@@ -105,17 +105,33 @@ def module_imports(path, objdump):
     return imported_from(result.stdout.decode("utf-8", errors="replace"))
 
 
-def pe_modules(directory):
+def normalize_module_name(name):
+    if not name or "/" in name or "\\" in name or ":" in name or name in (".", ".."):
+        raise RuntimeError(f"invalid module name: {name}")
+    return name if name.endswith(".prx") else f"{name}.prx"
+
+
+def pe_modules(directory, selected=None):
     if not directory.is_dir():
         raise RuntimeError(f"{directory}: not a directory")
-    modules = sorted(directory.glob("*.prx"))
-    if not modules:
-        raise RuntimeError(f"{directory}: no .prx modules; build the libs target first")
+    if selected:
+        modules = []
+        for raw in sorted({normalize_module_name(item) for item in selected}):
+            module = directory / raw
+            if not module.is_file():
+                raise RuntimeError(f"{module}: module not found")
+            modules.append(module)
+    else:
+        modules = sorted(directory.glob("*.prx"))
+        if not modules:
+            raise RuntimeError(f"{directory}: no .prx modules; build the libs target first")
     found = []
     for module in modules:
         with module.open("rb") as handle:
             if handle.read(2) == b"MZ":
                 found.append(module)
+            elif selected:
+                raise RuntimeError(f"{module}: not a PE module; this check needs a Windows build")
     if not found:
         raise RuntimeError(f"{directory}: no PE modules; this check needs a Windows build")
     return found
@@ -162,24 +178,40 @@ def main(argv=None):
     parser.add_argument("directory", nargs="?", type=Path, default=Path("build/core/libs/libs"))
     parser.add_argument("--objdump", default=os.environ.get("OBJDUMP", "objdump"))
     parser.add_argument("--print-allowed", action="store_true", help="print the allow-list of the modules found")
+    parser.add_argument("--module", action="append", default=[], help="check only the named .prx module(s) in directory")
+    parser.add_argument("--partial", action="store_true", help="skip stale allow-list notes when checking a partial build")
+    parser.add_argument("--fail-on-stale", action="store_true", help="fail when allow-listed modules no longer import the helper")
     args = parser.parse_args(argv)
+    if args.fail_on_stale and (args.partial or args.module):
+        print("error: --fail-on-stale cannot be combined with --partial or --module", file=sys.stderr)
+        return 1
+    if args.print_allowed and (args.partial or args.module):
+        print("error: --print-allowed cannot be combined with --partial or --module", file=sys.stderr)
+        return 1
     try:
         objdump = find_objdump(args.objdump)
-        importers = {module.name: dll for module in pe_modules(args.directory) if (dll := module_imports(module, objdump))}
+        modules = pe_modules(args.directory, args.module or None)
+        importers = {module.name: dll for module in modules if (dll := module_imports(module, objdump))}
     except (OSError, RuntimeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     if args.print_allowed:
         write_stdout("ALLOWED = {\n" + "".join(f'    "{name}",\n' for name in sorted(importers)) + "}\n")
         return 0
+    partial = args.partial or bool(args.module)
     new = sorted(set(importers) - ALLOWED)
-    stale = sorted(ALLOWED - set(importers))
+    stale = [] if partial else sorted(ALLOWED - set(importers))
     for name in new:
         print(f"{name} imports {SYMBOL} from {importers[name]}", file=sys.stderr)
     if stale:
-        write_stdout(f"note: allow-listed modules that no longer import {SYMBOL}: {', '.join(stale)}\n")
+        if args.fail_on_stale:
+            print(f"error: allow-listed modules that no longer import {SYMBOL}: {', '.join(stale)}", file=sys.stderr)
+        else:
+            write_stdout(f"note: allow-listed modules that no longer import {SYMBOL}: {', '.join(stale)}\n")
     if new:
         print(f"error: {len(new)} module(s) import {SYMBOL} and are not allow-listed", file=sys.stderr)
+        return 1
+    if stale and args.fail_on_stale:
         return 1
     write_stdout(f"{len(importers)} module(s) import {SYMBOL}; all are allow-listed\n")
     return 0
