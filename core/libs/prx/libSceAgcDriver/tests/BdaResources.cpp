@@ -5179,6 +5179,8 @@ void RunSparseHeapMirrorBudgetTests(const Context& context, const BdaTestAccess&
     constexpr std::size_t block = 65536;
     constexpr std::size_t reserved = 128 * block;
     constexpr std::size_t committed = 80 * block;
+    Require(LoweredHeapMirrorBudget(std::uint64_t{32} << 20u) == 0, "heap mirror budget must not shrink below one step");
+    Require(LoweredHeapMirrorBudget(std::uint64_t{384} << 20u) == (std::uint64_t{352} << 20u), "a heap mirror slab refusal must shrink the budget by 32 MiB instead of 256 MiB");
 #ifdef _WIN32
     if (!GuestArena::GuestArenaAvailable_nid_postfix() || !GuestArena::GuestArenaWriteWatched_nid_postfix()) {
         std::cout << "guest arena unavailable or not write-watched: sparse heaps past the heap mirror budget not tested\n";
