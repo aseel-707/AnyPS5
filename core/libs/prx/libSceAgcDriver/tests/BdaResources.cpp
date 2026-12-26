@@ -5219,6 +5219,8 @@ void RunSparseHeapMirrorBudgetTests(const Context& context, const BdaTestAccess&
     Require(guest[8] == std::byte{0x77}, "a store to a sparse heap copied past the heap mirror budget was not written back");
     const auto after = MirrorCounters();
     Require(after.sparseBinds == before.sparseBinds && after.heapMirrors == before.heapMirrors && after.heapBytes == before.heapBytes, "a sparse heap past the heap mirror budget was mirrored or left heap mirror bytes held");
+    Require(LoweredHeapMirrorBudget(std::uint64_t{32} << 20u) == 0, "heap mirror budget must not shrink below one step");
+    Require(LoweredHeapMirrorBudget(std::uint64_t{384} << 20u) == (std::uint64_t{352} << 20u), "a heap mirror slab refusal must shrink the budget by 32 MiB instead of 256 MiB");
     registry(false);
     ClearImageMirrors(context.device);
     ClearSnapshotCopies(context.device);
