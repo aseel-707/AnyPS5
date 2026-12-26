@@ -501,6 +501,7 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
         if (!inside(cursor)) held.insert(moved(cursor));
     }
     submission.heldAtSubmit = std::move(held);
+    shiftKeys(submission.heldBehind, segment.start, end, delta);
     std::vector<Submission::IndirectSegment> segments(submission.indirectSegments.begin(), submission.indirectSegments.begin() + static_cast<std::ptrdiff_t>(index));
     for (auto& outer : segments) outer.copiedWords = moved(outer.start + outer.copiedWords) - outer.start;
     for (const auto& nested : expanded.indirectSegments) segments.push_back({segment.start + nested.start, nested.target, nested.words, segment.waits, 0, false, nested.copiedWords, nested.source});
@@ -523,7 +524,11 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
         }
         const auto after = segment.start + expanded.commands.size();
         std::erase_if(submission.heldAtSubmit, [&](std::size_t cursor) { return cursor >= after && awaitsAny(submission.commands, cursor, written); });
-        for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written); });
+        std::erase_if(submission.heldBehind, [&](const auto& held) { return held.first >= after && awaitsAny(submission.commands, held.first, written); });
+        for (auto& later : worker.pending) {
+            std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written); });
+            std::erase_if(later.heldBehind, [&](const auto& held) { return awaitsAny(later.commands, held.first, written); });
+        }
     }
     if (QueueCensusEnabled()) {
         noteCensusCommands(submission);
@@ -1421,12 +1426,23 @@ void Driver::noteHeldAtSubmit(Submission& submission, std::size_t cursor) {
     const auto address = wait.address;
     const std::size_t bytes = wait.bytes;
     if (address % bytes != 0 || !GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return;
+    const auto worker = workers.find(submission.queue);
     for (std::size_t offset = 0; offset < bytes; offset += 4) {
         const auto dword = address + offset;
         if (std::find(submission.labelWrites.begin(), submission.labelWrites.end(), dword) != submission.labelWrites.end()) return;
-        if (std::ranges::any_of(workers, [dword](const auto& entry) { return entry.second.unfinishedWrites.contains(dword); })) return;
+        if (worker != workers.end() && worker->second.unfinishedWrites.contains(dword)) return;
     }
-    if (Pm4::WaitComparesValue(packet, Pm4::LoadLabel(address, bytes))) submission.heldAtSubmit.insert(cursor);
+    if (!Pm4::WaitComparesValue(packet, Pm4::LoadLabel(address, bytes))) return;
+    std::vector<std::uint32_t> behind;
+    for (const auto& [queue, other] : workers) {
+        for (std::size_t offset = 0; offset < bytes; offset += 4) {
+            if (!other.unfinishedWrites.contains(address + offset)) continue;
+            behind.push_back(queue);
+            break;
+        }
+    }
+    if (behind.empty()) submission.heldAtSubmit.insert(cursor);
+    else submission.heldBehind.emplace(cursor, std::move(behind));
 }
 
 void Driver::forgetUnfinishedWrites(QueueWorker& worker, const Submission& submission) {

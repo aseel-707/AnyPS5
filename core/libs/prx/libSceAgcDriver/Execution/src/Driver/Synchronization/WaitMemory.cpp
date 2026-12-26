@@ -294,7 +294,7 @@ void PrintLaterWrites(std::span<const std::uint32_t> following) {
 
 }
 
-void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t queue, const PacketHistory& context, std::uint64_t received, bool heldAtSubmit, bool requireMemory, std::span<const std::uint32_t> following) {
+void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t queue, const PacketHistory& context, std::uint64_t received, bool heldAtSubmit, bool requireMemory, std::span<const std::uint32_t> following, std::span<const std::uint32_t> heldBehind) {
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Wait);
     WaitAttribution attribution(requireMemory);
 
@@ -368,7 +368,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
         passedByMemory();
         return;
     }
-    if (heldAtSubmit) {
+    if (heldAtSubmit || (!heldBehind.empty() && latestStoresSatisfy(packet, awaited, awaitedBytes, heldBehind))) {
         epochPoint.inherit = false;
         attribution.Exit("held_at_submit");
         passedByMemory();

@@ -140,6 +140,25 @@ std::uint64_t Driver::storeOrderingSince(std::span<const std::uint32_t> packet, 
     return writer == queue ? GuestMemory::CollectSince() : queueEpochSince(writer);
 }
 
+bool Driver::latestStoresSatisfy(std::span<const std::uint32_t> packet, std::uint64_t address, std::size_t bytes, std::span<const std::uint32_t> queues) {
+    std::lock_guard lock(labelStoresMutex);
+    const auto low = labelStores.find(address);
+    if (low == labelStores.end()) return false;
+    const auto high = bytes == 8 ? labelStores.find(address + 4) : labelStores.end();
+    if (bytes == 8 && high == labelStores.end()) return false;
+    return std::ranges::all_of(queues, [&](std::uint32_t queue) {
+        const auto latest = std::ranges::find(low->second, queue, &LabelStore::queue);
+        if (latest == low->second.end()) return false;
+        std::uint64_t value = latest->value;
+        if (bytes == 8) {
+            const auto upper = std::ranges::find(high->second, latest->stamp, &LabelStore::stamp);
+            if (upper == high->second.end()) return false;
+            value |= static_cast<std::uint64_t>(upper->value) << 32u;
+        }
+        return Pm4::WaitComparesValue(packet, value);
+    });
+}
+
 bool Driver::storedSince(std::span<const std::uint32_t> packet, std::uint64_t address, std::size_t bytes, std::uint64_t received, std::uint32_t queue, std::uint32_t* writer) {
     std::lock_guard lock(labelStoresMutex);
     const auto low = labelStores.find(address);

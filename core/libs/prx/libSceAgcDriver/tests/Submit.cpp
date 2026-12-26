@@ -504,6 +504,18 @@ void testLabelHeldWhileAnotherQueueResetsIt() {
     AgcDriverWaitIdle_nid_postfix();
 }
 
+void testLabelHeldAfterAnotherQueueStoredIt() {
+    alignas(64) static volatile std::uint32_t producerGate = 0, consumerGate = 0, label = 0, stored = 0, done = 0;
+    submit(0, commands(writeData(&label, 1), writeData(&stored, 1), waitEqual(&producerGate, 1)));
+    waitFor(&stored, 1, "producer never stored the label");
+    submit(0x20, commands(waitEqual(&consumerGate, 1), waitEqual(&label, 1), writeData(&done, 1)));
+    label = 0;
+    consumerGate = 1;
+    check(waitFor(&done, 1, "a label another queue had already stored did not satisfy the wait") < std::chrono::milliseconds(500), "a label another queue had already stored did not satisfy the wait at once");
+    producerGate = 1;
+    AgcDriverWaitIdle_nid_postfix();
+}
+
 void testLabelTakenAndResetInOneSubmission() {
     alignas(64) static volatile std::uint32_t gate = 0, label = 0, first = 0, waiting = 0, second = 0;
     submit(0x20, commands(waitEqual(&gate, 1), waitEqual(&label, 1), writeData(&label, 0), writeData(&first, 1), writeData(&waiting, 1), waitEqual(&label, 1), writeData(&second, 1)));
@@ -1434,6 +1446,7 @@ int main(int argc, char** argv) {
         testEndOfPipeLabelsWithoutWork();
         testLabelHeldAtSubmission();
         testLabelHeldWhileAnotherQueueResetsIt();
+        testLabelHeldAfterAnotherQueueStoredIt();
         testLabelTakenAndResetInOneSubmission();
         testLabelTakenAndResetByEarlierSubmission();
         testLabelTakesRetire();
