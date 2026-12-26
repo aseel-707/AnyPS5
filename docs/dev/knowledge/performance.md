@@ -4,6 +4,11 @@ The main benchmark is God of War Ragnarök (`PPSA08330`) on Windows, from start 
 
 ## Open
 
+### 2026-12-27: cross-queue sync audit (`#340`–`#342`), atomic `unexecuted` alternative, and `#343` safety note
+- Report: [track-c-agc-sync.md](track-c-agc-sync.md) (static audit, **unverified** by running code or stress tests).
+- Summary: documents the `noteHeldAtSubmit` bypass of `#340`, proposes a lock-free per-dword atomic `unexecuted` counter (pinned by `unfinishedWrites` submission count) as an alternative to `#341` Rev 1/Rev 2, notes `#342` executing-consumer and REWIND-tail edge cases, and flags a static `#343` soundness concern when pipelined draws write `StorageTexture` or mirror-backed `heapRuns` inside the same `CollectEpoch` without bumping `ProofSerial()`.
+- Status: docs only, unverified; check current `main` before editing code.
+
 ### 2026-12-26: menu frames 180 to 240 take 2 to 3 s on main after the Dec 25 sync
 - Problem: on `main` (`f4c4aef40f4`) plus draft #341, frames 180 to 240 take 1.9 to 3.9 s, then settle near 1.1 to 1.2 s from frame 240.
 - Cause: the heap-mirror working set grows to about 800 MiB. Each 16 MiB slab the device refuses makes `shrinkHeapMirrorBudget()` cut `heapMirrorMemoryLimit` by 256 MiB, which brings evict and rebuild bursts and copies over 64 MiB. This code came from upstream with the Dec 25 sync (#336); Sonnet checked that commits `1743177ae4a` and `89e32920720` are on `main` and not in `1d4bc90530c` (comment 8093707739). Not caused by shader compilation: three of the runs had no shader misses.

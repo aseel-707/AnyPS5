@@ -4,6 +4,11 @@ Known CI failures on the fork, their causes and fixes, and what the CI timing is
 
 ## Open
 
+### 2026-12-27: Windows TLS audit (`#346`), silent skip claim, `#348` / `#349` notes
+- Report: [track-d-win-tls-ci.md](track-d-win-tls-ci.md) (static audit, **unverified** by running code, builds, or tests).
+- Summary: reviews the four PRXs flagged by `tools/check_emutls_imports.py` (`#346`), documents the **unverified** claim that `core/libs/tests/GuestVideoOutFlipRateMasterBounds.cpp` (~lines 81–87) returns `77` without printing a skip reason and keeps `tools/check_skips.py --job windows` red on `main`, and captures design notes for `#348` (`agent_build.ps1` + PowerShell AST lint) and `#349` (adaptive host import budget and `MemoryBudget.cpp` CPU guards).
+- Status: docs only, unverified; check current `main` before editing code.
+
 ### 2026-12-25: `main` Windows job fails the emutls import check after the Dec 25 sync
 - Problem: on `main` `f4c4aef40f4` (sync #336), the `windows` job built everything, then `tools/check_emutls_imports.py` failed: `libSceAddressSanitizer.prx`, `libSceJson.prx`, `libSceNpTrophy2.prx` and `libSceVorbisDec.prx` import `__emutls_get_address` from `libgcc_s_seh-1.dll` and are not allow-listed. It also noted that the allow-listed `libSceAudioOut.prx` no longer imports it (run 51834681665).
 - Fix: none merged yet.
