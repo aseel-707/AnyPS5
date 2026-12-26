@@ -58,6 +58,9 @@ class StutterTests(unittest.TestCase):
 
     def test_pipeline_events(self):
         self.assertEqual(subject.category("Vulkan.ComputePipeline.pipeline_create"), "create")
+        self.assertEqual(subject.category("Vulkan.GraphicsPipeline"), "create")
+        self.assertEqual(subject.category("Vulkan.GraphicsPipelineLibrary"), "create")
+        self.assertEqual(subject.category("Vulkan.GraphicsPipelineLink"), "create")
         self.assertIsNone(subject.category("unrelated.create"))
 
     def test_exact_budget_excludes_shader_work_at_fractional_timestamps(self):
@@ -106,6 +109,49 @@ class StutterTests(unittest.TestCase):
         self.assertEqual(slow["by_phase_ms"], {"job": 3})
         self.assertEqual(result["slow_overlap_ms"], 3)
 
+
+    def test_report_cache_hit_rate(self):
+        from unittest.mock import patch
+
+        with patch.object(subject.run_report_summary, "validate_report"):
+            report = dict(coverage=dict(shaders=True), shaders=dict(compiled=2, failed=1, cacheHits=6))
+            result = subject.analyze_stutter(self.trace(), 16, report=report)
+            self.assertEqual(result["run_shaders"]["cache_hit_rate"], 0.75)
+
+            empty = dict(coverage=dict(shaders=True), shaders=dict(compiled=0, failed=0, cacheHits=0))
+            result_empty = subject.analyze_stutter(self.trace(), 16, report=empty)
+            self.assertNotIn("cache_hit_rate", result_empty["run_shaders"])
+
+            missing = dict(coverage=dict(shaders=True), shaders=dict(compiled=3, failed=0))
+            result_missing = subject.analyze_stutter(self.trace(), 16, report=missing)
+            self.assertNotIn("cache_hit_rate", result_missing["run_shaders"])
+
+    def test_compare_jobs_deltas(self):
+        import io
+        import tempfile
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.json"
+            cold_jobs = Path(directory) / "cold.json"
+            warm_jobs = Path(directory) / "warm.json"
+            trace.write_text("[]", encoding="utf-8")
+            cold_jobs.write_text(json.dumps([
+                dict(shader="a", queued_us=0, start_us=1000, end_us=2000, cache="miss"),
+                dict(shader="b", queued_us=0, start_us=1000, end_us=2000, cache="miss"),
+            ]), encoding="utf-8")
+            warm_jobs.write_text(json.dumps([
+                dict(shader="a", queued_us=0, start_us=1000, end_us=2000, cache="hit"),
+                dict(shader="b", queued_us=0, start_us=1000, end_us=2000, cache="miss"),
+            ]), encoding="utf-8")
+            out = io.StringIO()
+            argv = [subject.__file__, str(trace), "--jobs", str(cold_jobs),
+                    "--compare", str(trace), "--compare-jobs", str(warm_jobs)]
+            with patch.object(subject.sys, "argv", argv), patch.object(subject.sys, "stdout", out):
+                subject.main()
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["hit_rate_delta"], 0.5)
+            self.assertEqual(payload["peak_queued_delta"], -1)
 
     def test_unknown(self):
         self.assertIsNone(subject.category("DrawPipeline.Drain.packet"))

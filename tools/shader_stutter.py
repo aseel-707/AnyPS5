@@ -35,7 +35,12 @@ def union_ms(spans):
 def category(name):
     if name.endswith((".shader_compile_and_link", ".shader_compile")):
         return "compile"
-    if name == "Vulkan.GraphicsPipeline.create" or name.endswith(".pipeline_create"):
+    if name in (
+        "Vulkan.GraphicsPipeline",
+        "Vulkan.GraphicsPipeline.create",
+        "Vulkan.GraphicsPipelineLibrary",
+        "Vulkan.GraphicsPipelineLink",
+    ) or name.endswith(".pipeline_create"):
         return "create"
     if name in ("Shader.PrepareArtifact", "Vulkan.GraphicsPipelinePrebuild", "Vulkan.ComputePipeline"):
         return "prepare"
@@ -116,7 +121,13 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
     if report is not None:
         run_report_summary.validate_report(report)
         if report["coverage"]["shaders"]:
-            result["run_shaders"] = {k: report["shaders"].get(k) for k in ("compiled", "failed", "cacheHits")}
+            run_shaders = {k: report["shaders"].get(k) for k in ("compiled", "failed", "cacheHits")}
+            compiled = run_shaders["compiled"]
+            cache_hits = run_shaders["cacheHits"]
+            if (type(compiled) is int and type(cache_hits) is int
+                    and compiled >= 0 and cache_hits >= 0 and compiled + cache_hits > 0):
+                run_shaders["cache_hit_rate"] = cache_hits / (compiled + cache_hits)
+            result["run_shaders"] = run_shaders
     return result
 
 
@@ -178,6 +189,9 @@ def main():
             result["second"] = analyze(args.compare, args.compare_jobs, args.compare_report)
             result["slow_count_delta"] = len(result["second"]["slow"]) - len(result["first"]["slow"])
             result["overlap_delta_ms"] = result["second"]["slow_overlap_ms"] - result["first"]["slow_overlap_ms"]
+            if "hit_rate" in result["first"] and "hit_rate" in result["second"]:
+                result["hit_rate_delta"] = result["second"]["hit_rate"] - result["first"]["hit_rate"]
+                result["peak_queued_delta"] = result["second"]["peak_queued"] - result["first"]["peak_queued"]
         elif args.compare_jobs or args.compare_report:
             parser.error("comparison inputs require --compare")
         write_stdout(json.dumps(result, indent=2) + "\n")
