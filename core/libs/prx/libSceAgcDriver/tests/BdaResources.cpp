@@ -1,5 +1,6 @@
 #include "BdaTests.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
@@ -4257,6 +4258,45 @@ void heapMirrorTests(const Context& context, const BdaTestAccess& access) {
             Require(range.permissions == ShaderRecompiler::BdaAbi::Read, "a read-only heap mirror became writable for a program that stores through addresses");
         }
         leased.WriteBack();
+    }
+    if (DrawPipelineEnabled()) {
+        std::string failure;
+        std::thread([&] {
+            try {
+                GuestBufferMemory kept(context);
+                kept.AcquireRegistered();
+                kept.Upload(true);
+                {
+                    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                    AgcDriver::GuestMemory::BumpCollectEpoch();
+                    const auto beforeFirst = MirrorCounters();
+                    static_cast<void>(kept.ReleaseSpace());
+                    Require(kept.RetakeSpace(), "retaking the cached address space for epoch reuse failed");
+                    const auto afterFirst = MirrorCounters();
+                    Require(afterFirst.refreshes > beforeFirst.refreshes, "the first retake in a new epoch did not refresh the heap run");
+                    static_cast<void>(kept.ReleaseSpace());
+                    Require(kept.RetakeSpace(), "retaking the cached address space in the same epoch failed");
+                    const auto afterReuse = MirrorCounters();
+                    Require(afterReuse.refreshes == afterFirst.refreshes, "retaking the cached address space in the same epoch and proof serial refreshed the heap run again");
+                    AgcDriver::GuestMemory::BreakProofs(AgcDriver::GuestMemory::StoreSite::WriteBack);
+                    static_cast<void>(kept.ReleaseSpace());
+                    Require(kept.RetakeSpace(), "retaking the cached address space after BreakProofs failed");
+                    const auto afterBreak = MirrorCounters();
+                    Require(afterBreak.refreshes > afterReuse.refreshes, "retaking the cached address space after BreakProofs did not refresh the heap run");
+                    guest[65536 + 11] = 0x77;
+                    AgcDriver::GuestMemory::BumpCollectEpoch();
+                    static_cast<void>(kept.ReleaseSpace());
+                    Require(kept.RetakeSpace(), "retaking the cached address space after a CPU write and epoch bump failed");
+                    const auto afterWrite = MirrorCounters();
+                    Require(afterWrite.refreshes > afterBreak.refreshes, "retaking the cached address space after an epoch bump did not refresh the heap run");
+                    Require(access.addressBytes(first)[65536 + 11] == std::byte{0x77}, "the heap mirror missed a CPU write after an epoch bump");
+                }
+                kept.WriteBack();
+            } catch (const std::exception& error) {
+                failure = error.what();
+            }
+        }).join();
+        Require(failure.empty(), failure);
     }
     registry(false, false);
     sweep();

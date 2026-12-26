@@ -359,6 +359,7 @@ struct MirrorStats {
     std::uint64_t sparseBinds = 0;
     std::uint64_t evictions = 0;
     std::uint64_t rangeMirrors = 0;
+    std::uint64_t refreshes = 0;
 };
 MirrorStats MirrorCounters();
 struct AddressStoreStats {
