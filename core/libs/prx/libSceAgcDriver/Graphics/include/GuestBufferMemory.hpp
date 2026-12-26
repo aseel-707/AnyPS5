@@ -173,7 +173,26 @@ void SetHostImportBudget(std::uint64_t bytes);
 std::uint64_t HostImportBudgetFor(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT* reported, std::uint64_t configured, std::uint64_t liveBytes);
 bool HostImportsInHeapUsage(VkDriverId driver);
 VkPhysicalDeviceMemoryBudgetPropertiesEXT UsageWithoutHostImports(const VkPhysicalDeviceMemoryProperties& memory, VkPhysicalDeviceMemoryBudgetPropertiesEXT reported, std::uint64_t liveBytes, bool importsInUsage);
-std::uint64_t HostImportBudgetWith(std::uint64_t configured, bool set, std::uint64_t reported, bool allocationFailed, std::uint64_t ceiling);
+
+struct HostImportMemory {
+    std::uint64_t physicalBytes;
+    std::uint64_t availablePhysical;
+    std::uint64_t privateBytes;
+    std::uint64_t availableCommit;
+};
+
+struct HostImportLimits {
+    std::uint64_t target = 0;
+    std::uint64_t maxPinned = std::numeric_limits<std::uint64_t>::max();
+
+    std::uint64_t RetireCredit(std::uint64_t budget) const {
+        return std::min(budget / 4, maxPinned - std::min(budget, maxPinned));
+    }
+};
+
+HostImportLimits HostImportLimitsFor(std::uint64_t reported, std::uint64_t pinned, const HostImportMemory& host);
+std::uint64_t HostImportBudgetWith(std::uint64_t configured, bool set, std::uint64_t reported, bool allocationFailed, std::uint64_t ceiling, HostImportLimits limits = {});
+
 void SetAddressCopyLimit(std::uint64_t bytes);
 void SetHostImportDeferredSettles(bool enabled);
 void SetHeapMirrorRetry(bool enabled);
