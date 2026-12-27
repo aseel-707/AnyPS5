@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_SHADERRESOURCES_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DrawResourceKeyProbe.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
@@ -1073,36 +1074,13 @@ private:
     void noteMiss(const Key& key);
     void dropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted);
     void noteEvicted(const Key& key);
-    void noteReturn(const Key& key);
-    void noteUse(const Key& key);
+    void noteReturn(const Key& key, std::optional<std::size_t> digest = {});
+    void noteUse(const Key& key, std::optional<std::size_t> digest = {});
     void removeImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted, bool unusedOnly = false);
-    struct KeyHash {
-        std::size_t operator()(const Key& key) const noexcept {
-            constexpr std::uint64_t Prime = 0x9e3779b97f4a7c15ull;
-            std::uint64_t lanes[4] = {0x243f6a8885a308d3ull, 0x13198a2e03707344ull, 0xa4093822299f31d0ull, 0x082efa98ec4e6c89ull};
-            const auto* words = key.data();
-            const auto count = key.size();
-            std::size_t at = 0;
-            for (; at + 8u <= count; at += 8u) {
-                for (std::size_t lane = 0; lane < 4u; ++lane) {
-                    const auto value = static_cast<std::uint64_t>(words[at + lane * 2u]) | static_cast<std::uint64_t>(words[at + lane * 2u + 1u]) << 32u;
-                    lanes[lane] = (lanes[lane] ^ value) * Prime;
-                    lanes[lane] ^= lanes[lane] >> 29u;
-                }
-            }
-            std::uint64_t hash = lanes[0] ^ (lanes[1] << 17u | lanes[1] >> 47u) ^ (lanes[2] << 31u | lanes[2] >> 33u) ^ (lanes[3] << 47u | lanes[3] >> 17u) ^ count;
-            for (; at < count; ++at) hash = (hash ^ words[at]) * Prime;
-            hash ^= hash >> 33u;
-            hash *= 0xff51afd7ed558ccdull;
-            hash ^= hash >> 33u;
-            hash *= 0xc4ceb9fe1a85ec53ull;
-            hash ^= hash >> 33u;
-            return static_cast<std::size_t>(hash);
-        }
-    };
+    using KeyHash = ResourceKeyHash;
     mutable AgcDriver::Mutex mutex;
     std::list<Entry> entries;
-    std::unordered_map<Key, std::list<Entry>::iterator, KeyHash> index;
+    std::unordered_map<Key, std::list<Entry>::iterator, KeyHash, std::equal_to<>> index;
     std::uint64_t totalTableElements = 0;
     std::list<Entry*> bindlessEntries;
     std::unordered_map<const StorageTexture*, std::unordered_set<Entry*>> byStorageImage;
