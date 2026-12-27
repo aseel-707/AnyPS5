@@ -85,6 +85,7 @@ struct Submission {
 
     std::uint64_t received = 0;
     std::vector<std::uint64_t> labelWrites;
+    std::vector<std::uint64_t> stalledLabelWrites;
     std::set<std::size_t> heldAtSubmit;
     std::chrono::steady_clock::time_point receivedAt{};
     std::chrono::steady_clock::time_point copiedAt{};

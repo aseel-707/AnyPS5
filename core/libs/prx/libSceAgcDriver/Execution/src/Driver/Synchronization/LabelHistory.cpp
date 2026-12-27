@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelWriters.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/WaitMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -27,7 +28,55 @@ void Driver::noteLabelStore(std::uint64_t address, std::span<const std::byte> by
         history[0].generation = generation;
         history[0].ordered = ordered;
         std::memcpy(&history[0].value, bytes.data() + offset, 4);
+        if (ordered && crossQueueLabelWaits()) labelStoresAhead.Execute(queue, address + offset);
     }
+}
+
+bool Driver::crossQueueLabelWaits() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_CROSS_QUEUE_LABEL_WAITS");
+        return value != nullptr && *value != '\0' && std::string_view(value) != "0";
+    }();
+    return enabled;
+}
+
+void Driver::scheduleLabelStores(std::uint32_t queue, std::span<const std::uint64_t> dwords) {
+    if (!crossQueueLabelWaits() || dwords.empty()) return;
+    std::lock_guard lock(labelStoresMutex);
+    for (const auto dword : dwords) labelStoresAhead.Schedule(queue, dword);
+}
+
+void Driver::retireLabelStores(std::uint32_t queue, std::span<const std::uint64_t> dwords) {
+    if (!crossQueueLabelWaits() || dwords.empty()) return;
+    std::lock_guard lock(labelStoresMutex);
+    for (const auto dword : dwords) labelStoresAhead.Retire(queue, dword);
+}
+
+void Driver::clearLabelStoresAhead() {
+    std::lock_guard lock(labelStoresMutex);
+    labelStoresAhead.Clear();
+}
+
+bool Driver::labelStoreAhead(std::span<const std::uint32_t> packet, std::uint64_t address, std::size_t bytes) {
+    std::uint64_t stored = 0, known = 0;
+    std::array<std::uint32_t, 2> writers{};
+    std::size_t writerCount = 0;
+    {
+        std::lock_guard lock(labelStoresMutex);
+        for (std::size_t offset = 0; offset < bytes; offset += 4) {
+            if (labelStoresAhead.Unexecuted(address + offset)) return true;
+        }
+        for (std::size_t offset = 0; offset < bytes; offset += 4) {
+            const auto found = labelStores.find(address + offset);
+            if (found == labelStores.end()) continue;
+            const auto& newest = found->second.front();
+            stored |= static_cast<std::uint64_t>(newest.value) << (offset * 8u);
+            known |= 0xffffffffull << (offset * 8u);
+            if (writerCount == 0 || writers[0] != newest.queue) writers[writerCount++] = newest.queue;
+        }
+    }
+    if (known == 0 || Pm4::WaitComparesValue(packet, (Pm4::LoadLabel(address, bytes) & ~known) | stored)) return false;
+    return std::ranges::any_of(std::span(writers).first(writerCount), [&](std::uint32_t writer) { return OwnStoreRejects(packet, address, bytes, writer); });
 }
 
 void Driver::noteLabelPass(std::span<const std::uint32_t> packet, std::uint32_t queue) {

@@ -80,7 +80,8 @@ void Driver::deferCompletion(const Submission& submission) {
     completionDeferred() = true;
     static const bool traceGpu = std::getenv("APS5_TRACE_GPU") != nullptr;
     if (traceGpu) std::fprintf(stderr, "[gpu] %.1f deferred completion serial=%llu to the draw pipeline\n", TraceMs(), static_cast<unsigned long long>(submission.serial));
-    DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Completion, [this, serial = submission.serial, received, labelWrites = submission.labelWrites, progress = submission.progress, flipWork = submission.holdsFlip ? submission.flipWork : nullptr] {
+    DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Completion, [this, serial = submission.serial, received, labelWrites = submission.labelWrites, stalledLabelWrites = submission.stalledLabelWrites, progress = submission.progress, flipWork = submission.holdsFlip ? submission.flipWork : nullptr] {
+        retireLabelStores(0, stalledLabelWrites);
         completeSubmission(serial, received, labelWrites, progress, flipWork);
     }, {});
 }
@@ -134,6 +135,7 @@ void Driver::completeSubmission(std::uint64_t serial, std::uint64_t received, st
                 driver.queue0Deferred.erase(serial);
                 driver.markCompleted(serial);
                 driver.forgetUnfinishedWrites(driver.workers.at(0), labelWrites);
+                driver.retireLabelStores(0, labelWrites);
                 const auto found = std::find(driver.queue0Uncommitted.begin(), driver.queue0Uncommitted.end(), received);
                 if (found != driver.queue0Uncommitted.end()) driver.queue0Uncommitted.erase(found);
                 notify = driver.idleWaiters != 0 || driver.orderHolders.load(std::memory_order_acquire) != 0 || completionsPending();
@@ -427,6 +429,7 @@ void Driver::run(std::uint32_t id) noexcept {
                     }
                     markCompleted(submission.serial);
                     forgetUnfinishedWrites(worker, submission);
+                    retireLabelStores(id, submission.labelWrites);
                 }
                 workers.at(id).executing = false;
                 if (id == 0) queue0Executing = 0;
