@@ -170,7 +170,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
 
     std::vector<Relinker::GuestArtifact> guestArtifacts;
     if (!input.Modules.empty() || !input.UnavailableModules.empty()) {
-        guestArtifacts = Relinker::GuestModuleBuilder().Build(input.InputPath, input.OutputPath, result.DynamicSection, windows, macos, options.ToIntel, Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx), *syscallScanner, options.LazyBinding, options.OmitUnavailableDependencies, options.RunPath, options.ExcludedModules, input.ModuleRoot, input.RuntimeDirectories, std::move(input.Modules), inputProgress, options.FunctionSymbolRoots, options.ExecutableModules, options.ToRosettaReportHostFeatures, input.UnavailableModules, options.FrameRedZone ? &redZoneCoverage : nullptr);
+        guestArtifacts = Relinker::GuestModuleBuilder().Build(input.InputPath, input.OutputPath, result.DynamicSection, windows, macos, options.ToIntel, Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx), *syscallScanner, options.OmitUnavailableDependencies, options.RunPath, options.ExcludedModules, input.ModuleRoot, input.RuntimeDirectories, std::move(input.Modules), inputProgress, options.FunctionSymbolRoots, options.ExecutableModules, options.ToRosettaReportHostFeatures, input.UnavailableModules, options.FrameRedZone ? &redZoneCoverage : nullptr);
     } else {
         for (const auto& name : options.ExecutableModules) inputProgress.Message("Warning: --executable-module " + name + " matches no needed module");
     }
@@ -217,7 +217,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
             for (auto& patch : appliedPatches)
                 if (patch.Target == options.TargetName) patch.OutputRva = image.GetRva(patch.VirtualAddress);
         }
-        const auto patch = [&](std::vector<std::uint8_t> bytes) { return patcher->Patch(std::move(bytes), result.OriginalHeaders, result.DynamicSection, result.OriginalPltGotVaddr, options.RunPath, options.LazyBinding, options.WindowsDiagnostics, trampolines); };
+        const auto patch = [&](std::vector<std::uint8_t> bytes) { return patcher->Patch(std::move(bytes), result.OriginalHeaders, result.DynamicSection, result.OriginalPltGotVaddr, options.RunPath, options.WindowsDiagnostics, trampolines); };
         if (windows || macos)
             executableBytes = WriteWithReferencedTail(result.DynamicSection, {}, [&](std::string_view text) { inputProgress.Message(text); }, [&](const std::function<void(std::string_view)>& message) {
                 patcherMessage = message;
