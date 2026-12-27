@@ -320,7 +320,7 @@ struct Context {
     std::uint32_t settleFamily = 0;
     std::mutex* settleQueueMutex = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties2 memoryProperties2 = nullptr;
-    VkDeviceSize (*cacheReclaim)(VkDeviceSize bytes, bool newImage) = nullptr;
+    VkDeviceSize (*cacheReclaim)(VkDeviceSize bytes, bool newImage, bool force) = nullptr;
     VkDeviceSize (*retainedImageReclaim)(const Context& context, VkDeviceSize bytes) = nullptr;
     static constexpr std::chrono::milliseconds FruitlessReclaimPause{100};
     std::shared_ptr<std::atomic<std::chrono::steady_clock::rep>> reclaimPausedUntil = std::make_shared<std::atomic<std::chrono::steady_clock::rep>>(0);
@@ -600,7 +600,7 @@ struct Context {
             const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
             if (now >= reclaimPausedUntil->load(std::memory_order_relaxed)) {
                 scope.skipped = false;
-                const auto released = cacheReclaim(wanted, true);
+                const auto released = cacheReclaim(wanted, true, false);
                 if (released >= wanted) return type;
                 if (released == 0) {
                     if (!scope.skipped) reclaimPausedUntil->store((std::chrono::steady_clock::now() + FruitlessReclaimPause).time_since_epoch().count(), std::memory_order_relaxed);

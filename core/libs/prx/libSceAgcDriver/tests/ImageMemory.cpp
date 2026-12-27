@@ -232,7 +232,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL DeviceProc(VkDevice, const char* name) 
     return nullptr;
 }
 
-std::uint64_t Reclaim(std::uint64_t bytes, bool newImage) {
+std::uint64_t Reclaim(std::uint64_t bytes, bool newImage, bool) {
     ++reclaimCalls;
     return reclaimAction != nullptr ? reclaimAction(bytes, newImage) : 0;
 }

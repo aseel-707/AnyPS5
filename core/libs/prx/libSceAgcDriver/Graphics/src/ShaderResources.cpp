@@ -2865,7 +2865,7 @@ bool ReclaimCompletedStorageImage(const Context& context, const Recorder& record
     return StorageTexture::LiveBudgetBytes() > budget;
 }
 
-std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
+std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage, bool force) {
     thread_local bool releasing = false;
     if (releasing) return 0;
     releasing = true;
@@ -2878,6 +2878,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
     const auto releasedBefore = ImageMemoryReleasedBytes();
     std::uint64_t freed = 0;
     std::size_t sampledEntries = 0;
+    std::size_t sampledRecent = 0;
     std::size_t storageEntries = 0;
     std::size_t storageCached = 0;
     std::size_t storagePending = 0;
@@ -2894,46 +2895,54 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
             freed = ImageMemoryReleasedBytes() - releasedBefore;
         }
     }
-    if (freed < bytes) {
+    const auto currentPresent = Recorder::Presents();
+    const bool protectRecent = RuntimeSwitches::Set(RuntimeSwitch::SampledKeepRecent) && currentPresent != 0u;
+    const auto evictSampledPass = [&](bool skipRecent) {
         auto& cache = Textures();
         std::unique_lock lock(cache.mutex, std::defer_lock);
         const bool inherited = sampledCacheHeld != 0;
         const bool creating = sampledCacheReclaimable != 0;
         if ((!newImage && (inherited || creating)) || (inherited && !creating) || (!inherited && !lock.try_lock())) {
             sampledSkipped = true;
-        } else {
-            const auto evictUnusedSampled = [&] {
-                bool sawPinned = false;
-                for (auto it = cache.entries.end(); it != cache.entries.begin() && freed < bytes;) {
-                    --it;
-                    if (it->source != nullptr && it->source->Dirty()) continue;
-                    if (it->texture.use_count() != 1) {
-                        sawPinned = true;
-                        continue;
-                    }
-                    const auto next = std::next(it);
-                    eraseTexture(cache, it);
-                    ++cache.counts.evicted;
-                    ++sampledEntries;
-                    freed = ImageMemoryReleasedBytes() - releasedBefore;
-                    it = next;
-                }
-                return sawPinned;
-            };
-            bool sawPinned = evictUnusedSampled();
-            while (freed < bytes && sawPinned) {
-                std::vector<std::shared_ptr<ShaderResources>> dropped;
-                if (!SharedResourceCache().TryDropSampled(256u, dropped) || dropped.empty()) break;
-                dropped.clear();
-                freed = ImageMemoryReleasedBytes() - releasedBefore;
-                if (freed >= bytes) break;
-                sawPinned = evictUnusedSampled();
-            }
+            return;
         }
-    }
+        if (!skipRecent) sampledRecent = 0;
+        const auto evictUnusedSampled = [&] {
+            if (skipRecent) sampledRecent = 0;
+            bool sawPinned = false;
+            for (auto it = cache.entries.end(); it != cache.entries.begin() && freed < bytes;) {
+                --it;
+                if (it->source != nullptr && it->source->Dirty()) continue;
+                if (skipRecent && it->present + 1u >= currentPresent) {
+                    ++sampledRecent;
+                    continue;
+                }
+                if (it->texture.use_count() != 1) {
+                    sawPinned = true;
+                    continue;
+                }
+                const auto next = std::next(it);
+                eraseTexture(cache, it);
+                ++cache.counts.evicted;
+                ++sampledEntries;
+                freed = ImageMemoryReleasedBytes() - releasedBefore;
+                it = next;
+            }
+            return sawPinned;
+        };
+        bool sawPinned = evictUnusedSampled();
+        while (freed < bytes && sawPinned) {
+            std::vector<std::shared_ptr<ShaderResources>> dropped;
+            if (!SharedResourceCache().TryDropSampled(256u, dropped) || dropped.empty()) break;
+            dropped.clear();
+            freed = ImageMemoryReleasedBytes() - releasedBefore;
+            if (freed >= bytes) break;
+            sawPinned = evictUnusedSampled();
+        }
+    };
+    if (freed < bytes) evictSampledPass(protectRecent);
     if (freed < bytes) {
         auto& cache = StorageTextures();
-        const auto currentPresent = Recorder::Presents();
         const bool storageKnownRecent = stalledRelease().submissions == 0u && currentPresent != 0u && cache.allRecentAtPresent.load(std::memory_order_relaxed) == currentPresent;
         if (!storageKnownRecent) {
             std::unique_lock<GuestMemory::GpuMutexType> gpu(GuestMemory::GpuMutex(), std::defer_lock);
@@ -3033,6 +3042,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
             }
         }
     }
+    if (force && protectRecent && freed < bytes) evictSampledPass(false);
     freed = ImageMemoryReleasedBytes() - releasedBefore;
     if (sampledSkipped || storageSkipped) OverBudgetReclaimScope::MarkSkipped();
     static std::atomic<std::uint64_t> zeroReleases{0};
@@ -3046,9 +3056,11 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
         if (report && count > 1) std::snprintf(emptySuffix, sizeof(emptySuffix), "; %llu consecutive empty releases", static_cast<unsigned long long>(count));
     }
     if (report) {
+        char sampledKept[96] = "";
+        if (sampledRecent != 0) std::snprintf(sampledKept, sizeof(sampledKept), " (%zu used in this or the previous present kept)", sampledRecent);
         char kept[192] = "";
         if (storageScanned) std::snprintf(kept, sizeof(kept), "; of the %zu cached storage images, %zu with pending results and %zu used in this or the previous present were kept", storageCached, storagePending, storageRecent);
-        std::fprintf(stderr, "[gpu] texture caches released %llu MiB of the %llu MiB asked for: %zu sampled entries%s, %zu storage images%s%s%s\n", static_cast<unsigned long long>(freed >> 20u), static_cast<unsigned long long>(bytes >> 20u), sampledEntries, sampledSkipped ? " (cache busy, skipped)" : "", storageEntries, storageSkipped ? " (cache or device busy, skipped)" : "", kept, emptySuffix);
+        std::fprintf(stderr, "[gpu] texture caches released %llu MiB of the %llu MiB asked for: %zu sampled entries%s%s, %zu storage images%s%s%s\n", static_cast<unsigned long long>(freed >> 20u), static_cast<unsigned long long>(bytes >> 20u), sampledEntries, sampledSkipped ? " (cache busy, skipped)" : "", sampledKept, storageEntries, storageSkipped ? " (cache or device busy, skipped)" : "", kept, emptySuffix);
     }
     if (profile) LookupOutcomes::Add(LookupOutcomes::Release, releaseStart);
     return freed;

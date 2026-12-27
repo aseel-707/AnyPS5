@@ -1711,11 +1711,11 @@ struct RecoveryProbe {
 
 RecoveryProbe recovery;
 
-VkDeviceSize ReclaimForTest(VkDeviceSize bytes, bool newImage) {
+VkDeviceSize ReclaimForTest(VkDeviceSize bytes, bool newImage, bool force) {
     Require(newImage, "an image allocation did not identify itself to the recovery callback");
     ++recovery.requests;
-    Require(ReleaseTextureCaches(bytes, false) == 0, "a buffer allocation was allowed to reclaim the cache held by image creation");
-    const auto released = ReleaseTextureCaches(bytes, newImage);
+    Require(ReleaseTextureCaches(bytes, false, force) == 0, "a buffer allocation was allowed to reclaim the cache held by image creation");
+    const auto released = ReleaseTextureCaches(bytes, newImage, force);
     recovery.released += released;
     return released;
 }
@@ -2395,6 +2395,155 @@ void clampedSliceGuardTests(Context context) {
     source->Flush();
 }
 
+struct TightBudgetProbe {
+    std::uint32_t deviceHeap = 0;
+    std::uint64_t deviceBudget = 16ull << 20u;
+    std::uint64_t deviceUsage = 16ull << 20u;
+    std::uint32_t hostHeap = 1;
+    std::uint64_t hostBudget = 1ull << 30u;
+    std::uint64_t hostUsage = 0;
+};
+
+TightBudgetProbe tightBudget;
+
+void VKAPI_PTR ReportTightBudget(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
+    auto* reported = static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(properties->pNext);
+    for (std::uint32_t heap = 0; heap < VK_MAX_MEMORY_HEAPS; ++heap) {
+        reported->heapBudget[heap] = tightBudget.hostBudget;
+        reported->heapUsage[heap] = tightBudget.hostUsage;
+    }
+    reported->heapBudget[tightBudget.deviceHeap] = tightBudget.deviceBudget;
+    reported->heapUsage[tightBudget.deviceHeap] = tightBudget.deviceUsage;
+}
+
+void keepRecentSampledTests(Context context) {
+    const bool hadSwitch = RuntimeSwitches::Set(RuntimeSwitch::SampledKeepRecent);
+    struct ResetSwitch {
+        bool previous;
+        VkDevice device;
+        ~ResetSwitch() {
+            RuntimeSwitches::Assign(RuntimeSwitch::SampledKeepRecent, previous);
+            ClearCachedTextures(device);
+        }
+    } reset{hadSwitch, context.device};
+
+    ClearCachedTextures(context.device);
+    Block block(context);
+    auto budgetCtx = context;
+    budgetCtx.cacheReclaim = ReleaseTextureCaches;
+    budgetCtx.retainedImageReclaim = nullptr;
+    budgetCtx.memoryProperties2 = &ReportTightBudget;
+    std::uint32_t allTypes = (1u << budgetCtx.memory.memoryTypeCount) - 1u;
+    const auto deviceType = budgetCtx.MemoryType(allTypes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    auto hostType = budgetCtx.HostMemoryType(allTypes);
+    if (!hostType.has_value()) {
+        Require(budgetCtx.memory.memoryHeapCount < VK_MAX_MEMORY_HEAPS && budgetCtx.memory.memoryTypeCount < VK_MAX_MEMORY_TYPES, "no free heap slot for synthetic host heap");
+        const auto synthHeap = budgetCtx.memory.memoryHeapCount++;
+        budgetCtx.memory.memoryHeaps[synthHeap] = {1ull << 30u, 0};
+        const auto synthType = budgetCtx.memory.memoryTypeCount++;
+        budgetCtx.memory.memoryTypes[synthType] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, synthHeap};
+        allTypes |= 1u << synthType;
+        hostType = synthType;
+    }
+    tightBudget = TightBudgetProbe{};
+    tightBudget.deviceHeap = budgetCtx.memory.memoryTypes[deviceType].heapIndex;
+    tightBudget.hostHeap = budgetCtx.memory.memoryTypes[*hostType].heapIndex;
+
+    const auto runPresentLoop = [&](bool keepRecent) {
+        ClearCachedTextures(context.device);
+        RuntimeSwitches::Assign(RuntimeSwitch::SampledKeepRecent, keepRecent);
+        Recorder::CountPresent();
+        Recorder::CountPresent();
+        std::array<std::weak_ptr<Texture>, 4> tracked{};
+        std::uint64_t allocated = 0;
+        for (std::size_t i = 0; i < tracked.size(); ++i) {
+            auto texture = Sampled(context, block.Surface(i));
+            Require(!texture->ViewsStorageImage() && texture->AllocationBytes() != 0, "active sampled fixture must allocate its own image");
+            allocated = texture->AllocationBytes();
+            tracked[i] = texture;
+        }
+        std::size_t rebuilds = 0;
+        for (int frame = 0; frame < 3; ++frame) {
+            Recorder::CountPresent();
+            budgetCtx.reclaimPausedUntil->store(0, std::memory_order_relaxed);
+            const auto chosen = budgetCtx.DeviceMemoryType(allTypes, allocated * 2u, "budget pressure");
+            if (keepRecent) Require(chosen == *hostType, "over-budget allocation did not fall back to host memory when all sampled textures were recent");
+            for (std::size_t i = 0; i < tracked.size(); ++i) {
+                const bool evicted = tracked[i].expired();
+                auto current = Sampled(context, block.Surface(i));
+                if (evicted) ++rebuilds;
+                tracked[i] = current;
+            }
+        }
+        return rebuilds;
+    };
+
+    const auto offRebuilds = runPresentLoop(false);
+    Require(offRebuilds > 0, "baseline with APS5_SAMPLED_KEEP_RECENT off did not evict and rebuild active sampled textures");
+    const auto onRebuilds = runPresentLoop(true);
+    Require(onRebuilds == 0, "APS5_SAMPLED_KEEP_RECENT evicted and rebuilt active sampled textures (" + std::to_string(onRebuilds) + " rebuilds)");
+
+    ClearCachedTextures(context.device);
+    RuntimeSwitches::Assign(RuntimeSwitch::SampledKeepRecent, true);
+    Block storageBlock(context);
+    Recorder::CountPresent();
+    Recorder::CountPresent();
+    std::weak_ptr<Texture> oldSampled;
+    std::weak_ptr<StorageTexture> oldStorage;
+    std::uint64_t sampledBytes = 0;
+    std::uint64_t storageBytes = 0;
+    {
+        auto oldTex = Sampled(context, block.Surface(4));
+        Require(!oldTex->ViewsStorageImage() && oldTex->AllocationBytes() != 0, "older sampled fixture must allocate its own image");
+        sampledBytes = oldTex->AllocationBytes();
+        oldSampled = oldTex;
+        auto oldStore = CachedStorageSurface(context, Resource(storageBlock.Surface(0)));
+        storageBytes = oldStore->AllocationBytes();
+        oldStorage = oldStore;
+    }
+    Recorder::CountPresent();
+    Recorder::CountPresent();
+    std::array<std::weak_ptr<Texture>, 4> active{};
+    for (std::size_t i = 0; i < active.size(); ++i) {
+        auto tex = Sampled(context, block.Surface(i));
+        Require(!tex->ViewsStorageImage() && tex->AllocationBytes() != 0, "recent sampled fixture must allocate its own image");
+        active[i] = tex;
+    }
+    budgetCtx.reclaimPausedUntil->store(0, std::memory_order_relaxed);
+    const auto chosen = budgetCtx.DeviceMemoryType(allTypes, sampledBytes + storageBytes + sampledBytes, "evict older first");
+    Require(chosen == *hostType, "allocation still over budget after evicting older entries did not fall back to host memory");
+    Require(oldSampled.expired(), "older sampled texture was not evicted before giving up");
+    Require(oldStorage.expired(), "older unused storage image was not evicted before giving up");
+    for (std::size_t i = 0; i < active.size(); ++i) {
+        Require(!active[i].expired(), "recent sampled texture " + std::to_string(i) + " was evicted during budget reclaim");
+    }
+    Require(ReleaseTextureCaches(sampledBytes, true, false) == 0, "non-forced ReleaseTextureCaches freed recent sampled textures");
+
+    ClearCachedTextures(context.device);
+    auto oomCtx = context;
+    recovery = RecoveryProbe{};
+    recovery.deviceProc = oomCtx.deviceProc;
+    oomCtx.deviceProc = RecoveryProc;
+    oomCtx.cacheReclaim = ReclaimForTest;
+    oomCtx.bufferPool.reset();
+    Recorder::CountPresent();
+    std::array<std::weak_ptr<Texture>, 2> oomActive{};
+    for (std::size_t i = 0; i < oomActive.size(); ++i) {
+        auto tex = Sampled(oomCtx, block.Surface(i));
+        Require(!tex->ViewsStorageImage() && tex->AllocationBytes() != 0, "OOM sampled fixture must allocate its own image");
+        oomActive[i] = tex;
+    }
+    recovery.pressure = true;
+    auto recovered = Sampled(oomCtx, block.Surface(6));
+    recovery.pressure = false;
+    Require(recovered != nullptr, "out-of-memory allocation failed when only recent sampled textures were cached");
+    Require(recovery.released >= sampledBytes, "out-of-memory recovery did not free recent sampled texture memory");
+    Require(std::any_of(oomActive.begin(), oomActive.end(), [](const std::weak_ptr<Texture>& entry) { return entry.expired(); }), "out-of-memory recovery did not evict any recent sampled texture");
+    recovered.reset();
+    ClearCachedTextures(context.device);
+    std::puts("sampled keep-recent tests passed");
+}
+
 int main(int argc, char** argv) {
     try {
         const bool memory = argc > 1 && std::string(argv[1]) == "memory";
@@ -2413,7 +2562,7 @@ int main(int argc, char** argv) {
         const bool resources = mode == "resource-admission" || mode == "resource-oversized" || mode == "resource-clear";
         const bool disableStorageImageMultisample = mode == "without-storage-image-multisample";
         const bool recover = mode == "recover-sampled" || mode == "recover-storage" || mode == "recover-srgb" || mode == "recover-repack";
-        const bool largeSurfaces = recover || mode == "surface-import";
+        const bool largeSurfaces = recover || mode == "surface-import" || mode == "keep-recent-sampled";
         const char* auditInterval = mode == "collect-refusals" ? "0" : "250";
 #ifdef _WIN32
         if (!memory && mode != "budget-report-age") _putenv_s("APS5_TEXTURE_CACHE_MIB", largeSurfaces ? "16" : "1");
@@ -2536,6 +2685,11 @@ int main(int argc, char** argv) {
             storageReclaimTests(context);
             ClearCachedTextures(context.device);
             std::puts("sampled texture memory budget tests passed");
+            return 0;
+        }
+        if (mode == "keep-recent-sampled") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            keepRecentSampledTests(context);
             return 0;
         }
         if (recover) {

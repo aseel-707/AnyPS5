@@ -116,14 +116,16 @@ VkDeviceSize reclaimAsked = 0;
 VkDeviceSize reclaimReturns = 0;
 VkDeviceSize reclaimUsageAfter = 0;
 bool reclaimNewImage = false;
+bool reclaimForce = false;
 std::uint64_t reclaimCalls = 0;
 std::chrono::steady_clock::time_point reclaimReturned;
 bool reclaimMarkSkipped = false;
 
-VkDeviceSize mockReclaim(VkDeviceSize bytes, bool newImage) {
+VkDeviceSize mockReclaim(VkDeviceSize bytes, bool newImage, bool force) {
     ++reclaimCalls;
     reclaimAsked = bytes;
     reclaimNewImage = newImage;
+    reclaimForce = force;
     reportedUsage = reclaimUsageAfter;
     reclaimReturned = std::chrono::steady_clock::now();
     if (reclaimMarkSkipped) OverBudgetReclaimScope::MarkSkipped();
@@ -147,6 +149,7 @@ void ReclaimTests() {
     choose("room in the budget leaves the caches alone", 3000 * MiB, 2000 * MiB, 0, 2000 * MiB, DeviceType, 0);
     choose("caches release the whole allocation", 3000 * MiB, 2937 * MiB, 64 * MiB, 2937 * MiB, DeviceType, 64 * MiB);
     Expect(reclaimNewImage, "the budget reclaim did not ask for a new image's room");
+    Expect(!reclaimForce, "the budget reclaim unexpectedly forced recent evictions");
     choose("caches release the allocation and the overage", 2952 * MiB, 3633 * MiB, 745 * MiB, 3633 * MiB, DeviceType, 745 * MiB);
     choose("a partial release that the budget then shows", 3000 * MiB, 2990 * MiB, 32 * MiB, 2900 * MiB, DeviceType, 64 * MiB);
     choose("a partial release the budget does not show", 3000 * MiB, 2990 * MiB, 32 * MiB, 2990 * MiB, HostType, 64 * MiB);
