@@ -128,10 +128,10 @@ public:
         return pressure;
     }
 
-    static VkDeviceSize Reclaim(VkDeviceSize bytes, bool newImage) {
+    static VkDeviceSize Reclaim(VkDeviceSize bytes, bool newImage, bool force) {
         Require(newImage, "image memory: image pressure lost its safe same-cache permission");
-        Require(ReleaseTextureCaches(bytes, false) == 0, "image memory: an ordinary allocation reclaimed the sampled cache during image creation");
-        const auto released = ReleaseTextureCaches(bytes, newImage);
+        Require(ReleaseTextureCaches(bytes, false, force) == 0, "image memory: an ordinary allocation reclaimed the sampled cache during image creation");
+        const auto released = ReleaseTextureCaches(bytes, newImage, force);
         auto& self = *hooks;
         std::lock_guard lock(self.mutex);
         ++self.pressure.requests;

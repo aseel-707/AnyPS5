@@ -302,7 +302,8 @@ void HostPlacement() {
 
 std::uint64_t cacheReleases = 0;
 
-VkDeviceSize ReleaseEverything(VkDeviceSize bytes, bool) {
+VkDeviceSize ReleaseEverything(VkDeviceSize bytes, bool, bool force) {
+    Expect(!force, "budget reclaim before host placement should not force recent evictions");
     ++cacheReleases;
     return bytes;
 }
@@ -1405,8 +1406,9 @@ VkDeviceMemory ExternalAllocation(VkDeviceSize bytes) {
     return memory;
 }
 
-VkDeviceSize mockCacheReclaim(VkDeviceSize bytes, bool newImage) {
+VkDeviceSize mockCacheReclaim(VkDeviceSize bytes, bool newImage, bool force) {
     Expect(newImage == reclaimMock.newImage, "an allocation used the wrong image-creation cache access");
+    Expect(force, "out-of-memory reclaim in BufferPool did not allow forcing recent evictions");
     ++reclaimMock.requests;
     reclaimMock.asked = bytes;
     if (reclaimMock.external == VK_NULL_HANDLE) return 0;
@@ -1550,7 +1552,8 @@ void HostRefusalAfterCacheRelease() {
 
 std::unique_ptr<Buffer> cachedHostBuffer;
 
-VkDeviceSize poolingCacheReclaim(VkDeviceSize, bool) {
+VkDeviceSize poolingCacheReclaim(VkDeviceSize, bool, bool force) {
+    Expect(force, "out-of-memory reclaim in BufferPool did not allow forcing recent evictions");
     ++reclaimMock.requests;
     if (cachedHostBuffer == nullptr) return 0;
     const auto bytes = static_cast<VkDeviceSize>(cachedHostBuffer->Size());
@@ -2028,7 +2031,8 @@ void DeviceBindingFailures() {
 VkDeviceMemory reclaimImage = VK_NULL_HANDLE;
 const Context* reclaimImageContext = nullptr;
 
-VkDeviceSize mockImageReclaim(VkDeviceSize, bool) {
+VkDeviceSize mockImageReclaim(VkDeviceSize, bool, bool force) {
+    Expect(force, "out-of-memory image reclaim in BufferPool did not allow forcing recent evictions");
     if (reclaimImage == VK_NULL_HANDLE) return 0;
     ReleaseImageMemory(*reclaimImageContext, reclaimImage, 10 * MiB, 0);
     reclaimImage = VK_NULL_HANDLE;
@@ -2107,7 +2111,8 @@ void ImageMemoryOverBudget() {
 
 std::size_t cacheReclaimCalls = 0;
 
-VkDeviceSize CountingCacheReclaim(VkDeviceSize, bool) {
+VkDeviceSize CountingCacheReclaim(VkDeviceSize, bool, bool force) {
+    Expect(!force, "budget reclaim before host placement should not force recent evictions");
     ++cacheReclaimCalls;
     return 0;
 }
