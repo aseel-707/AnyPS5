@@ -67,7 +67,7 @@ These are the owner's standing rules for the fork, in force until he changes the
 - Reports go in the matching topic issue, not on issue 176 (a report about one PR's own review or CI may stay on that PR): [graphics and picture](https://github.com/aseel-707/AnyPS5/issues/363), [performance](https://github.com/aseel-707/AnyPS5/issues/364), [audio](https://github.com/aseel-707/AnyPS5/issues/365), [input and controls](https://github.com/aseel-707/AnyPS5/issues/366) and [system libraries](https://github.com/aseel-707/AnyPS5/issues/367).
 - Every pull request names its topic issue number in its description.
 - Issue 176 is for coordination only: decisions, the work split and links to the topic issues.
-- The owner chose these five areas; add a new one only with his yes.
+- The owner chose these five areas in chat on 2026-12-27 (announced in issue 176 comment 8127218411); add a new one only with his yes.
 - Status: in force.
 
 ### 2026-12-13: coordination on GitHub
