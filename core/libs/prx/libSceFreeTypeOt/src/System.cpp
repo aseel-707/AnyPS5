@@ -79,6 +79,7 @@ void APS5_VABI StreamClose(GuestStreamRec* stream) {
 std::uint64_t APS5_VABI StreamIo(GuestStreamRec* stream, std::uint64_t offset, std::uint8_t* buffer, std::uint64_t count) {
     const GuestStreamRec record = ReadStream(stream, __func__);
     if (!count && offset > record.size) return 1;
+    if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) return !count && record.pos != offset;
     auto& file = *static_cast<std::ifstream*>(record.descriptor);
     file.clear();
     if (record.pos != offset) {
@@ -100,6 +101,10 @@ std::uint64_t APS5_VABI StreamIo(GuestStreamRec* stream, std::uint64_t offset, s
     return total;
 }
 
+}
+
+bool FreeType::OtIsFileStream(const GuestStreamRec& stream) {
+    return stream.read == StreamIo;
 }
 
 extern "C" {

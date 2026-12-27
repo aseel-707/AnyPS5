@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCELIBRESSL_INCLUDE_TLSENGINE_HPP
 #define CORE_LIBS_PRX_LIBSCELIBRESSL_INCLUDE_TLSENGINE_HPP
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -28,6 +29,11 @@ enum class Failure { None, VerifyFailed, BadWriteRetry, NoSharedCipher, Other };
 enum class Direction { None, Read, Write };
 
 enum class ChainShape { None, SelfSignedLeaf, EndsInSelfSigned, Incomplete };
+
+struct HelloRandoms {
+    std::array<unsigned char, 32> client{};
+    std::array<unsigned char, 32> server{};
+};
 
 struct WriteOptions {
     std::size_t fragment = 16384;
@@ -80,6 +86,7 @@ public:
     std::uint32_t VerifyFlags() const;
     const char* Version() const;
     const char* Cipher() const;
+    const HelloRandoms& Randoms() const;
 
 private:
     struct State;

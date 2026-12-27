@@ -649,6 +649,26 @@ struct LibreSslAsn1Encoding {
     int modified;
 };
 
+struct LibreSslX509Algor {
+    void* algorithm;
+    void* parameter;
+};
+
+struct LibreSslAsn1TypeValue {
+    int type;
+    int padding;
+    union {
+        void* pointer;
+        std::int32_t boolean;
+    } value;
+};
+
+struct LibreSslX509Pubkey {
+    LibreSslX509Algor* algor;
+    Asn1String* publicKey;
+    void* pkey;
+};
+
 struct LibreSslX509CertInfo {
     void* version;
     void* serialNumber;
@@ -708,12 +728,33 @@ struct LibreSslX509Info {
     int references;
 };
 
+struct LibreSslX509CrlInfo {
+    void* version;
+    void* signatureAlgorithm;
+    void* issuer;
+    void* lastUpdate;
+    void* nextUpdate;
+    void* revoked;
+    void* extensions;
+    unsigned char encoding[24];
+};
+
 struct LibreSslX509Crl {
-    void* crlInfo;
+    LibreSslX509CrlInfo* crl;
     void* signatureAlgorithm;
     void* signature;
     std::int32_t references;
     std::int32_t flags;
+    void* akid;
+    void* idp;
+    std::int32_t idpFlags;
+    std::int32_t idpReasons;
+    void* crlNumber;
+    void* baseCrlNumber;
+    unsigned char sha1Hash[20];
+    void* issuers;
+    void* method;
+    void* methodData;
 };
 
 struct LibreSslSessCert {
@@ -958,6 +999,7 @@ void APS5_VABI PKCS12_free_nid_postfix(void* pkcs12);
 int APS5_VABI PKCS12_parse_nid_postfix(void* p12, const char* pass, void** pkey, void** cert, void** ca);
 int APS5_VABI RSA_flags_nid_postfix(const LibreSslRsa* rsa);
 void APS5_VABI RSA_free_nid_postfix(LibreSslRsa* rsa);
+int LibreSslHexToBignum_nid_no_patch(Bignum** a, const char* str);
 void LibreSslRsaFree_nid_no_patch(LibreSslRsa* rsa);
 int LibreSslRsaSize_nid_no_patch(const LibreSslRsa* rsa);
 int LibreSslRsaFlags_nid_no_patch(const LibreSslRsa* rsa);

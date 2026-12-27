@@ -54,7 +54,6 @@
 
 #include <cstddef>
 #include <cstring>
-#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -69,13 +68,13 @@ int APS5_VABI AES_unwrap_key_nid_postfix(AesKey* key, const unsigned char* iv, u
     if ((length & 0x7) || length < 24)
         return -1;
     if (!key || !out || !in)
-        throw std::invalid_argument("AES_unwrap_key requires a key, input and output");
+        GuestFault_nid_no_patch("AES_unwrap_key");
     length -= 8;
     AesKey schedule;
     unsigned char block[16];
     std::vector<unsigned char> data;
     if (!LibreSsl3::CopyIn(&schedule, key, sizeof(schedule)) || !LibreSsl3::CopyIn(block, in, 8) || !LibreSsl3::CopyInChunks(data, in + 8, length)) {
-        throw std::invalid_argument("AES_unwrap_key: unreadable key or input");
+        GuestFault_nid_no_patch("AES_unwrap_key");
     }
     unsigned int step = 6 * (length >> 3);
     for (unsigned int round = 0; round < 6; ++round) {
@@ -94,14 +93,14 @@ int APS5_VABI AES_unwrap_key_nid_postfix(AesKey* key, const unsigned char* iv, u
         }
     }
     unsigned char expected[8];
-    if (!LibreSsl3::CopyIn(expected, iv ? iv : DefaultIv, sizeof(expected))) throw std::invalid_argument("AES_unwrap_key: unreadable iv");
+    if (!LibreSsl3::CopyIn(expected, iv ? iv : DefaultIv, sizeof(expected))) GuestFault_nid_no_patch("AES_unwrap_key");
     if (CRYPTO_memcmp_nid_postfix(block, expected, 8)) {
         volatile unsigned char* cleared = data.data();
         for (unsigned int index = 0; index < length; ++index) cleared[index] = 0;
-        if (!LibreSsl3::CopyOutChunks(out, data.data(), length)) throw std::invalid_argument("AES_unwrap_key: unwritable output");
+        if (!LibreSsl3::CopyOutChunks(out, data.data(), length)) GuestFault_nid_no_patch("AES_unwrap_key");
         return 0;
     }
-    if (!LibreSsl3::CopyOutChunks(out, data.data(), length)) throw std::invalid_argument("AES_unwrap_key: unwritable output");
+    if (!LibreSsl3::CopyOutChunks(out, data.data(), length)) GuestFault_nid_no_patch("AES_unwrap_key");
     return static_cast<int>(length);
 }
 

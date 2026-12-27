@@ -963,12 +963,14 @@ LibreSslX509* DecodeCertificateDer(const unsigned char* der, std::size_t derLen)
     return cert;
 }
 
+std::vector<unsigned char> RegisteredPubkeyDer(const X509Pubkey* pubkey) {
+    std::lock_guard<std::mutex> lock(x509RegistryMutex);
+    const auto it = pubkeyDerRegistry.find(pubkey);
+    return it != pubkeyDerRegistry.end() ? it->second : std::vector<unsigned char>{};
+}
+
 std::vector<unsigned char> EncodePubkeyDer(const X509Pubkey* pubkey) {
-    {
-        std::lock_guard<std::mutex> lock(x509RegistryMutex);
-        auto it = pubkeyDerRegistry.find(pubkey);
-        if (it != pubkeyDerRegistry.end()) return it->second;
-    }
+    if (auto registered = RegisteredPubkeyDer(pubkey); !registered.empty()) return registered;
     if (!pubkey || !pubkey->algor || !pubkey->algor->algorithm || !pubkey->publicKey) return {};
     std::vector<unsigned char> algorContent;
     const auto* obj = pubkey->algor->algorithm;
@@ -1981,8 +1983,9 @@ void* APS5_VABI X509_get_pubkey_nid_postfix(LibreSslX509* certificate) {
 
 int APS5_VABI i2d_X509_PUBKEY_nid_postfix(const void* pubkey, unsigned char** output) {
     if (!pubkey) return 0;
-    const std::vector<unsigned char> der = EncodePubkeyDer(static_cast<const X509Pubkey*>(pubkey));
-    if (der.empty() || der.size() > static_cast<std::size_t>(INT_MAX)) return -1;
+    std::vector<unsigned char> der = RegisteredPubkeyDer(static_cast<const X509Pubkey*>(pubkey));
+    if (der.empty()) der = LibreSslEncodePubkey_nid_no_patch(static_cast<const LibreSslX509Pubkey*>(pubkey));
+    if (der.size() > static_cast<std::size_t>(INT_MAX)) return -1;
     const int length = static_cast<int>(der.size());
     if (!output) return length;
     unsigned char* dst = LoadGuest(output, __func__);
@@ -1993,7 +1996,12 @@ int APS5_VABI i2d_X509_PUBKEY_nid_postfix(const void* pubkey, unsigned char** ou
             return -1;
         }
         std::memcpy(allocated, der.data(), der.size());
-        StoreGuest(output, allocated, __func__);
+        try {
+            StoreGuest(output, allocated, __func__);
+        } catch (...) {
+            free_nid_postfix(allocated);
+            throw;
+        }
         return length;
     }
     CopyOut(dst, der.data(), der.size(), __func__);
