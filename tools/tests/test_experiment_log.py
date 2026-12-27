@@ -198,6 +198,80 @@ class ExperimentLogTests(unittest.TestCase):
             self.assertEqual(len(parsed), 1)
             self.assertEqual(parsed[0]["run"], "run-3")
 
+    def test_rejects_non_finite_metric_and_accepts_unknown_cache_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "runs.jsonl"
+            for bad in ("x=nan", "x=inf", "x=-inf"):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    rc = log_tool.main(
+                        ["append", "--log", str(log_path), "--run", "r", "--commit", "abc", "--metric", bad]
+                    )
+                self.assertEqual(rc, 2)
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                rc = log_tool.main(
+                    [
+                        "append",
+                        "--log",
+                        str(log_path),
+                        "--run",
+                        "r-unknown",
+                        "--commit",
+                        "abc123",
+                        "--cache-state",
+                        "unknown",
+                        "--cap-mib",
+                        "24576",
+                        "--peak-200",
+                        "19000",
+                        "--peak-menu",
+                        "20000",
+                        "--stop",
+                        r"error in C:\Users\secret\run\err.log" + "\nline2",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            rec = json.loads(stdout.getvalue())
+            self.assertEqual(rec["cache_state"], "unknown")
+            self.assertEqual(rec["peak_mib"]["overall"], 20000)
+            self.assertEqual(rec["headroom_mib"], 4576)
+
+            bom_log = Path(tmp) / "bom.jsonl"
+            bom_log.write_bytes(b"\xef\xbb\xbf" + log_path.read_bytes())
+            summary_out = io.StringIO()
+            with redirect_stdout(summary_out):
+                rc_sum = log_tool.main(["summary", "--log", str(bom_log)])
+            self.assertEqual(rc_sum, 0)
+            md = summary_out.getvalue()
+            self.assertNotIn("C:\\Users\\secret", md)
+            self.assertIn("<local-path>", md)
+            self.assertEqual(len(md.strip().splitlines()), 3)
+
+    def test_import_run_ignores_non_image_shots_and_negative_flip_span(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_dir = root / "edge-run"
+            (run_dir / "shots").mkdir(parents=True)
+            (run_dir / "shots" / "shot1.png").write_bytes(b"x")
+            (run_dir / "shots" / "shots.json").write_text("{}", encoding="utf-8")
+            (run_dir / "videoout.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"ev": "flip_complete", "n": True, "process_us": 1}),
+                        json.dumps({"ev": "flip_complete", "n": 180, "process_us": 200_000_000}),
+                        json.dumps({"ev": "flip_complete", "n": 200, "process_us": 100_000_000}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (run_dir / "result.txt").write_text("== edge guard=24576 MiB\n", encoding="utf-8")
+            rec = log_tool.parse_run_directory(run_dir, commit="deadbeef")
+            self.assertEqual(rec["shots"], 1)
+            self.assertIsNone(rec["ms_per_flip"]["180_200"])
+            self.assertEqual(rec["cap_mib"], 24576)
+
 
 if __name__ == "__main__":
     unittest.main()

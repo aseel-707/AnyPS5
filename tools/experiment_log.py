@@ -12,6 +12,9 @@ from pathlib import Path
 SHADER_CACHE_TOTALS_RE = re.compile(r"\(totals:\s*(\d+)\s+hits,\s*(\d+)\s+misses")
 STOP_RE = re.compile(r"stopped by ([^,\r\n]+)")
 EXIT_DURATION_RE = re.compile(r"exit\s+(-?\d+),\s*(\d+(?:\.\d+)?)\s*s")
+LIMIT_MIB_RE = re.compile(r"(?:limit|guard)\s*=\s*(\d+)\s*MiB", re.IGNORECASE)
+LOCAL_PATH_RE = re.compile(r"(?:[A-Za-z]:\\[^\s|,;)\]]+|/(?:Users|home)/[^\s|,;)\]]+)")
+IMAGE_SUFFIXES = (".png", ".bmp", ".jpg", ".jpeg")
 
 
 def parse_optional_float(value, name):
@@ -48,7 +51,7 @@ def parse_prs(raw):
 
 
 def infer_cache_state(cache_state, hits, misses):
-    if cache_state in ("cold", "warm"):
+    if cache_state in ("cold", "warm", "unknown"):
         return cache_state
     if hits is not None and misses is not None:
         if hits == 0 and misses > 0:
@@ -86,11 +89,12 @@ def parse_metric_pairs(pairs):
         raw_value = raw_value.strip()
         try:
             numeric = float(raw_value)
-            if not math.isfinite(numeric):
-                raise ValueError(f"metric {key!r} must be finite")
-            metrics[key] = int(numeric) if raw_value.lstrip("-").isdigit() else round(numeric, 4)
         except ValueError:
             metrics[key] = raw_value
+            continue
+        if not math.isfinite(numeric):
+            raise ValueError(f"metric {key!r} must be finite")
+        metrics[key] = int(numeric) if raw_value.lstrip("+-").isdigit() else round(numeric, 4)
     return metrics
 
 
@@ -131,7 +135,16 @@ def build_record(
     hits = parse_optional_int(cache_hits, "cache_hits")
     misses = parse_optional_int(cache_misses, "cache_misses")
     cap = parse_optional_int(cap_mib, "cap_mib")
+    p100 = parse_optional_int(peak_100, "peak_100")
+    p150 = parse_optional_int(peak_150, "peak_150")
+    p200 = parse_optional_int(peak_200, "peak_200")
+    p300 = parse_optional_int(peak_300, "peak_300")
+    pmenu = parse_optional_int(peak_menu, "peak_menu")
     peak_all = parse_optional_int(peak_overall, "peak_overall")
+    if peak_all is None:
+        present_peaks = [p for p in (p100, p150, p200, p300, pmenu) if p is not None]
+        if present_peaks:
+            peak_all = max(present_peaks)
     headroom = cap - peak_all if cap is not None and peak_all is not None else None
     ts = timestamp or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     record = {
@@ -152,11 +165,11 @@ def build_record(
             "240_300": parse_optional_float(ms_240_300, "ms_240_300"),
         },
         "peak_mib": {
-            "100": parse_optional_int(peak_100, "peak_100"),
-            "150": parse_optional_int(peak_150, "peak_150"),
-            "200": parse_optional_int(peak_200, "peak_200"),
-            "300": parse_optional_int(peak_300, "peak_300"),
-            "menu": parse_optional_int(peak_menu, "peak_menu"),
+            "100": p100,
+            "150": p150,
+            "200": p200,
+            "300": p300,
+            "menu": pmenu,
             "overall": peak_all,
         },
         "headroom_mib": headroom,
@@ -187,7 +200,7 @@ def read_records(log_path):
     if not target.exists():
         return []
     records = []
-    with target.open("r", encoding="utf-8") as handle:
+    with target.open("r", encoding="utf-8-sig") as handle:
         for line_number, raw in enumerate(handle, 1):
             stripped = raw.strip()
             if not stripped:
@@ -218,14 +231,16 @@ def parse_videoout_flips(videoout_path):
             if event.get("ev") == "flip_complete":
                 n = event.get("n")
                 process_us = event.get("process_us")
-                if isinstance(n, int) and isinstance(process_us, int):
+                if type(n) is int and type(process_us) is int:
                     flips[n] = process_us
     return flips
 
 
 def span_ms_per_flip(flips, start_flip, end_flip):
     if start_flip in flips and end_flip in flips and end_flip > start_flip:
-        return round((flips[end_flip] - flips[start_flip]) / 1000.0 / (end_flip - start_flip), 1)
+        delta_us = flips[end_flip] - flips[start_flip]
+        if delta_us >= 0:
+            return round(delta_us / 1000.0 / (end_flip - start_flip), 1)
     return None
 
 
@@ -298,8 +313,9 @@ def parse_settings(settings_path):
 def parse_result_metadata(result_path):
     stop = None
     seconds = None
+    cap_mib = None
     if not result_path.is_file():
-        return stop, seconds
+        return stop, seconds, cap_mib
     text = read_text_auto(result_path)
     stop_match = STOP_RE.search(text)
     if stop_match:
@@ -307,7 +323,10 @@ def parse_result_metadata(result_path):
     dur_match = EXIT_DURATION_RE.search(text)
     if dur_match:
         seconds = float(dur_match.group(2))
-    return stop, seconds
+    cap_match = LIMIT_MIB_RE.search(text)
+    if cap_match:
+        cap_mib = int(cap_match.group(1))
+    return stop, seconds, cap_mib
 
 
 def parse_run_directory(run_dir, *, run_name=None, commit="unknown", prs=None, arm=None, cache_state="auto", note=None):
@@ -318,14 +337,19 @@ def parse_run_directory(run_dir, *, run_name=None, commit="unknown", prs=None, a
     mem_rows = parse_memory_csv(folder / "memory.csv")
     hits, misses = parse_shader_cache_totals(folder / "err.log")
     settings = parse_settings(folder / "settings.txt")
-    stop, seconds = parse_result_metadata(folder / "result.txt")
+    stop, seconds, result_cap = parse_result_metadata(folder / "result.txt")
     if seconds is None and mem_rows:
         seconds = mem_rows[-1]["seconds"]
     shots_dir = folder / "shots"
-    shots = sum(1 for item in shots_dir.iterdir() if item.is_file()) if shots_dir.is_dir() else 0
+    shots = (
+        sum(1 for item in shots_dir.iterdir() if item.is_file() and item.suffix.lower() in IMAGE_SUFFIXES)
+        if shots_dir.is_dir()
+        else 0
+    )
     menu_rows = [row["private_mib"] for row in mem_rows if row["flip"] >= 180]
     last_flip = max(flips.keys()) if flips else (max((row["flip"] for row in mem_rows), default=None))
     cap_raw = settings.get("limit_mib")
+    cap_mib = int(cap_raw) if cap_raw and cap_raw.isdigit() else result_cap
     import_raw = settings.get("APS5_HOST_IMPORT_MIB")
     vram_raw = settings.get("APS5_DEVICE_LOCAL_BUDGET_MIB")
     return build_record(
@@ -336,7 +360,7 @@ def parse_run_directory(run_dir, *, run_name=None, commit="unknown", prs=None, a
         cache_state=cache_state,
         cache_hits=hits,
         cache_misses=misses,
-        cap_mib=int(cap_raw) if cap_raw and cap_raw.isdigit() else None,
+        cap_mib=cap_mib,
         import_limit_mib=int(import_raw) if import_raw and import_raw.isdigit() else None,
         vram_budget_mib=int(vram_raw) if vram_raw and vram_raw.isdigit() else None,
         ms_180_200=span_ms_per_flip(flips, 180, 200),
@@ -361,6 +385,12 @@ def format_opt(value, suffix=""):
     if value is None:
         return "-"
     return f"{value}{suffix}"
+
+
+def sanitize_markdown_cell(value):
+    text = LOCAL_PATH_RE.sub("<local-path>", str(value))
+    text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return text.replace("|", "/")
 
 
 def format_markdown_summary(records):
@@ -410,7 +440,7 @@ def format_markdown_summary(records):
             format_opt(rec.get("shots")),
             rec.get("stop") or "-",
         ]
-        lines.append("| " + " | ".join(str(cell).replace("|", "/") for cell in row) + " |")
+        lines.append("| " + " | ".join(sanitize_markdown_cell(cell) for cell in row) + " |")
     return "\n".join(lines)
 
 
@@ -425,7 +455,7 @@ def build_parser():
     ap.add_argument("--commit", help="Commit SHA (or detect from --repo)")
     ap.add_argument("--repo", help="Git repo path used to detect HEAD SHA if --commit is omitted")
     ap.add_argument("--prs", default="none", help="Comma-separated PR numbers included, or none")
-    ap.add_argument("--cache-state", choices=("auto", "cold", "warm"), default="auto")
+    ap.add_argument("--cache-state", choices=("auto", "cold", "warm", "unknown"), default="auto")
     ap.add_argument("--cache-hits", type=int)
     ap.add_argument("--cache-misses", type=int)
     ap.add_argument("--cap-mib", type=int)
@@ -457,7 +487,7 @@ def build_parser():
     imp.add_argument("--commit", help="Commit SHA (or detect from --repo)")
     imp.add_argument("--repo", help="Git repo path used to detect HEAD SHA if --commit is omitted")
     imp.add_argument("--prs", default="none", help="Comma-separated PR numbers included, or none")
-    imp.add_argument("--cache-state", choices=("auto", "cold", "warm"), default="auto")
+    imp.add_argument("--cache-state", choices=("auto", "cold", "warm", "unknown"), default="auto")
     imp.add_argument("--note")
 
     sm = sub.add_parser("summary", help="Format experiment log entries for issue 176.")
