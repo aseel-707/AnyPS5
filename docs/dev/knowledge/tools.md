@@ -6,12 +6,14 @@ Keep game images, captures, logs and the JSONL log on the PC. Never commit them.
 
 ## Extract game files without mounting an image
 
-For [#361](https://github.com/aseel-707/AnyPS5/issues/361), use Python 3.9+ to copy a trusted raw exFAT volume starting at byte zero or an unencrypted ZIP archive to a new folder. The parent directory must exist. Allow enough space for the full unpacked tree. The tool detects the format from the contents, preserves nested folders and refuses existing destinations. It does not decrypt, convert or run the files.
+For [#361](https://github.com/aseel-707/AnyPS5/issues/361), install Python 3.9+ with the python command on PATH. On Windows, drag a trusted raw exFAT volume or unencrypted ZIP onto tools/extract_game.cmd. The tool creates a sibling folder ending in -extracted and adds a number if needed. To see progress and the folders containing eboot.bin, run it in a terminal.
 
 ~~~powershell
+python tools/extract_game.py "D:\Games\backup.zip"
 python tools/extract_game.py "D:\Games\title.exfat" "D:\Games\title-files"
-python tools/extract_game.py "D:\Games\backup.zip" "D:\Games\backup-files"
 ~~~
+
+The tool expands nested ZIP and raw exFAT game images alongside the original containers. A folder containing eboot.bin marks a game root. Archives inside that tree stay intact for the game. Allow space for the containers and their unpacked contents. Use --single-layer to disable nested extraction. An explicit destination must be new and its parent must exist. A failed extraction removes the new output tree. The tool does not decrypt, convert or launch files. Finding eboot.bin does not verify that a dump is complete.
 
 ## experiment_runner.py: fair A/B runs and import-limit sweeps
 

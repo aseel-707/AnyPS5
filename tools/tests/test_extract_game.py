@@ -1,8 +1,10 @@
+import io
 import os
 import sys
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,6 +68,82 @@ class ExtractionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "repeated"):
                 extract_game(source, output)
             self.assertFalse(output.exists())
+
+    def test_automatic_output(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "Game Backup.zip"
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("app0/eboot.bin", b"boot")
+                archive.writestr("app0/data/music.zip", b"game asset")
+            original = source.read_bytes()
+            first = extract_game(source)
+            second = extract_game(source)
+            self.assertEqual(first, source.with_name("Game Backup-extracted"))
+            self.assertNotEqual(first, second)
+            for output in (first, second):
+                self.assertEqual((output / "app0/data/music.zip").read_bytes(), b"game asset")
+            self.assertEqual(source.read_bytes(), original)
+
+    def test_nested_game(self):
+        base = tempfile.gettempdir()
+        if os.name == "nt":
+            base = "\\\\?\\" + base
+        with tempfile.TemporaryDirectory(dir=base) as folder:
+            source = Path(folder) / "backup.zip"
+            inner = io.BytesIO()
+            with zipfile.ZipFile(inner, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("title.exfat", image())
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("folder/disc.zip", inner.getvalue())
+                archive.writestr("folder/readme", b"keep")
+                archive.writestr("folder/disc-extracted", b"collision")
+            output = extract_game(source)
+            boots = list(output.rglob("eboot.bin"))
+            self.assertEqual(len(boots), 1)
+            self.assertEqual(boots[0].read_bytes()[:4], b"\x7fELF")
+            self.assertEqual((output / "folder/readme").read_bytes(), b"keep")
+            self.assertEqual((output / "folder/disc-extracted").read_bytes(), b"collision")
+
+    def test_multiple_images(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "backup.zip"
+            inner = io.BytesIO()
+            with zipfile.ZipFile(inner, "w") as archive:
+                archive.writestr("eboot.bin", b"boot")
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("first.img", inner.getvalue())
+                archive.writestr("second", inner.getvalue())
+                archive.writestr("other.img", b"plain data")
+            messages = []
+            output = extract_game(source, report=messages.append)
+            self.assertEqual(len(list(output.rglob("eboot.bin"))), 2)
+            self.assertEqual(sum(line.startswith("Game folder:") for line in messages), 2)
+            self.assertEqual((output / "other.img").read_bytes(), b"plain data")
+            single = extract_game(source, nested=False)
+            self.assertFalse(list(single.rglob("eboot.bin")))
+
+    def test_nested_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "backup.zip"
+            inner = io.BytesIO()
+            with zipfile.ZipFile(inner, "w") as archive:
+                archive.writestr("../escape", b"bad")
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("disc.zip", inner.getvalue())
+            with self.assertRaises(ValueError):
+                extract_game(source)
+            self.assertEqual(list(source.parent.iterdir()), [source])
+
+    def test_space(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "backup.zip"
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("file", b"data")
+            with patch("extract_game.shutil.disk_usage") as usage:
+                usage.return_value.free = 3
+                with self.assertRaisesRegex(OSError, "space"):
+                    extract_game(source)
+            self.assertEqual(list(source.parent.iterdir()), [source])
 
     def test_existing_output(self):
         with tempfile.TemporaryDirectory() as folder:
