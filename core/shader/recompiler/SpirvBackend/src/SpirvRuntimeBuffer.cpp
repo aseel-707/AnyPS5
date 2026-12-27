@@ -391,7 +391,22 @@ RuntimeAddressContext prepareAddressContext(SpirvValueEmitContext& context, cons
     return prepared;
 }
 
-RuntimeAddress byteAddressWithContext(SpirvValueEmitContext& context, const RuntimeDescriptor& resource, const RuntimeAddressContext& prepared, std::uint32_t offset, std::uint32_t bytes) {
+struct ElementAlignment {
+    std::uint32_t componentOffset = 0;
+    std::uint32_t lowBits = 0;
+};
+
+std::uint32_t alignedElementBase(SpirvEmitterState& state, std::uint32_t base, const ElementAlignment& element) {
+    if (element.lowBits == 0u) return base;
+    const auto u64 = TypeScalarU64(state);
+    return Binary(state, spv::OpBitwiseAnd, u64, base, Unary(state, spv::OpNot, u64, Unary(state, spv::OpUConvert, u64, element.lowBits)));
+}
+
+std::uint32_t elementLowBits(const SpirvBufferFormatInfo& info) {
+    return std::min(info.byteSize, 4u) - 1u;
+}
+
+RuntimeAddress byteAddressWithContext(SpirvValueEmitContext& context, const RuntimeDescriptor& resource, const RuntimeAddressContext& prepared, std::uint32_t offset, std::uint32_t bytes, const ElementAlignment& element = {}) {
     auto& state = context.state;
     const auto u32 = TypeU32(state);
     const auto boolean = TypeBool(state);
@@ -402,14 +417,31 @@ RuntimeAddress byteAddressWithContext(SpirvValueEmitContext& context, const Runt
     const auto fits = [&](std::uint32_t valueOffset, std::uint32_t size) {
         return both(state, Binary(state, spv::OpUGreaterThanEqual, boolean, size, bytes), Binary(state, spv::OpULessThanEqual, boolean, valueOffset, Binary(state, spv::OpISub, u32, size, bytes)));
     };
-    const auto offsetMsb = Binary(state, spv::OpBitwiseAnd, u32, offset, constant(~3u));
-    const auto offsetLsb = Binary(state, spv::OpBitwiseAnd, u32, offset, constant(3u));
-    const auto swizzled = prepared.zeroIndex
-        ? add(mul(offsetMsb, prepared.indices), offsetLsb)
-        : add(mul(add(prepared.indexMsbStride, offsetMsb), prepared.indices), add(prepared.indexLsbShifted, offsetLsb));
-    const auto linear = prepared.zeroIndex ? offset : add(prepared.indexStride, offset);
-    const auto selectedByte = Select(state, u32, resource.swizzle, swizzled, linear);
-    auto byte = prepared.noSoffset ? selectedByte : add(selectedByte, prepared.soffset);
+    const auto swizzledByte = [&](std::uint32_t valueOffset) {
+        const auto offsetMsb = Binary(state, spv::OpBitwiseAnd, u32, valueOffset, constant(~3u));
+        const auto offsetLsb = Binary(state, spv::OpBitwiseAnd, u32, valueOffset, constant(3u));
+        return prepared.zeroIndex
+            ? add(mul(offsetMsb, prepared.indices), offsetLsb)
+            : add(mul(add(prepared.indexMsbStride, offsetMsb), prepared.indices), add(prepared.indexLsbShifted, offsetLsb));
+    };
+    std::uint32_t byte = 0;
+    if (element.lowBits != 0u) {
+        const auto kept = Unary(state, spv::OpNot, u32, element.lowBits);
+        const auto start = Binary(state, spv::OpISub, u32, offset, element.componentOffset);
+        auto swizzled = swizzledByte(add(Binary(state, spv::OpBitwiseAnd, u32, start, kept), element.componentOffset));
+        auto linear = prepared.zeroIndex ? start : add(prepared.indexStride, start);
+        if (!prepared.noSoffset) {
+            swizzled = add(swizzled, Binary(state, spv::OpBitwiseAnd, u32, add(Binary(state, spv::OpBitwiseAnd, u32, start, element.lowBits), prepared.soffset), kept));
+            linear = add(linear, prepared.soffset);
+        }
+        linear = add(Binary(state, spv::OpBitwiseAnd, u32, linear, kept), element.componentOffset);
+        byte = Select(state, u32, resource.swizzle, swizzled, linear);
+    } else {
+        const auto swizzled = swizzledByte(offset);
+        const auto linear = prepared.zeroIndex ? offset : add(prepared.indexStride, offset);
+        const auto selectedByte = Select(state, u32, resource.swizzle, swizzled, linear);
+        byte = prepared.noSoffset ? selectedByte : add(selectedByte, prepared.soffset);
+    }
     if (prepared.alignDword) byte = Binary(state, spv::OpBitwiseAnd, u32, byte, constant(~3u));
     const auto structured = both(state, prepared.indexInBounds, less(offset, resource.stride));
     const auto rawSelected = Select(state, boolean, resource.swizzle, both(state, prepared.rawIndexInBounds, fits(offset, resource.stride)), fits(offset, prepared.rawRecords));
@@ -420,18 +452,19 @@ RuntimeAddress byteAddressWithContext(SpirvValueEmitContext& context, const Runt
     return {byte, inBounds};
 }
 
-RuntimeAddress byteAddress(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t offset, std::uint32_t bytes) {
-    return byteAddressWithContext(context, resource, prepareAddressContext(context, instruction, resource), offset, bytes);
+RuntimeAddress byteAddress(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t offset, std::uint32_t bytes, const ElementAlignment& element = {}) {
+    return byteAddressWithContext(context, resource, prepareAddressContext(context, instruction, resource), offset, bytes, element);
 }
 
-RuntimeAddress addressWithContext(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, const RuntimeAddressContext& prepared, std::uint32_t componentOffset, std::uint32_t bytes) {
+RuntimeAddress addressWithContext(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, const RuntimeAddressContext& prepared, std::uint32_t componentOffset, std::uint32_t bytes, std::uint32_t lowBits = 0u) {
     auto& state = context.state;
     const auto baseOffset = resource.offset != 0u ? resource.offset : context.Arg(instruction, 2u);
     const auto addend = resource.offset != 0u ? componentOffset : context.Memory(instruction).offset + componentOffset;
     const auto offset = addend == 0u ? baseOffset : Binary(state, spv::OpIAdd, TypeU32(state), baseOffset, ConstantU32(state, addend));
-    const auto bytesAddress = byteAddressWithContext(context, resource, prepared, offset, ConstantU32(state, bytes));
+    const auto element = lowBits == 0u ? ElementAlignment{} : ElementAlignment{ConstantU32(state, componentOffset), ConstantU32(state, lowBits)};
+    const auto bytesAddress = byteAddressWithContext(context, resource, prepared, offset, ConstantU32(state, bytes), element);
     if (!context.Memory(instruction).gpuDescriptor) return bytesAddress;
-    return {Binary(state, spv::OpIAdd, TypeScalarU64(state), prepared.gpuBase, Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest)), bytesAddress.inBounds};
+    return {Binary(state, spv::OpIAdd, TypeScalarU64(state), alignedElementBase(state, prepared.gpuBase, element), Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest)), bytesAddress.inBounds};
 }
 
 RuntimeAddress address(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t componentOffset, std::uint32_t bytes) {
@@ -826,7 +859,7 @@ std::uint32_t formatted(SpirvValueEmitContext& context, const IrValue& instructi
                 required[component] = Binary(state, spv::OpLogicalOr, TypeBool(state), required[component], both(state, fromMemory, equal(state, selected[output], ConstantU32(state, component))));
             }
         }
-        addresses[component] = addressWithContext(context, instruction, resource, prepared, GetFormatComponentByteOffset(info, component), info.packedBitfield ? 4u : info.componentBits[component] / 8u);
+        addresses[component] = addressWithContext(context, instruction, resource, prepared, GetFormatComponentByteOffset(info, component), info.packedBitfield ? 4u : info.componentBits[component] / 8u, store ? 0u : elementLowBits(info));
         inBounds = both(state, inBounds, Binary(state, spv::OpLogicalOr, TypeBool(state), Unary(state, spv::OpLogicalNot, TypeBool(state), required[component]), addresses[component].inBounds));
     }
     if (store) {
@@ -881,12 +914,16 @@ std::uint32_t formatted(SpirvValueEmitContext& context, const IrValue& instructi
     return composite(state, components, outputs);
 }
 
+constexpr std::uint32_t FormatLowBitsShift = 30u;
+constexpr std::uint32_t FormatByteOffsetBits = 5u;
+
 std::vector<std::array<std::uint32_t, 3>> formatEntries(std::uint32_t formats) {
     std::vector<std::array<std::uint32_t, 3>> entries(formats + 1u);
     for (std::uint32_t index = 1; index <= formats; ++index) {
         auto& entry = entries[index];
         const auto info = GetFormatInfo(static_cast<IrBufferFormat>(index));
         entry[0] = info.componentCount | (info.packedBitfield ? 8u : 0u) | (static_cast<std::uint32_t>(info.type) << 4u);
+        entry[1] = elementLowBits(info) << FormatLowBitsShift;
         for (std::uint32_t component = 0; component < info.componentCount; ++component) {
             entry[0] |= info.componentBits[component] << (8u + component * 6u);
             entry[1] |= GetFormatComponentByteOffset(info, component) << (component * 8u);
@@ -961,7 +998,7 @@ std::uint32_t genericFormattedStore(SpirvValueEmitContext& context, const IrValu
     for (std::uint32_t component = 0; component < 4u; ++component) {
         const auto active = Binary(state, spv::OpULessThan, boolean, constant(component), componentCount);
         bits[component] = field(state, layout, 8u + component * 6u, 6u);
-        const auto componentOffset = field(state, byteOffsets, component * 8u, 8u);
+        const auto componentOffset = field(state, byteOffsets, component * 8u, FormatByteOffsetBits);
         const auto offset = EmitAddU32(state, resource.offset != 0u ? resource.offset : context.Arg(instruction, 2u), EmitAddU32(state, constant(resource.offset != 0u ? 0u : memory.offset), componentOffset));
         const auto bytes = Select(state, u32, packed, constant(4u), Binary(state, spv::OpShiftRightLogical, u32, bits[component], constant(3u)));
         addresses[component] = byteAddress(context, instruction, resource, offset, bytes);
@@ -1050,6 +1087,7 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
     const auto constant = [&](std::uint32_t value) { return ConstantU32(state, value); };
     const auto [layout, byteOffsets, bitOffsets] = formatWords(state, format, formats);
     const auto componentCount = field(state, layout, 0u, 3u);
+    const auto lowBits = field(state, byteOffsets, FormatLowBitsShift, 2u);
     const auto packed = nonzero(state, field(state, layout, 3u, 1u));
     const auto type = field(state, layout, 4u, 4u);
     const auto isType = [&](SpirvFormatComponentType value) { return equal(state, type, constant(static_cast<std::uint32_t>(value))); };
@@ -1077,13 +1115,14 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
             required[component] = Binary(state, spv::OpLogicalOr, boolean, required[component], both(state, fromMemory, equal(state, selected[output], constant(component))));
         }
         required[component] = Select(state, boolean, active[component], required[component], ConstantBool(state, false));
-        const auto componentOffset = field(state, byteOffsets, component * 8u, 8u);
+        const auto componentOffset = field(state, byteOffsets, component * 8u, FormatByteOffsetBits);
         const auto bytes = Select(state, u32, packed, constant(4u), Binary(state, spv::OpShiftRightLogical, u32, bits[component], constant(3u)));
         const auto offset = Binary(state, spv::OpIAdd, u32, resource.offset != 0u ? resource.offset : Binary(state, spv::OpIAdd, u32, context.Arg(instruction, 2u), constant(memory.offset)), componentOffset);
-        addresses[component] = byteAddress(context, instruction, resource, offset, bytes);
+        const ElementAlignment element{componentOffset, lowBits};
+        addresses[component] = byteAddress(context, instruction, resource, offset, bytes, element);
         if (memory.gpuDescriptor) {
             const auto u64 = TypeScalarU64(state);
-            addresses[component].guest = Binary(state, spv::OpIAdd, u64, resource.base, Unary(state, spv::OpUConvert, u64, addresses[component].guest));
+            addresses[component].guest = Binary(state, spv::OpIAdd, u64, alignedElementBase(state, resource.base, element), Unary(state, spv::OpUConvert, u64, addresses[component].guest));
         }
         inBounds = Select(state, boolean, required[component], both(state, inBounds, addresses[component].inBounds), inBounds);
     }
