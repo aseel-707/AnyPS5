@@ -2169,8 +2169,12 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10
         if (pushedState) g_libContextStates.pop_back();
         state->destroyed = true;
         ReleaseLibContextArena(state);
-        TakeLibContextOwnedLocked(state);
+        if (pushedOwned) TakeLibContextOwnedLocked(state);
     });
+    g_libContextOwned.push_back(std::move(owned));
+    pushedOwned = true;
+    g_libContextStates.push_back(state);
+    pushedState = true;
     const auto stateValue = reinterpret_cast<std::uint64_t>(state);
     WriteGuestObject(context, stateValue, __func__);
     rollback.Dismiss();
