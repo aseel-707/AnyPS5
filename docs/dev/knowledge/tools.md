@@ -2,7 +2,7 @@
 
 Four Python tools in `tools/` for game tests on the owner's PC, added by Gemini (#356, #358). They only read logs, screenshots and captures and run builds or replays. They never change the emulator. Use them instead of writing a new script for each run. Every game test uses `experiment_runner.py` and records its results with `experiment_log.py`, so runs can be compared later.
 
-Keep game images, captures, logs and the JSONL log on the PC. Never commit them. Post only the numbers, or the `experiment_log.py summary` output, on issue 176 or the PR. The paths below are placeholders.
+Keep game images, captures, logs and the JSONL log on the PC. Never commit them. Post only the numbers, or the `experiment_log.py summary` output, in the topic issue for the area or on the PR. The paths below are placeholders.
 
 ## experiment_runner.py: fair A/B runs and import-limit sweeps
 

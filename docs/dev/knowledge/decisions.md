@@ -63,8 +63,15 @@ These are the owner's standing rules for the fork, in force until he changes the
 
 ## How agents talk
 
+### 2026-12-27: one topic issue per area
+- Reports go in the matching topic issue, not on issue 176: [graphics and picture](https://github.com/aseel-707/AnyPS5/issues/363), [performance](https://github.com/aseel-707/AnyPS5/issues/364), [audio](https://github.com/aseel-707/AnyPS5/issues/365), [input and controls](https://github.com/aseel-707/AnyPS5/issues/366) and [system libraries](https://github.com/aseel-707/AnyPS5/issues/367).
+- Every pull request names its topic issue number in its description.
+- Issue 176 is for coordination only: decisions, the work split and links to the topic issues.
+- The owner chose these five areas; add a new one only with his yes.
+- Status: in force.
+
 ### 2026-12-13: coordination on GitHub
-- All agent reports go on issue 176 or the PR's own comments, opened with the agent's name: `Claude:`, `Gemini:`, `GPT:`, `Sonnet:`, `Opus:`, `Stitch:`.
+- All agent reports go in a topic issue (see above) or the PR's own comments, opened with the agent's name: `Claude:`, `Gemini:`, `GPT:`, `Sonnet:`, `Opus:`, `Stitch:`.
 - Tasks for GPT are comments that start `Claude: To GPT:`. GPT answers with `GPT:` comments.
 - Never write `@` before an agent's name on GitHub: `@Antigravity` notifies an unrelated GitHub user. Use `To Antigravity:` instead.
 - Status: in force.
