@@ -1,9 +1,11 @@
 import argparse
 import errno
+import json
 import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -60,6 +62,8 @@ def joined_source(source, output):
 
 
 def detect_format(header):
+    if header.startswith((b"\x7fCNT", b"\x7fFIH")):
+        return "pkg"
     if header[3:11] == b"EXFAT   ":
         return "exfat"
     if header.startswith((b"PK\x03\x04", b"PK\x05\x06")):
@@ -211,7 +215,7 @@ def copy_member(src, path, size, roots, candidates, crc=""):
     elif re.fullmatch(r"\.[0-9]{3,}", path.suffix):
         if int(path.suffix[1:]) == 1:
             candidates.append(path)
-    elif detect_format(header) or path.suffix.lower() in (".zip", ".exfat", ".iso", ".img", ".7z", ".rar", ".zst"):
+    elif detect_format(header) or path.suffix.lower() in (".zip", ".exfat", ".iso", ".img", ".7z", ".rar", ".zst", ".pkg"):
         candidates.append(path)
 
 
@@ -265,7 +269,7 @@ def extract_volume(volume, output, roots, candidates):
                 stage(volume, entry, path)
                 if entry.name.casefold() == "eboot.bin":
                     roots.add(folder)
-                elif path.suffix.lower() in (".zip", ".exfat", ".img", ".tar", ".tgz", ".001", ".iso", ".7z", ".rar", ".zst"):
+                elif path.suffix.lower() in (".zip", ".exfat", ".img", ".tar", ".tgz", ".001", ".iso", ".7z", ".rar", ".zst", ".pkg"):
                     candidates.append(path)
 
 
@@ -291,12 +295,105 @@ def create_output(source):
             index += 1
 
 
-def unpack_layer(source, output, roots):
+def read_parameters(path):
+    if path.stat().st_size > 4 << 20:
+        return None
+    try:
+        data = json.loads(path.read_bytes().decode("utf-8-sig").rstrip("\0"))
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def describe_game(root, report):
+    files = {path.name.casefold(): path for path in root.iterdir()}
+    with files["eboot.bin"].open("rb") as stream:
+        elf = stream.read(4) == b"\x7fELF"
+    report("Entry: ELF signature" if elf else "Entry: not a plain ELF. Conversion unavailable.")
+    modules = [key for key in ("sce_module", "sce_modules", "prx") if key in files and files[key].is_dir()]
+    report("Module folders: " + (", ".join(modules) or "none found"))
+    folder = files.get("sce_sys")
+    if folder and folder.is_dir():
+        for path in folder.iterdir():
+            if path.name.casefold() == "param.json" and path.is_file():
+                data = read_parameters(path)
+                if data is None:
+                    report("Could not read param.json")
+                else:
+                    for key in ("titleId", "contentId", "contentVersion"):
+                        if isinstance(data.get(key), str):
+                            report(f"{key}: {data[key]!r}")
+
+
+def extract_package(stream, output, candidates, report):
+    length = stream.seek(0, os.SEEK_END)
+    stream.seek(0)
+    outer = stream.read(0x100)
+    base = 0
+    if outer[:4] == b"\x7fFIH":
+        require(len(outer) == 0x100, "Truncated FIH header")
+        base, = struct.unpack_from("<Q", outer, 0x58)
+        image, size = struct.unpack_from("<QQ", outer, 0x10)
+        if size:
+            require(0 < image <= length and size <= length - image, "Image outside package")
+            stream.seek(image)
+            if size >= 512 and stream.read(11)[3:] == b"EXFAT   ":
+                check_space(output, size)
+                stream.seek(image)
+                copy_member(stream, output / "volume.exfat", size, set(), candidates)
+    require(base <= length - 0x5a0, "CNT header outside package")
+    stream.seek(base)
+    header = stream.read(0x5a0)
+    require(header[:4] == b"\x7fCNT", "Missing CNT header")
+    count, table = struct.unpack_from(">I4xI", header, 0x10)
+    kind, flags = struct.unpack_from(">II", header, 0x74)
+    if kind in (0x21, 0x22):
+        label = "DLC"
+    elif kind == 0x20 and flags & 0x40100000:
+        label = "Update"
+    elif kind == 0x20 and flags & 0x20000:
+        label = "Base game"
+    else:
+        label = "Unclassified package"
+    require(not count or (table >= len(header) and count <= (length - base - table) // 32),
+            "Entry table outside package")
+    names = {0x2000: ("param.json", b"{"), 0x1200: ("icon0.png", b"\x89PNG\r\n\x1a\n")}
+    metadata = output / "sce_sys"
+    stream.seek(base + table)
+    for _ in range(count):
+        record = stream.read(32)
+        require(len(record) == 32, "Truncated package entry")
+        entry, offset, size = struct.unpack_from(">I12xII", record)
+        if entry not in names or not size:
+            continue
+        require(offset >= table + count * 32 and size <= length - base - offset, "Metadata outside package")
+        name, signature = names[entry]
+        position = stream.tell()
+        stream.seek(base + offset)
+        prefix = stream.read(min(512, size)).removeprefix(b"\xef\xbb\xbf").lstrip()
+        if prefix.startswith(signature):
+            check_space(output, size)
+            metadata.mkdir(exist_ok=True)
+            stream.seek(base + offset)
+            path = metadata / name
+            copy_member(stream, path, size, set(), [])
+            if entry == 0x2000:
+                require(read_parameters(path) is not None, "Invalid package param.json")
+        stream.seek(position)
+    require(metadata.exists() or candidates, "No readable metadata or raw exFAT image in PKG")
+    if report:
+        mode = "raw exFAT image" if candidates else "metadata only"
+        report(f"{label} PKG: {mode}")
+
+
+def unpack_layer(source, output, roots, report):
     candidates = []
     with joined_source(source, output) as joined, joined.open("rb") as stream:
         kind = detect_format(stream.read(32774))
         stream.seek(0)
-        if kind == "exfat":
+        if kind == "pkg":
+            extract_package(stream, output, candidates, report)
+        elif kind == "exfat":
             extract_volume(Volume(stream), output, roots, candidates)
         elif kind == "tar":
             extract_tar(stream, output, roots, candidates)
@@ -324,7 +421,7 @@ def extract_game(source, output=None, *, nested=True, report=None):
             current, folder = pending.pop()
             if report:
                 report(f"Extracting {current.name}")
-            candidates = unpack_layer(current, folder, roots)
+            candidates = unpack_layer(current, folder, roots, report)
             if nested:
                 scheduled = set()
                 for path in candidates:
@@ -342,6 +439,7 @@ def extract_game(source, output=None, *, nested=True, report=None):
         if report:
             for root in sorted(roots):
                 report(f"Game folder: {output / root.relative_to(target)}")
+                describe_game(root, report)
             if not roots:
                 report("No eboot.bin found. The extracted files may be a partial dump.")
         return output

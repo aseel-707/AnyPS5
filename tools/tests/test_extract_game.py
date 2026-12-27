@@ -240,6 +240,65 @@ class ExtractionTests(unittest.TestCase):
             result = extract_game(source)
             self.assertEqual(next(result.rglob("eboot.bin")).read_bytes(), b"boot")
 
+    def test_package(self):
+        import struct
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "dump.bin"
+            param = b'{"titleId":"TEST00001","contentVersion":"01.00"}'
+            data = bytearray(0x600)
+            data[:4] = b"\x7fCNT"
+            struct.pack_into(">I4xI", data, 0x10, 1, 0x5a0)
+            struct.pack_into(">I12xII", data, 0x5a0, 0x2000, len(data), len(param))
+            for kind, flags, label in ((32, 0x20000, "Base game"), (32, 0x100000, "Update"),
+                                       (33, 0, "DLC"), (34, 0, "DLC")):
+                struct.pack_into(">II", data, 0x74, kind, flags)
+                source.write_bytes(data + param)
+                messages = []
+                result = extract_game(source, report=messages.append)
+                self.assertEqual((result / "sce_sys/param.json").read_bytes(), param)
+                self.assertIn(label, "\n".join(messages))
+                self.assertIn("metadata only", "\n".join(messages))
+            wrapper = bytearray(0x100)
+            wrapper[:4] = b"\x7fFIH"
+            struct.pack_into("<Q", wrapper, 0x58, len(wrapper))
+            source.write_bytes(wrapper + data + param)
+            self.assertEqual((extract_game(source) / "sce_sys/param.json").read_bytes(), param)
+            source.write_bytes(data + param[:-1])
+            with self.assertRaisesRegex(ValueError, "outside"):
+                extract_game(source)
+
+    def test_game_info(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "dump.zip"
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("app0/eboot.bin", b"\x7fELF")
+                archive.writestr("app0/sce_sys/param.json", b'{"titleId":"TEST00001","contentVersion":"01.00"}')
+                archive.writestr("app0/sce_module/a.prx", b"\x7fELF")
+            messages = []
+            extract_game(source, report=messages.append)
+            for expected in ("TEST00001", "01.00", "ELF", "sce_module"):
+                self.assertIn(expected, "\n".join(messages))
+
+    def test_embedded_volume(self):
+        import struct
+        base = tempfile.gettempdir()
+        if os.name == "nt":
+            base = "\\\\?\\" + base
+        with tempfile.TemporaryDirectory(dir=base) as folder:
+            source = Path(folder) / "image.pkg"
+            wrapper = bytearray(0x1000)
+            wrapper[:4] = b"\x7fFIH"
+            wrapper[0x100:0x104] = b"\x7fCNT"
+            payload = image()
+            struct.pack_into("<QQ", wrapper, 0x10, len(wrapper), len(payload))
+            struct.pack_into("<Q", wrapper, 0x58, 0x100)
+            source.write_bytes(wrapper + payload)
+            output = extract_game(source)
+            self.assertEqual((output / "volume-extracted/eboot.bin").read_bytes()[:4], b"\x7fELF")
+            source.write_bytes(wrapper + payload[:-1])
+            with self.assertRaisesRegex(ValueError, "outside"):
+                extract_game(source)
+
     def test_existing_output(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "dump"
