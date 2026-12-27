@@ -13,6 +13,7 @@ It holds what stays true across sessions: what was tried, what it measured, what
 | [memory.md](memory.md) | RAM and VRAM use, the memory guard, caches, budgets and host imports |
 | [ci-and-build.md](ci-and-build.md) | Known CI failures and their fixes, build and test timing |
 | [decisions.md](decisions.md) | The owner's standing rules, and what agents must not touch |
+| [tools.md](tools.md) | The diagnosis tools for game tests, with one example each |
 
 ## The rule
 
