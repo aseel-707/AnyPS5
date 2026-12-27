@@ -29,6 +29,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <span>
@@ -1702,6 +1703,88 @@ void verifyAsyncPersistSwap() {
     require(std::ranges::equal(specializedFromMemo->spirv.Words(), expectedSpecializedWords), "async persist: swap corrupted specialized memo SPIR-V");
 
     require(ShaderDiskCache::Totals().hits == afterFlush.hits, "async persist: post-flush lookups hit disk instead of swapped in-memory entries");
+}
+
+void verifyFullQueuePersist() {
+    ShaderDiskCache::Flush();
+    SampleRequest blockerSample;
+    blockerSample.code[3] = 0x5eed0100u;
+    const auto blocker = std::make_shared<const CompiledVariant>(sampleVariant());
+    std::promise<void> writerBlocked;
+    std::promise<void> releaseWriter;
+    auto releaseFuture = releaseWriter.get_future();
+    bool released = false;
+    const auto release = [&] {
+        if (released) return;
+        released = true;
+        releaseWriter.set_value();
+    };
+    struct ReleaseGuard {
+        const std::function<void()>& fn;
+        ~ReleaseGuard() { fn(); }
+    } guard{release};
+    ShaderDiskCache::PersistAsync(blockerSample.Key(), blocker, [&](std::shared_ptr<const CompiledVariant>) {
+        writerBlocked.set_value();
+        releaseFuture.wait();
+    });
+    writerBlocked.get_future().wait();
+
+    constexpr std::size_t VariantWords = (40u << 20u) / sizeof(std::uint32_t);
+    std::mutex mappedMutex;
+    std::vector<std::shared_ptr<const CompiledVariant>> mapped;
+    std::vector<std::vector<std::byte>> keys;
+    std::vector<SharedSpirv::Weak> heapWords;
+    const auto before = ShaderDiskCache::Totals();
+    for (std::uint32_t index = 0; index < 2u; ++index) {
+        SampleRequest sample;
+        sample.code[3] = 0x5eed0200u + index;
+        auto variant = sampleVariant();
+        std::vector<std::uint32_t> words(VariantWords, (1u << 16u) | spv::OpNop);
+        std::ranges::copy(variant.artifact.spirv.Words().first(5), words.begin());
+        variant.artifact.spirv = std::move(words);
+        auto shared = std::make_shared<const CompiledVariant>(std::move(variant));
+        heapWords.push_back(shared->artifact.spirv.Weaken());
+        keys.push_back(sample.Key());
+        ShaderDiskCache::PersistAsync(keys.back(), std::move(shared), [&](std::shared_ptr<const CompiledVariant> swapped) {
+            std::lock_guard lock(mappedMutex);
+            mapped.push_back(std::move(swapped));
+        });
+    }
+    require(ShaderDiskCache::Totals().writes == before.writes + 1, "full persist queue: a variant the queue could not hold was dropped instead of written");
+    require(std::filesystem::exists(ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(keys[1])), "full persist queue: the variant written beside the queue has no cache file");
+
+    release();
+    ShaderDiskCache::Flush();
+    require(ShaderDiskCache::Totals().writes == before.writes + 2, "full persist queue: the queued variant was not written during Flush");
+    {
+        std::lock_guard lock(mappedMutex);
+        require(mapped.size() == 2u, "full persist queue: not every written variant was swapped to its mapped entry");
+        for (const auto& variant : mapped) require(variant != nullptr && variant->artifact.spirv.Mapped() && variant->artifact.spirv.size() == VariantWords, "full persist queue: a swapped variant is not the mapped cache entry");
+        mapped.clear();
+    }
+    for (const auto& weak : heapWords) require(weak.Expired(), "full persist queue: heap SPIR-V outlived its mapped swap");
+    for (const auto& key : keys) {
+        CompiledVariant loaded;
+        require(ShaderDiskCache::Load(key, loaded) && loaded.artifact.spirv.size() == VariantWords, "full persist queue: a persisted variant does not load back");
+    }
+}
+
+void verifyPreparedShaderMapped() {
+    ShaderDiskCache::Flush();
+    ComputeRequest fresh(true);
+    fresh.code = {0xbf800009u, 0xbf810000u};
+    fresh.request.shader.code = fresh.code;
+    fresh.request.shader.codeAddress = 0x79000u;
+    const auto before = ShaderDiskCache::Totals();
+    const auto handle = PrepareShader(fresh.request);
+    require(handle != nullptr && handle->artifact != nullptr && !handle->artifact->artifact.spirv.empty(), "prepared shader: cold prepare returned no SPIR-V");
+    require(ShaderDiskCache::Totals().misses == before.misses + 1, "prepared shader: the prepare did not miss the disk cache");
+    require(handle->artifact->artifact.spirv.Mapped(), "prepared shader: a cold prepared shader holds heap SPIR-V instead of its mapped cache entry");
+    require(ShaderDiskCache::Totals().writes == before.writes + 1, "prepared shader: the variant was not written before the prepare returned");
+    ShaderDiskCache::Flush();
+    require(ShaderDiskCache::Totals().writes == before.writes + 1, "prepared shader: the variant was written twice");
+    const auto again = PrepareShader(fresh.request);
+    require(again != nullptr && again->artifact == handle->artifact, "prepared shader: a second prepare did not reuse the mapped variant");
 }
 
 void verifyKeepSpecializedSwitchNeutral(const std::filesystem::path& self) {
@@ -3633,6 +3716,8 @@ int main(int argc, char** argv) {
         verifySpecializedSwitch(argv[0]);
         verifyPersist();
         verifyAsyncPersistSwap();
+        verifyFullQueuePersist();
+        verifyPreparedShaderMapped();
         verifyReleaseMapped();
         verifyMappedBytes();
         require(RunSelf(ArgumentPath(argv, 0), "--seed-image-components") == 0, "could not seed the image component cache");
