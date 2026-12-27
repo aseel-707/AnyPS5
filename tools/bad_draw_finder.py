@@ -14,6 +14,7 @@ from pathlib import Path
 
 MUTEX_NAME = r"Global\AnyPS5AgentBuild"
 MIN_COMMIT_HEAD_MIB = 1024
+MAX_SKIP_SHADERS = 256
 STAGE_NAMES = {
     0: "CS",
     1: "PS",
@@ -259,7 +260,22 @@ def discover_shaders(replay_exe, capture_dir, libs_dir, *, in_window_only=False,
     return shaders
 
 
-def discover_calls(filter_exe, capture_dir, libs_dir):
+def write_filter_plan(plan_path, drop_call_indices):
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    try:
+        from frame_capture_minimize import Minimizer
+        Minimizer.write_plan(Path(plan_path), drop_call_indices, ())
+        return
+    except ImportError:
+        pass
+    lines = ["aps5-frame-filter 1"]
+    lines.extend(f"call {int(idx)}" for idx in sorted(set(int(i) for i in drop_call_indices)))
+    Path(plan_path).write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
+def discover_calls(filter_exe, capture_dir, libs_dir, call_kinds=("submit",)):
     env = build_replay_env(libs_dir, None, None)
     proc = subprocess.run(
         [str(filter_exe), "inspect", str(capture_dir)],
@@ -273,10 +289,25 @@ def discover_calls(filter_exe, capture_dir, libs_dir):
     if proc.returncode != 0:
         raise RuntimeError(f"agc_frame_capture_filter inspect failed ({proc.returncode}): {proc.stderr.strip()}")
     desc = json.loads(proc.stdout)
+    raw_calls = desc.get("calls")
+    if not isinstance(raw_calls, list):
+        raise RuntimeError("agc_frame_capture_filter inspect output is missing calls list")
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    try:
+        from frame_capture_minimize import Minimizer
+        Minimizer.validate_entries(raw_calls, "calls")
+    except ImportError:
+        pass
+    allowed = {k.strip().lower() for k in (call_kinds or ()) if k and k.strip()}
+    include_all = not allowed or "all" in allowed
     calls = []
-    for entry in desc.get("calls") or []:
+    for entry in raw_calls:
         kind = entry.get("kind")
         if kind in ("frame-start", "end"):
+            continue
+        if not include_all and str(kind).lower() not in allowed:
             continue
         idx = int(entry["index"])
         calls.append({"id": f"call:{idx}", "index": idx, "kind": kind, "entry": entry})
@@ -284,11 +315,8 @@ def discover_calls(filter_exe, capture_dir, libs_dir):
 
 
 def materialize_filtered_capture(filter_exe, capture_dir, drop_call_indices, out_dir, libs_dir):
-    plan_path = Path(out_dir).with_suffix(".plan.json")
-    plan_path.write_text(
-        json.dumps({"drop_calls": sorted(int(i) for i in drop_call_indices), "drop_chunks": []}),
-        encoding="utf-8",
-    )
+    plan_path = Path(out_dir).with_suffix(".plan")
+    write_filter_plan(plan_path, drop_call_indices)
     env = build_replay_env(libs_dir, None, None)
     try:
         proc = subprocess.run(
@@ -355,12 +383,14 @@ def run_replay_trial(
                 proc.wait(timeout=15)
     elapsed_s = round(time.monotonic() - start_t, 2)
     frame_path = Path(frames_dir) / f"replay-{frame_index}.bmp"
+    ref_frame_path = Path(frames_dir) / f"reference-{frame_index}.bmp"
     err_tail = ""
     if err_path.is_file():
         tail_lines = [line.strip() for line in err_path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()][-3:]
         err_tail = " | ".join(tail_lines)
     return {
         "frame_path": frame_path if frame_path.is_file() else None,
+        "ref_frame_path": ref_frame_path if ref_frame_path.is_file() else None,
         "exit_code": proc.returncode,
         "seconds": elapsed_s,
         "peak_mib": peak_mib,
@@ -406,15 +436,40 @@ def is_artifact_removed(trial_value, baseline_value, *, target_value=None, drop_
     return trial_value <= baseline_value * (1.0 - drop_fraction)
 
 
-def bisect_candidates(items, evaluate_subset, *, baseline_value, target_value=None, drop_fraction=0.5, max_trials=40):
+def bisect_candidates(
+    items,
+    evaluate_subset,
+    *,
+    baseline_value,
+    target_value=None,
+    drop_fraction=0.5,
+    max_trials=40,
+    max_subset_size=None,
+):
     candidates = list(items)
     history = []
     trials = 0
     if not candidates:
         return [], history, False
+    if (target_value is not None and baseline_value <= target_value) or (
+        target_value is None and baseline_value <= 0
+    ):
+        return [], history, True
+    if max_trials <= 0:
+        return [], history, False
+    if max_subset_size is not None and max_subset_size < 1:
+        raise ValueError("max_subset_size must be >= 1")
+
+    seen_subsets = {}
+
+    def subset_key(subset):
+        return frozenset(x["id"] for x in subset)
 
     def run_subset(subset, label):
         nonlocal trials
+        key = subset_key(subset)
+        if key in seen_subsets:
+            return seen_subsets[key], None
         trials += 1
         outcome = evaluate_subset(subset, trials, label)
         value = outcome.get("metric")
@@ -423,6 +478,7 @@ def bisect_candidates(items, evaluate_subset, *, baseline_value, target_value=No
             and math.isfinite(value)
             and is_artifact_removed(value, baseline_value, target_value=target_value, drop_fraction=drop_fraction)
         )
+        seen_subsets[key] = removed
         record = {
             "trial": trials,
             "label": label,
@@ -436,16 +492,23 @@ def bisect_candidates(items, evaluate_subset, *, baseline_value, target_value=No
         history.append(record)
         return removed, record
 
+    if len(candidates) == 1:
+        removed, _ = run_subset(candidates, "single")
+        return (candidates if removed else []), history, True
+
     granularity = 2
     completed = True
     ever_removed = False
+    last_confirmed_key = None
+
     while len(candidates) > 1:
-        if trials >= max_trials:
-            completed = False
-            break
-        chunks = []
         n = len(candidates)
-        granularity = min(granularity, n)
+        min_gran = 2
+        if max_subset_size is not None and n > max_subset_size:
+            min_gran = max(2, math.ceil(n / max_subset_size))
+        granularity = min(n, max(granularity, min_gran))
+
+        chunks = []
         base_size = n // granularity
         rem = n % granularity
         start = 0
@@ -456,7 +519,8 @@ def bisect_candidates(items, evaluate_subset, *, baseline_value, target_value=No
 
         narrowed = False
         for idx, chunk in enumerate(chunks):
-            if trials >= max_trials:
+            key = subset_key(chunk)
+            if key not in seen_subsets and trials >= max_trials:
                 completed = False
                 break
             removed, _ = run_subset(chunk, f"g{granularity}-c{idx + 1}")
@@ -465,24 +529,66 @@ def bisect_candidates(items, evaluate_subset, *, baseline_value, target_value=No
                 granularity = 2
                 narrowed = True
                 ever_removed = True
+                last_confirmed_key = key
                 break
         if not completed:
             break
         if narrowed:
             continue
+
+        if granularity > 2:
+            for idx, chunk in enumerate(chunks):
+                chunk_ids = {x["id"] for x in chunk}
+                comp = [x for x in candidates if x["id"] not in chunk_ids]
+                if not comp or (max_subset_size is not None and len(comp) > max_subset_size):
+                    continue
+                comp_key = subset_key(comp)
+                if comp_key not in seen_subsets and trials >= max_trials:
+                    completed = False
+                    break
+                removed, _ = run_subset(comp, f"g{granularity}-drop{idx + 1}")
+                if removed:
+                    candidates = comp
+                    granularity = max(2, granularity - 1)
+                    narrowed = True
+                    ever_removed = True
+                    last_confirmed_key = comp_key
+                    break
+        if not completed:
+            break
+        if narrowed:
+            continue
+
         if granularity < n:
             granularity = min(n, granularity * 2)
         else:
             if not ever_removed:
-                candidates = []
+                full_key = subset_key(candidates)
+                if max_subset_size is None or n <= max_subset_size:
+                    if full_key not in seen_subsets:
+                        if trials < max_trials:
+                            removed, _ = run_subset(candidates, "full")
+                            if removed:
+                                ever_removed = True
+                                last_confirmed_key = full_key
+                        else:
+                            completed = False
+                    elif seen_subsets[full_key]:
+                        ever_removed = True
+                        last_confirmed_key = full_key
+                if not ever_removed:
+                    candidates = []
             break
 
-    if completed and len(candidates) == 1 and trials < max_trials:
-        removed, _ = run_subset(candidates, "confirm-single")
-        if not removed:
-            candidates = []
-    elif not ever_removed and len(candidates) > 1:
+    if not ever_removed:
         candidates = []
+    elif completed and len(candidates) == 1 and subset_key(candidates) != last_confirmed_key:
+        if trials < max_trials:
+            removed, _ = run_subset(candidates, "confirm-single")
+            if not removed:
+                candidates = []
+        else:
+            completed = False
     return candidates, history, completed
 
 
@@ -532,6 +638,8 @@ def build_parser():
     parser.add_argument("--shader-list", help="Optional text file of hex shader addresses to bisect instead of scanning all capture shaders")
     parser.add_argument("--in-window-only", action="store_true", help="Restrict discovered shaders to those registered inside the capture window")
     parser.add_argument("--stage", action="append", default=[], help="Filter discovered shaders by stage name or type id (e.g. VS, PS, CS)")
+    parser.add_argument("--max-skip-shaders", type=int, default=MAX_SKIP_SHADERS, help="Maximum shaders skipped per trial to match APS5_SKIP_SHADER_FILE cap (default 256)")
+    parser.add_argument("--call-kind", default="submit", help="Comma-separated capture call kinds to bisect in call mode, or 'all' (default submit)")
     parser.add_argument("--frame-index", type=int, default=0, help="Replay frame index to score (default 0 -> replay-0.bmp)")
     parser.add_argument("--replay-arg", action="append", default=[], help="Extra argument forwarded to agc_frame_replay")
     parser.add_argument("--env", action="append", default=[], help="Extra KEY=VALUE for replay environment")
@@ -555,6 +663,14 @@ def main(argv=None):
             raise ValueError("--drop-fraction must be in (0, 1]")
         if args.max_trials < 0:
             raise ValueError("--max-trials must be >= 0")
+        if args.max_skip_shaders < 1:
+            raise ValueError("--max-skip-shaders must be >= 1")
+        if args.limit_mib < 1024:
+            raise ValueError("--limit-mib must be >= 1024")
+        if args.trial_timeout < 1:
+            raise ValueError("--trial-timeout must be >= 1")
+        if args.frame_index < 0:
+            raise ValueError("--frame-index must be >= 0")
         extra_env = parse_kv_list(args.env)
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
@@ -577,6 +693,7 @@ def main(argv=None):
     temp_root = Path(args.work_dir) if args.work_dir else Path(tempfile.mkdtemp(prefix="aps5-baddraw-"))
     temp_root.mkdir(parents=True, exist_ok=True)
     created_temp = args.work_dir is None
+    call_kinds = [k.strip() for k in args.call_kind.split(",") if k.strip()]
 
     try:
         with replay_lock(args.lock_file, f"bad_draw_finder ({args.mode})", wait_minutes=args.lock_wait_minutes, enabled=not args.no_lock):
@@ -601,6 +718,10 @@ def main(argv=None):
                     file=sys.stderr,
                 )
                 return 1
+            if not ref_path and base_run.get("ref_frame_path") is not None:
+                preserved_ref = temp_root / f"baseline-reference-{args.frame_index}.bmp"
+                shutil.copy2(base_run["ref_frame_path"], preserved_ref)
+                ref_path = str(preserved_ref)
             base_val, base_row = score_frame_with_tool3(
                 args.checker_tool,
                 base_run["frame_path"],
@@ -626,7 +747,7 @@ def main(argv=None):
                             in_window_only=args.in_window_only,
                             stages=args.stage,
                         )
-                    print(f"[bisect:shader] {len(items)} candidate shaders", flush=True)
+                    print(f"[bisect:shader] {len(items)} candidate shaders (max_skip={args.max_skip_shaders})", flush=True)
 
                     def eval_shaders(subset, trial_num, label):
                         tdir = temp_root / f"shader-t{trial_num}-{label}"
@@ -672,10 +793,11 @@ def main(argv=None):
                         target_value=args.target_value,
                         drop_fraction=args.drop_fraction,
                         max_trials=args.max_trials,
+                        max_subset_size=args.max_skip_shaders,
                     )
                 else:
-                    items = discover_calls(args.filter_exe, capture_dir, args.libs_dir)
-                    print(f"[bisect:call] {len(items)} candidate calls", flush=True)
+                    items = discover_calls(args.filter_exe, capture_dir, args.libs_dir, call_kinds=call_kinds)
+                    print(f"[bisect:call] {len(items)} candidate calls (kinds={','.join(call_kinds)})", flush=True)
 
                     def eval_calls(subset, trial_num, label):
                         tdir = temp_root / f"call-t{trial_num}-{label}"
@@ -745,6 +867,9 @@ def main(argv=None):
             if args.json_out:
                 Path(args.json_out).write_text(json.dumps(all_reports, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
             return 0
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
     finally:
         if created_temp and not args.keep_trials:
             shutil.rmtree(temp_root, ignore_errors=True)
