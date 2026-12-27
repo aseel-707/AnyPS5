@@ -4,6 +4,15 @@ The main benchmark is God of War Ragnarök (`PPSA08330`) on Windows, from start 
 
 ## Open
 
+### 2026-12-27: every shadow map flush allocates and frees a 576 MiB save buffer
+- Problem: the draw committer stalls 144 to 164 ms once per flip in `GuestBuffer.UploadGpuWait`, mostly in `vkFreeMemory` in CPU samples of a build from before #344. A trace of `main` shows 6 buffer allocations and 6 frees, 3456 MiB each way, over 6 flips.
+- Cause: `StorageTexture::prepareStoredSave` makes a new host buffer as large as the whole image for each write-back that has an observer (the storage mirror of a depth plane), although a flush stores only a small part of it.
+- Fix: draft `claude/compact-write-back-saves` sizes the buffer for the stored ranges and the saved units. It is behind `APS5_COMPACT_WRITE_BACK_SAVES`, off by default. #252 changes how long the same buffer is kept, not how large it is.
+- Numbers (one run, switch turned on and off every 15 s from flip 185 to 480): mean 1687 ms per flip off, 1433 ms on. On was faster than the neighbouring off phases in 14 of 14 phases, by 252 ms on average (standard error 32 ms). A second run with 60 s phases and a screenshot every 4 flips had only 3 comparisons: 122 ms faster (standard error 53 ms).
+- Picture: 73 shots rated without knowing the switch state. Heavy corruption in 5 of 38 with it off and 5 of 34 with it on (one shot at a phase change left out). The corruption is also on plain `main`.
+- Do not change: every stored range must still reach the observer; only the buffer's layout changes.
+- Do not set `APS5_TRACE_HOST_MEMORY` in timed runs: a run with it took 5.6 to 6.1 s per flip.
+
 ### 2026-12-26: menu frames 180 to 240 take 2 to 3 s on main after the Dec 25 sync
 - Problem: on `main` (`f4c4aef40f4`) plus draft #341, frames 180 to 240 take 1.9 to 3.9 s, then settle near 1.1 to 1.2 s from frame 240.
 - Cause: the heap-mirror working set grows to about 800 MiB. Each 16 MiB slab the device refuses makes `shrinkHeapMirrorBudget()` cut `heapMirrorMemoryLimit` by 256 MiB, which brings evict and rebuild bursts and copies over 64 MiB. This code came from upstream with the Dec 25 sync (#336); Sonnet checked that commits `1743177ae4a` and `89e32920720` are on `main` and not in `1d4bc90530c` (comment 8093707739). Not caused by shader compilation: three of the runs had no shader misses.
