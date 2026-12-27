@@ -3044,7 +3044,6 @@ class NativeAuxiliaryRuntimesTests(unittest.TestCase):
             self.runtimes("plan9")
 
 
-<<<<<<< HEAD
 class ReleaseChecksumsTests(unittest.TestCase):
     def test_checksums_format_and_posix_byte_order(self):
         with tempfile.TemporaryDirectory() as directory:

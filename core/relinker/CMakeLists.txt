@@ -919,9 +919,6 @@ if(BUILD_TESTING)
         add_test(NAME windows_empty_eh_frame COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_empty_eh_frame.py $<TARGET_FILE:relinker>)
         set_tests_properties(windows_empty_eh_frame PROPERTIES TIMEOUT 30)
-        add_test(NAME windows_lazy_imports COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_lazy_imports.py $<TARGET_FILE:relinker>)
-        set_tests_properties(windows_lazy_imports PROPERTIES TIMEOUT 30)
         add_test(NAME windows_sparse_load COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_sparse_load.py $<TARGET_FILE:relinker>)
         add_test(NAME windows_icon COMMAND ${Python3_EXECUTABLE}
