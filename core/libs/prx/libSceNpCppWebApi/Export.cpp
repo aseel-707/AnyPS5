@@ -2782,27 +2782,38 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(CommonString* self
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String8copyFromERKS3_(CommonString* self, const CommonString* source) {
-    void* const previousContext = self->libContext;
-    void* const sourceContext = source->libContext;
+    const auto selfState = ReadGuestObject<CommonString>(self, __func__);
+    const auto sourceState = ReadGuestObject<CommonString>(source, __func__);
+    void* destination = GuestOffsetMutable(self, offsetof(CommonString, buffer),
+                                           sizeof(CommonStringFullPayload), __func__);
+    GuestRequireWritable(destination, sizeof(CommonStringFullPayload), __func__);
+    void* const previousContext = selfState.libContext;
+    void* const sourceContext = sourceState.libContext;
     LibContextArenaReferences references;
-    references.TryHold(sourceContext, source->buffer);
+    references.TryHold(sourceContext, sourceState.buffer);
     void* const allocationContext = previousContext != nullptr ? previousContext : sourceContext;
-    if (source->bufferSize == 0) {
-        ResetString(self);
-        self->libContext = allocationContext;
+    if (sourceState.bufferSize == 0) {
+        char* const oldBuffer = selfState.buffer;
+        const CommonStringFullPayload payload{nullptr, 0, allocationContext};
+        GuestCopyOutChecked(destination, &payload, sizeof(payload), __func__);
+        DeallocateContextOrHost(previousContext, oldBuffer);
         return 0;
     }
-    if (source->buffer == nullptr) return StringInvalidArgument;
+    if (sourceState.buffer == nullptr) return StringInvalidArgument;
+    if (sourceState.bufferSize > SIZE_MAX) return StringOutOfMemory;
+    const auto copySize = static_cast<std::size_t>(sourceState.bufferSize);
+    GuestRequireReadable(sourceState.buffer, copySize, __func__);
     LibContextOperation operation;
-    char* buffer = static_cast<char*>(LibContextAllocatePinned(allocationContext, source->bufferSize, operation));
+    char* buffer = static_cast<char*>(LibContextAllocatePinned(allocationContext, copySize, operation));
     references.DropDuplicate(operation.state);
     if (buffer == nullptr) return StringOutOfMemory;
+    auto rollback = MakeRollback([allocationContext, buffer] { LibContextDeallocate(allocationContext, buffer); });
     if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
-    std::memcpy(buffer, source->buffer, source->bufferSize);
-    LibContextDeallocate(previousContext, self->buffer);
-    self->buffer = buffer;
-    self->bufferSize = source->bufferSize;
-    self->libContext = allocationContext;
+    GuestCopyInChecked(buffer, sourceState.buffer, copySize, __func__);
+    char* const oldBuffer = selfState.buffer;
+    const CommonStringFullPayload payload{buffer, sourceState.bufferSize, allocationContext};
+    CommitGuestPayload(self, offsetof(CommonString, buffer), payload, rollback, __func__);
+    LibContextDeallocate(previousContext, oldBuffer);
     return 0;
 }
 
@@ -2836,24 +2847,29 @@ void APS5_VABI _ZN3sce2Np9CppWebApi6Common6String10setContextEPNS2_10LibContextE
         WriteGuestField(self, offsetof(CommonString, libContext), libContext, __func__);
         return;
     }
-    void* const sourceContext = self->libContext;
+    void* const previousContext = state.libContext;
+    char* const oldBuffer = state.buffer;
     LibContextArenaReferences references;
-    references.TryHold(sourceContext, self->buffer);
-    if (self->bufferSize == 0) {
-        LibContextDeallocate(self->libContext, self->buffer);
-        self->buffer = nullptr;
-        self->libContext = libContext;
+    references.TryHold(previousContext, oldBuffer);
+    if (state.bufferSize == 0) {
+        const CommonStringFullPayload payload{nullptr, 0, libContext};
+        GuestCopyOutChecked(destination, &payload, sizeof(payload), __func__);
+        LibContextDeallocate(previousContext, oldBuffer);
         return;
     }
+    if (state.bufferSize > SIZE_MAX) throw std::bad_alloc();
+    const auto copySize = static_cast<std::size_t>(state.bufferSize);
+    GuestRequireReadable(oldBuffer, copySize, __func__);
     LibContextOperation operation;
-    char* migrated = static_cast<char*>(LibContextAllocatePinned(libContext, self->bufferSize, operation));
+    char* migrated = static_cast<char*>(LibContextAllocatePinned(libContext, copySize, operation));
     references.DropDuplicate(operation.state);
     if (migrated == nullptr) throw std::bad_alloc();
+    auto rollback = MakeRollback([libContext, migrated] { LibContextDeallocate(libContext, migrated); });
     if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
-    std::memcpy(migrated, self->buffer, self->bufferSize);
-    LibContextDeallocate(self->libContext, self->buffer);
-    self->buffer = migrated;
-    self->libContext = libContext;
+    GuestCopyInChecked(migrated, oldBuffer, copySize, __func__);
+    const CommonStringFullPayload payload{migrated, state.bufferSize, libContext};
+    CommitGuestPayload(self, offsetof(CommonString, buffer), payload, rollback, __func__);
+    LibContextDeallocate(previousContext, oldBuffer);
 }
 
 std::int32_t APS5_VABI _ZN3sce2Np9CppWebApi6Common6String21intrusive_ptr_add_refEPS3_(CommonString* self) {
@@ -2878,14 +2894,16 @@ void* APS5_VABI _ZN3sce2Np9CppWebApi6Common8IteratorINS2_12IntrusivePtrINS1_12Le
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(uint64_t* context) {
     if (context == nullptr) return LibContextNotInitialized;
+    GuestRequireWritable(context, sizeof(*context), __func__);
     ArenaVectorContents contents;
     {
         std::lock_guard<std::mutex> lock(g_libContextGuard);
         LibContextState* state = FindLibContextLocked(context);
         if (state == nullptr || state->terminated) return LibContextNotInitialized;
+        const std::uint64_t zero = 0;
+        WriteGuestObject(context, zero, __func__);
         state->terminated = true;
         state->released = true;
-        *context = 0;
         if (state->operations == 0) DestroyLibContextLocked(state, &contents);
     }
     ReleaseArenaVectorContents(contents);
@@ -3905,17 +3923,35 @@ static int AppendString(CommonString* self, const char* text, const std::size_t 
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendEPKc(CommonString* self, const char* text) {
     if (text == nullptr) return StringInvalidArgument;
-    if (*text == '\0') return 0;
+    static_cast<void>(ReadGuestObject<CommonString>(self, __func__));
+    GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonString, buffer),
+                                            sizeof(CommonStringFullPayload), __func__),
+                         sizeof(CommonStringFullPayload), __func__);
+    std::string suffix{};
+    bool outOfMemory = false;
+    if (!CopyGuestCString(text, suffix, __func__, &outOfMemory)) {
+        return outOfMemory ? StringOutOfMemory : StringInvalidArgument;
+    }
+    if (suffix.empty()) return 0;
     LibContextArenaReferences references;
-    return AppendString(self, text, std::strlen(text), references);
+    return AppendString(self, suffix.c_str(), suffix.size(), references);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String6appendERKS3_(CommonString* self, const CommonString* source) {
+    static_cast<void>(ReadGuestObject<CommonString>(self, __func__));
+    const auto src = ReadGuestObject<CommonString>(source, __func__);
+    GuestRequireWritable(GuestOffsetMutable(self, offsetof(CommonString, buffer),
+                                            sizeof(CommonStringFullPayload), __func__),
+                         sizeof(CommonStringFullPayload), __func__);
     LibContextArenaReferences references;
-    references.TryHold(source->libContext, source->buffer);
-    const char* text = source->buffer != nullptr ? source->buffer : "";
-    if (*text == '\0') return 0;
-    return AppendString(self, text, std::strlen(text), references);
+    references.TryHold(src.libContext, src.buffer);
+    std::string suffix{};
+    bool outOfMemory = false;
+    if (!ReadStoredGuestString(src, suffix, __func__, &outOfMemory)) {
+        return outOfMemory ? StringOutOfMemory : StringInvalidArgument;
+    }
+    if (suffix.empty()) return 0;
+    return AppendString(self, suffix.c_str(), suffix.size(), references);
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V132RequestCreatePlayerSessionPlayerEEEE8pushBackERKS8_(IntrusivePtr* self, const void* element) {
