@@ -62,6 +62,8 @@ struct AudioOut2CapturedPort {
     const void* data = nullptr;
     std::vector<std::byte> pcm;
     std::array<float, AUDIO_OUT2_PORT_CHANNELS_MAX> volume{};
+    bool positioned = false;
+    std::array<float, 3> position{};
 };
 
 using AudioOut2Grain = std::vector<AudioOut2CapturedPort>;
@@ -90,6 +92,8 @@ struct AudioOut2Port {
     std::vector<std::byte> repeatedPcm;
     bool repeatedReused = false;
     float volume[AUDIO_OUT2_PORT_CHANNELS_MAX] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    bool positioned = false;
+    std::array<float, 3> position{};
     std::uint64_t dataSets = 0;
     std::uint64_t attributeTraces = 0;
     AudioOut2PortParam params{};

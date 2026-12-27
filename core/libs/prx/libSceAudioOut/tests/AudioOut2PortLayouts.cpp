@@ -2,6 +2,7 @@
 #include "prx/libSceAudioOut/src/AudioOut2PadMix.hpp"
 #include "SceTypes.hpp"
 
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
@@ -44,6 +45,8 @@ constexpr std::uint16_t portTypePadSpeaker = 0x3;
 constexpr std::uint16_t portTypePadVibration = 0x6;
 constexpr std::uint32_t attributeData = 0;
 constexpr std::uint32_t attributeVolume = 1;
+constexpr std::uint32_t attributePosition = 3;
+constexpr std::uint16_t portTypeObject = 0x100;
 constexpr std::uint32_t formatFloat = 0;
 constexpr std::uint32_t formatS16 = 1;
 constexpr std::uint32_t silentGrains = 32;
@@ -393,6 +396,69 @@ void TestMeasuredMainPortFormats() {
     Require(sceAudioOut2ContextDestroy(context) == 0);
 }
 
+void SetPosition(AudioOut2PortHandle port, const std::array<float, 3>& position, std::size_t size = sizeof(float) * 3) {
+    const AudioOut2Attribute attribute{attributePosition, 0, position.data(), size};
+    Require(sceAudioOut2PortSetAttributes(port, &attribute, 1) == 0);
+}
+
+std::vector<float> PlayPositioned(std::uint16_t type, std::uint32_t format, const void* data, const std::vector<std::array<float, 3>>& positions, std::size_t size = sizeof(float) * 3) {
+    const auto path = std::filesystem::temp_directory_path() / ("anyps5_audio_out2_object_position-" + std::to_string(std::random_device{}()) + ".raw");
+    std::filesystem::remove(path);
+    SetEnvironment("SDL_DISKAUDIOFILE", path.string());
+    const auto context = CreateContext();
+    AudioOut2PortHandle port = 0;
+    Require(CreatePort(context, format, &port, type) == 0);
+    for (const auto& position : positions) SetPosition(port, position, size);
+    SetData(port, data);
+    Require(sceAudioOut2ContextPush(context, 1) == 0);
+    SetData(port, nullptr);
+    for (std::uint32_t push = 0; push < silentGrains; push++) Require(sceAudioOut2ContextPush(context, 1) == 0);
+    Require(sceAudioOut2PortDestroy(port) == 0);
+    Require(sceAudioOut2ContextDestroy(context) == 0);
+    std::ifstream file(path, std::ios::binary);
+    const std::vector<char> bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    file.close();
+    std::filesystem::remove(path);
+    Require(bytes.size() % sizeof(float) == 0);
+    const auto* samples = reinterpret_cast<const float*>(bytes.data());
+    std::size_t first = 0;
+    std::size_t last = bytes.size() / sizeof(float);
+    while (first < last && samples[first] == 0.0f) first++;
+    while (last > first && samples[last - 1] == 0.0f) last--;
+    if (first % 2 != 0) first--;
+    if (last % 2 != 0) last++;
+    return {samples + first, samples + last};
+}
+
+template<typename TSample>
+void RequirePanned(const std::vector<float>& played, const std::vector<TSample>& data, float scale, float left, float right) {
+    Require(played.size() == static_cast<std::size_t>(grain) * 2);
+    for (std::uint32_t frame = 0; frame < grain; frame++) {
+        const float sample = static_cast<float>(data[frame]) * scale;
+        Require(std::fabs(played[frame * 2] - sample * left * masterGain) <= tolerance);
+        Require(std::fabs(played[frame * 2 + 1] - sample * right * masterGain) <= tolerance);
+    }
+}
+
+void TestObjectPosition() {
+    const auto data = FloatGrain(1);
+    const auto s16 = S16Grain(1);
+    const auto mono1 = Format(1, formatFloat);
+    RequirePanned(PlayPositioned(portTypeObject, mono1, data.data(), {}), data, 1.0f, 1.0f, 1.0f);
+    RequirePanned(PlayPositioned(portTypeObject, mono1, data.data(), {{1.0f, 0.0f, 0.0f}}), data, 1.0f, 0.0f, 1.0f);
+    RequirePanned(PlayPositioned(portTypeObject, mono1, data.data(), {{-2.0f, 0.0f, 0.0f}}), data, 1.0f, 1.0f, 0.0f);
+    RequirePanned(PlayPositioned(portTypeObject, mono1, data.data(), {{0.0f, 0.0f, 5.0f}}), data, 1.0f, 1.0f, 1.0f);
+    RequirePanned(PlayPositioned(portTypeObject, mono1, data.data(), {{0.0f, 3.0f, 0.0f}}), data, 1.0f, 1.0f, 1.0f);
+    RequirePanned(PlayPositioned(portTypeObject, mono1, data.data(), {{0.6f, 7.0f, -0.8f}}), data, 1.0f, 0.4f, 1.0f);
+    RequirePanned(PlayPositioned(portTypeObject, mono1, data.data(), {{-0.6f, 0.0f, 0.8f}}), data, 1.0f, 1.0f, 0.4f);
+    RequirePanned(PlayPositioned(portTypeObject, Format(1, formatS16), s16.data(), {{1.0f, 0.0f, 0.0f}}), s16, 1.0f / 32768.0f, 0.0f, 1.0f);
+    const float infinity = std::numeric_limits<float>::infinity();
+    RequirePanned(PlayPositioned(portTypeObject, mono1, data.data(), {{1.0f, 0.0f, 0.0f}, {infinity, 0.0f, 0.0f}}), data, 1.0f, 0.0f, 1.0f);
+    RequirePanned(PlayPositioned(portTypeObject, mono1, data.data(), {{1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}}), data, 1.0f, 1.0f, 0.0f);
+    RequirePanned(PlayPositioned(portTypeObject, mono1, data.data(), {{1.0f, 0.0f, 0.0f}}, sizeof(float) * 2), data, 1.0f, 1.0f, 1.0f);
+    RequirePanned(PlayPositioned(portTypeMain, mono1, data.data(), {{1.0f, 0.0f, 0.0f}}), data, 1.0f, 1.0f, 1.0f);
+}
+
 }
 
 int main() {
@@ -421,5 +487,6 @@ int main() {
     TestPadSpeakerFallbackMute();
     TestPadSpeakerFallbackInvalidStopsTheTitle();
     TestMeasuredMainPortFormats();
+    TestObjectPosition();
     return 0;
 }

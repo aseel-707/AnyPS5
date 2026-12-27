@@ -1,6 +1,7 @@
 #include "prx/libSceAudioOut/include/AudioOut2.hpp"
 #include "prx/libSceAudioOut/include/InventoryExports.hpp"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -31,6 +32,8 @@ static constexpr std::uint64_t ATTRIBUTE_TRACE_EVERY = 2000;
 // 8 and 9 (a u32, a u32 and a byte on object and voice ports) are not understood and ignored.
 static constexpr std::uint32_t ATTRIBUTE_DATA = 0;
 static constexpr std::uint32_t ATTRIBUTE_VOLUME = 1;
+static constexpr std::uint32_t ATTRIBUTE_POSITION = 3;
+static constexpr std::uint16_t PORT_TYPE_OBJECT = 0x100;
 static constexpr std::size_t QUEUED_DATA_MAX = 16;
 
 static constexpr std::uint32_t FORMAT_CHANNELS_SHIFT = 8;
@@ -161,6 +164,32 @@ static void AccumulatePortTyped(const AudioOut2Port& port, const void* data, flo
     }
 }
 
+template <bool IsInt16>
+static void AccumulateObjectPortTyped(const void* data, float* out, std::uint32_t frames, float volume, float leftGain, float rightGain) {
+    for (std::uint32_t frame = 0; frame < frames; frame++) {
+        const float sample = ReadSample<IsInt16>(data, frame) * volume;
+        if (!std::isfinite(sample)) continue;
+        out[frame * AUDIO_OUT2_OUTPUT_CHANNELS] += sample * leftGain;
+        out[frame * AUDIO_OUT2_OUTPUT_CHANNELS + 1] += sample * rightGain;
+    }
+}
+
+static float ObjectPan(const std::array<float, 3>& position) {
+    const double x = position[0];
+    const double z = position[2];
+    const double horizontal = std::sqrt(x * x + z * z);
+    if (!(horizontal > 1e-6) || !std::isfinite(horizontal)) return 0.0f;
+    return static_cast<float>(std::clamp(x / horizontal, -1.0, 1.0));
+}
+
+static void AccumulateObjectPort(const AudioOut2Port& port, const void* data, float* out, std::uint32_t frames, float volume, const std::array<float, 3>& position) {
+    const float pan = ObjectPan(position);
+    const float leftGain = pan <= 0.0f ? 1.0f : 1.0f - pan;
+    const float rightGain = pan >= 0.0f ? 1.0f : 1.0f + pan;
+    if (port.int16) AccumulateObjectPortTyped<true>(data, out, frames, volume, leftGain, rightGain);
+    else AccumulateObjectPortTyped<false>(data, out, frames, volume, leftGain, rightGain);
+}
+
 static void AccumulatePort(const AudioOut2Port& port, const void* data, float* out, std::uint32_t frames, const float* volume, float gain) {
     if (gain == 0.0f) return;
     if (port.int16) AccumulatePortTyped<true>(port, data, out, frames, volume, gain);
@@ -198,6 +227,8 @@ AudioOut2Grain AudioOut2CaptureGrain(const AudioOut2Context& context, bool snaps
         }
         if (data != nullptr) {
             AudioOut2CapturedPort captured{index, port.generation, data};
+            captured.positioned = port.positioned;
+            captured.position = port.position;
             if (setPcm != nullptr) {
                 captured.pcm = *setPcm;
                 std::copy_n(port.volume, port.channels, captured.volume.begin());
@@ -228,7 +259,8 @@ std::uint32_t AudioOut2MixPorts(const AudioOut2Context& context, const AudioOut2
         }
         const auto route = AudioOut2RouteForPort(port.type, port.channels);
         const float* volume = captured.pcm.empty() ? port.volume : captured.volume.data();
-        if (route == AudioOut2Route::Main) AccumulatePort(port, data, out, frames, volume, 1.0f);
+        if (route == AudioOut2Route::Main && captured.positioned && port.type == PORT_TYPE_OBJECT && port.channels == 1) AccumulateObjectPort(port, data, out, frames, volume[0], captured.position);
+        else if (route == AudioOut2Route::Main) AccumulatePort(port, data, out, frames, volume, 1.0f);
         else if (context.padDevice == 0 && route == AudioOut2Route::PadSpeaker) AccumulatePort(port, data, out, frames, volume, context.padSpeakerFallbackGain);
         else if (padOut != nullptr) AccumulatePadPort(port, data, route, padOut, frames, volume);
         mixed++;
@@ -429,6 +461,16 @@ int APS5_VABI sceAudioOut2PortSetAttributes(AudioOut2PortHandle port, const Audi
             }
             std::memcpy(entry->volume, nextVolume, attribute.value_size);
             verdict = "volume";
+        } else if (attribute.attribute_id == ATTRIBUTE_POSITION && entry->type == PORT_TYPE_OBJECT && entry->channels == 1 && attribute.value_size == sizeof(entry->position)) {
+            std::array<float, 3> nextPosition{};
+            if (!ReadGuestPortBytes(nextPosition.data(), attribute.value, sizeof(nextPosition))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+            if (std::all_of(nextPosition.begin(), nextPosition.end(), [](float value) { return std::isfinite(value); })) {
+                entry->position = nextPosition;
+                entry->positioned = true;
+                verdict = "object position";
+            } else {
+                verdict = "non-finite object position (ignored)";
+            }
         }
         const auto traces = entry->attributeTraces++;
         if (traces < ATTRIBUTE_TRACE_FULL || traces % ATTRIBUTE_TRACE_EVERY == 0) TraceAttribute(port, *entry, attribute, verdict);
