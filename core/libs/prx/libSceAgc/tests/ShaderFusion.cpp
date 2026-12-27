@@ -4,6 +4,7 @@
 #include "prx/libc/include/Shutdown.hpp"
 #include "Recompiler.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -398,8 +399,8 @@ void expectFuseRejected(Shader* output, const Shader* front, const Shader* back,
     Shader outputBefore{};
     std::memcpy(&outputBefore, output, sizeof(Shader));
     expectFailure([&] { sceAgcFuseShaderHalves_0200(output, front, back, scratch); });
-    check(std::memcmp(&outputBefore, output, sizeof(Shader)) == 0, message);
-    check(scratchBytes == 0 || std::memcmp(scratchBefore.data(), scratch, scratchBytes) == 0, message);
+    if (std::memcmp(&outputBefore, output, sizeof(Shader)) != 0) throw std::runtime_error(std::string(message) + ": output Shader changed");
+    if (scratchBytes != 0 && std::memcmp(scratchBefore.data(), scratch, scratchBytes) != 0) throw std::runtime_error(std::string(message) + ": register scratch changed");
 }
 
 void testFuseUnusableGuestPointers() {
@@ -415,13 +416,13 @@ void testFuseUnusableGuestPointers() {
     const std::vector<std::uint8_t> scratchBefore(scratch, scratch + size.m_size);
     Shader output{};
     const auto unreadableHalf = static_cast<const Shader*>(unmapped);
-    expectFuseRejected(&output, unreadableHalf, &halves.back, scratch, scratchBefore, size.m_size, "a fusion with an unreadable front half wrote its output");
-    expectFuseRejected(&output, &halves.front, unreadableHalf, scratch, scratchBefore, size.m_size, "a fusion with an unreadable back half wrote its output");
-    expectFuseRejected(static_cast<Shader*>(readOnly), &halves.front, &halves.back, scratch, scratchBefore, size.m_size, "a fusion into a read-only shader wrote the fused registers");
-    expectFuseRejected(&output, &halves.front, &halves.back, readOnly, scratchBefore, 0, "a fusion into read-only register memory wrote the shader");
+    expectFuseRejected(&output, unreadableHalf, &halves.back, scratch, scratchBefore, size.m_size, "unreadable front half");
+    expectFuseRejected(&output, &halves.front, unreadableHalf, scratch, scratchBefore, size.m_size, "unreadable back half");
+    expectFuseRejected(static_cast<Shader*>(readOnly), &halves.front, &halves.back, scratch, scratchBefore, size.m_size, "read-only shader");
+    expectFuseRejected(&output, &halves.front, &halves.back, readOnly, scratchBefore, 0, "read-only register memory");
     auto* edge = static_cast<std::uint8_t*>(split) + GuardPageSize - sizeof(ShaderRegister);
     std::vector<std::uint8_t> splitBefore(static_cast<std::uint8_t*>(split), static_cast<std::uint8_t*>(split) + GuardPageSize);
-    expectFuseRejected(&output, &halves.front, &halves.back, edge, scratchBefore, 0, "a fusion into register memory that crosses into a read-only page wrote the shader");
+    expectFuseRejected(&output, &halves.front, &halves.back, edge, scratchBefore, 0, "register memory crossing into a read-only page");
     check(std::memcmp(split, splitBefore.data(), GuardPageSize) == 0, "a fusion wrote part of register memory that crosses into a read-only page");
     freeSplitPages(split);
     freeGuardPage(unmapped);
@@ -622,12 +623,13 @@ void testHullHalves() {
     void* unmapped = allocateGuardPage(false);
     check(readOnly != nullptr && unmapped != nullptr, "the guard pages could not be allocated");
     const auto unreadableHalf = static_cast<const Shader*>(unmapped);
+    std::fill(scratch.begin(), scratch.end(), ShaderRegister{0xcdcdcdcdu, 0xcdcdcdcdu});
     const std::vector<std::uint8_t> scratchBefore(reinterpret_cast<const std::uint8_t*>(scratch.data()), reinterpret_cast<const std::uint8_t*>(scratch.data()) + scratch.size() * sizeof(ShaderRegister));
     const std::size_t scratchBytes = scratchBefore.size();
-    expectFuseRejected(&refused, unreadableHalf, &back, scratch.data(), scratchBefore, scratchBytes, "a hull fusion with an unreadable front half wrote its output");
-    expectFuseRejected(&refused, &front, unreadableHalf, scratch.data(), scratchBefore, scratchBytes, "a hull fusion with an unreadable back half wrote its output");
-    expectFuseRejected(static_cast<Shader*>(readOnly), &front, &back, scratch.data(), scratchBefore, scratchBytes, "a hull fusion into a read-only shader wrote the fused registers");
-    expectFuseRejected(&refused, &front, &back, readOnly, scratchBefore, 0, "a hull fusion into read-only register memory wrote the shader");
+    expectFuseRejected(&refused, unreadableHalf, &back, scratch.data(), scratchBefore, scratchBytes, "hull: unreadable front half");
+    expectFuseRejected(&refused, &front, unreadableHalf, scratch.data(), scratchBefore, scratchBytes, "hull: unreadable back half");
+    expectFuseRejected(static_cast<Shader*>(readOnly), &front, &back, scratch.data(), scratchBefore, scratchBytes, "hull: read-only shader");
+    expectFuseRejected(&refused, &front, &back, readOnly, scratchBefore, 0, "hull: read-only register memory");
     freeGuardPage(unmapped);
     freeGuardPage(readOnly);
 }
@@ -664,8 +666,15 @@ void testUnversionedFusion() {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--check-outputs") == 0) {
+            testFuseUnusableGuestPointers();
+            testHullHalves();
+            LibcRunShutdown_nid_postfix();
+            std::puts("AGC shader fusion output tests passed");
+            return 0;
+        }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         testFusion(0);
