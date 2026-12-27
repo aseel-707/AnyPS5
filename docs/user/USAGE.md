@@ -498,6 +498,8 @@ Set `APS5_NO_PAD_INPUT` to any value, an empty one included, to make the window 
 
 On Windows, AnyPS5 disables SDL's DirectInput controller backend by default. Set `SDL_DIRECTINPUT_ENABLED=1` to enable it for controllers that need DirectInput. Windows Gaming Input is enabled by default. Set `APS5_NO_WGI` to any value to disable it when the video output driver starts. An explicit `SDL_JOYSTICK_WGI` setting takes precedence, so `SDL_JOYSTICK_WGI=1` keeps it enabled.
 
+A DualShock 4 connected over Bluetooth starts in a basic report mode without vibration, light bar, touchpad positions or motion. AnyPS5 switches it to its extended reports, as it does for a DualSense, so the app gets all of them. Until the controller is switched off and on again, programs that read it through DirectInput without SDL may stop seeing its input. Set `SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=0` to keep a Bluetooth DualShock 4 in its basic mode. A DualShock 4 on USB is not affected.
+
 ### Host microphone selection
 
 By default, `libSceAudioIn` captures from SDL's default host input device. Set `ANYPS5_AUDIO_IN_DEVICE` to an exact capture-device name reported by SDL to select another microphone. An unset or empty value, or `default`, keeps SDL's default. If the selected name is missing, appears more than once, or cannot be opened, the app's AudioIn open call returns the invalid-device error `0x8026010F`; AnyPS5 does not silently switch to another microphone. SDL2 identifies capture devices by name, so duplicate names cannot be selected individually. The setting is read each time the app opens an AudioIn port.
