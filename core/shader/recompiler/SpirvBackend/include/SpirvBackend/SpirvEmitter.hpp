@@ -55,6 +55,7 @@ struct SpirvTargetOptions {
     bool ldsLockFences = false;
     bool deviceAtomicWorkgroupMemoryBarriers = false;
     bool meshWindowBuffer = false;
+    bool meshZeroPositionClip = false;
     bool float16WidenNans = false;
     bool float16NarrowNans = false;
     bool meshInlineFunctions = false;
