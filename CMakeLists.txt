@@ -484,6 +484,18 @@ if(BUILD_TESTING)
         add_test(NAME shader_stutter COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_shader_stutter.py)
         set_tests_properties(shader_stutter PROPERTIES TIMEOUT 30)
+        add_test(NAME game_test_evidence COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_game_test_evidence.py)
+        set_tests_properties(game_test_evidence PROPERTIES TIMEOUT 30)
+        add_test(NAME crash_explainer COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_crash_explainer.py)
+        set_tests_properties(crash_explainer PROPERTIES TIMEOUT 30)
+        add_test(NAME trace_health COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_trace_health.py)
+        set_tests_properties(trace_health PROPERTIES TIMEOUT 30)
+        add_test(NAME diag_bundle COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_diag_bundle.py)
+        set_tests_properties(diag_bundle PROPERTIES TIMEOUT 30)
         add_test(NAME sync_dependencies COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_sync_dependencies.py)
         set_tests_properties(sync_dependencies PROPERTIES TIMEOUT 30)
