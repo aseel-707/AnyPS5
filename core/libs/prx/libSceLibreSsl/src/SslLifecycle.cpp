@@ -349,6 +349,19 @@ void FreeExtraCertsStack(LibreSslStack* stack, const char* what) {
     FreeStackShell(stack);
 }
 
+std::atomic<LibreSslReleaseExtraCertificate> extraCertificateRelease{nullptr};
+
+void FreeExtraCertificates(LibreSslStack* stack) {
+    const auto release = extraCertificateRelease.load(std::memory_order_acquire);
+    if (!stack || !stack->data || !release) {
+        FreeExtraCertsStack(stack, "SSL_CTX_free: extra certificates");
+        return;
+    }
+    for (int index = 0; index < stack->num; ++index)
+        if (stack->data[index]) release(stack->data[index]);
+    FreeStackShell(stack);
+}
+
 bool InheritVerifyParam(LibreSslX509VerifyParam& destination, const LibreSslX509VerifyParam* source) {
     if (!source) return true;
     const std::uint64_t inherited = destination.inheritanceFlags | source->inheritanceFlags;
@@ -632,6 +645,10 @@ void* LibreSslNewContext_nid_no_patch(const void* source) {
 
 LibreSslCtx* APS5_VABI SSL_CTX_new_nid_postfix(const LibreSslMethod* method) {
     return static_cast<LibreSslCtx*>(LibreSslNewContext_nid_no_patch(method));
+}
+
+void LibreSslSetExtraCertificateRelease_nid_no_patch(LibreSslReleaseExtraCertificate release) {
+    extraCertificateRelease.store(release, std::memory_order_release);
 }
 
 void APS5_VABI SSL_CTX_free_nid_postfix(LibreSslCtx* ctx) {
