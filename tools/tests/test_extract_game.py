@@ -299,6 +299,102 @@ class ExtractionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "outside"):
                 extract_game(source)
 
+    def test_tar_integrity(self):
+        import tarfile
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "game.tar.gz"
+            with tarfile.open(source, "w:gz") as archive:
+                entry = tarfile.TarInfo("eboot.bin")
+                entry.size = 4
+                archive.addfile(entry, io.BytesIO(b"boot"))
+            source.write_bytes(source.read_bytes()[:-4])
+            with self.assertRaises((ValueError, OSError, EOFError, tarfile.TarError)):
+                extract_game(source)
+            self.assertEqual(list(source.parent.iterdir()), [source])
+
+    def test_bad_crc(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "game.zip"
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("eboot.bin", b"uniquePayload")
+            source.write_bytes(source.read_bytes().replace(b"uniquePayload", b"brokenPayload"))
+            with self.assertRaises(zipfile.BadZipFile):
+                extract_game(source)
+            self.assertEqual(list(source.parent.iterdir()), [source])
+
+    def test_multiformat(self):
+        import tarfile
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "dump.zip"
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode="w:gz") as archive:
+                entry = tarfile.TarInfo("app0/eboot.bin")
+                entry.size = 4
+                archive.addfile(entry, io.BytesIO(b"boot"))
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("title.bin", data.getvalue())
+            output = extract_game(source)
+            self.assertEqual((output / "title-extracted/app0/eboot.bin").read_bytes(), b"boot")
+
+    def test_volume_image(self):
+        import struct
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "game.img"
+            boot = bytearray(512)
+            boot[:11] = b"\xeb\x58\x90MSDOS5.0"
+            struct.pack_into("<HBHBHHBHHH", boot, 11, 512, 1, 32, 2, 0, 0, 248, 0, 63, 255)
+            struct.pack_into("<IIIHHIHH", boot, 28, 0, 66600, 512, 0, 0, 2, 1, 6)
+            boot[64:67] = b"\x80\0\x29"
+            boot[71:90] = b"NO NAME    FAT32   "
+            boot[510:] = b"\x55\xaa"
+            with source.open("wb") as stream:
+                stream.write(boot)
+                for sector in (32, 544):
+                    stream.seek(sector * 512)
+                    stream.write(struct.pack("<IIII", 0x0ffffff8, 0xffffffff, 0x0fffffff, 0x0fffffff))
+                stream.seek(1056 * 512)
+                stream.write(struct.pack("<11sB14xHI", b"EBOOT   BIN", 32, 3, 4))
+                stream.seek(1057 * 512)
+                stream.write(b"boot")
+                stream.truncate(66600 * 512)
+            output = extract_game(source)
+            self.assertEqual((output / "EBOOT.BIN").read_bytes(), b"boot")
+
+    def test_missing_volume(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "backup.zip"
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("backup.002", b"second")
+            with self.assertRaisesRegex(ValueError, "001"):
+                extract_game(source)
+            self.assertEqual(list(source.parent.iterdir()), [source])
+
+    def test_multipart_rar(self):
+        from extract_game import first_part
+        with tempfile.TemporaryDirectory() as folder:
+            first = Path(folder) / "Title.part01.rar"
+            second = Path(folder) / "Title.part02.rar"
+            second.write_bytes(b"part")
+            with self.assertRaisesRegex(ValueError, "Missing first"):
+                first_part(second)
+            first.write_bytes(b"part")
+            self.assertEqual(first_part(second), first)
+
+    def test_7zip_corruption(self):
+        import subprocess
+        from extract_game import find_7zip
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            payload = root / "eboot.bin"
+            payload.write_bytes(b"test data")
+            source = root / "game.7z"
+            subprocess.run([find_7zip(), "a", "-mx=0", str(source), payload.name], cwd=root,
+                           stdout=subprocess.DEVNULL, check=True)
+            source.write_bytes(source.read_bytes().replace(b"test data", b"wrongdata"))
+            with self.assertRaises(ValueError):
+                extract_game(source)
+            self.assertFalse((root / "game-extracted").exists())
+
     def test_existing_output(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "dump"

@@ -6,14 +6,25 @@ Keep game images, captures, logs and the JSONL log on the PC. Never commit them.
 
 ## Extract game files without mounting an image
 
-For [#361](https://github.com/aseel-707/AnyPS5/issues/361), install Python 3.9+ with the python command on PATH. On Windows, drag a trusted raw exFAT volume or unencrypted ZIP onto tools/extract_game.cmd. The tool creates a sibling folder ending in -extracted and adds a number if needed. To see progress and the folders containing eboot.bin, run it in a terminal.
+For [#361](https://github.com/aseel-707/AnyPS5/issues/361), use Python 3.9+ with python on PATH. On Windows, drop one trusted file onto tools/extract_game.cmd. Keep every part in the same folder. The tool creates a sibling folder ending in -extracted and adds a number if needed. Run in a terminal to see the game folders, ELF signature, module folders, title ID and content version when available.
 
 ~~~powershell
-python tools/extract_game.py "D:\Games\backup.zip"
+python tools/extract_game.py "D:\Games\backup.7z.001"
 python tools/extract_game.py "D:\Games\title.exfat" "D:\Games\title-files"
+python tools/extract_game.py "D:\Games\title.part01.rar" --single-layer
 ~~~
 
-The tool expands nested ZIP and raw exFAT game images alongside the original containers. A folder containing eboot.bin marks a game root. Archives inside that tree stay intact for the game. Allow space for the containers and their unpacked contents. Use --single-layer to disable nested extraction. An explicit destination must be new and its parent must exist. A failed extraction removes the new output tree. The tool does not decrypt, convert or launch files. Finding eboot.bin does not verify that a dump is complete.
+| Input | Handling |
+|---|---|
+| Raw exFAT, ZIP, TAR, GZ, BZ2, XZ | Python and the existing exFAT reader. Raw volumes must begin at byte zero. |
+| Numbered files such as .001 and .002 | Select any part. The tool joins contiguous parts in a temporary folder and checks the resulting format. Gaps are errors. A missing final part may only be detectable by the inner format. |
+| 7Z, RAR including partNN.rar, ZST, ISO, UDF, FAT and NTFS | Install 7-Zip in its standard Windows location. Python validates member paths and writes the data streamed by 7-Zip. NTFS and UDF have signature tests only. |
+| IMG and BIN | The contents determine the format. Arbitrary binaries and partition tables are unsupported. |
+| CNT and FIH packages | Only readable param.json, icon0.png and a raw exFAT payload at the FIH image offset are supported. Where the header allows it the tool reports base game, update or DLC. It never merges packages. Tests use synthetic headers. |
+
+Use only trusted dumps. Allow space for the unpacked contents, nested containers and temporary joined file. Extraction stops expanding archives in folders containing eboot.bin and their descendants. Use --single-layer to keep all inner archives intact. An explicit destination must be new and its parent must exist. Errors trigger cleanup of the new output tree. The tool does not decrypt, convert or launch files. Finding eboot.bin does not establish completeness or playability.
+
+Package layout references are the [CNT and FIH header and entry table reader](https://github.com/SvenGDK/LibProsperoPKG/blob/748eabf1b7d17819528cabf367d8e27109d8fce3/src/LibProsperoPkg/PKG/ProsperoPkgReader.cs), [field offsets and entry IDs](https://github.com/SvenGDK/LibProsperoPKG/blob/748eabf1b7d17819528cabf367d8e27109d8fce3/src/LibProsperoPkg/PKG/ProsperoPkgEnums.cs), [content types](https://github.com/SvenGDK/LibProsperoPKG/blob/748eabf1b7d17819528cabf367d8e27109d8fce3/src/LibProsperoPkg/PKG/ProsperoPkgBuilder.cs) and [patch flags](https://github.com/SvenGDK/LibProsperoPKG/blob/748eabf1b7d17819528cabf367d8e27109d8fce3/src/LibProsperoPkg/PKG/ProsperoCntEnums.cs). Run python tools/tests/test_extract_game.py with 7-Zip installed for the extraction suite.
 
 ## experiment_runner.py: fair A/B runs and import-limit sweeps
 

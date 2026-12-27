@@ -1,6 +1,9 @@
 import argparse
+import bz2
 import errno
+import gzip
 import json
+import lzma
 import os
 import re
 import shutil
@@ -68,9 +71,10 @@ def detect_format(header):
         return "exfat"
     if header.startswith((b"PK\x03\x04", b"PK\x05\x06")):
         return "zip"
-    if header[257:262] == b"ustar" or header.startswith((b"\x1f\x8b\x08", b"BZh", b"\xfd7zXZ\0")):
+    if header[257:262] == b"ustar":
         return "tar"
-    for magic, kind in ((b"7z\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07\x01\0", "rar5"),
+    for magic, kind in ((b"\x1f\x8b\x08", "gzip"), (b"BZh", "bzip2"), (b"\xfd7zXZ\0", "xz"),
+                        (b"7z\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07\x01\0", "rar5"),
                         (b"Rar!\x1a\x07\0", "rar"), (b"\x28\xb5\x2f\xfd", "zstd")):
         if header.startswith(magic):
             return kind
@@ -86,14 +90,18 @@ def detect_format(header):
 
 
 def first_part(source):
+    if re.fullmatch(r"\.[0-9]{3,}", source.suffix):
+        first = source.with_suffix("." + "1".zfill(len(source.suffix) - 1))
+        require(long_path(first).is_file(), f"Missing part {first.name}")
+        return first
     match = re.fullmatch(r"(.+\.part)([0-9]+)(\.rar)", source.name, re.I)
     if not match:
         return source
     prefix, number, suffix = match.groups()
     first = source.with_name(prefix + "1".zfill(len(number)) + suffix)
-    if not first.is_file():
+    if not long_path(first).is_file():
         first = source.with_name(prefix + "1" + suffix)
-    require(first.is_file(), f"Missing first RAR volume for {source.name}")
+    require(long_path(first).is_file(), f"Missing first RAR volume for {source.name}")
     return first
 
 
@@ -213,8 +221,7 @@ def copy_member(src, path, size, roots, candidates, crc=""):
     if path.name.casefold() == "eboot.bin":
         roots.add(path.parent)
     elif re.fullmatch(r"\.[0-9]{3,}", path.suffix):
-        if int(path.suffix[1:]) == 1:
-            candidates.append(path)
+        candidates.append(path)
     elif detect_format(header) or path.suffix.lower() in (".zip", ".exfat", ".iso", ".img", ".7z", ".rar", ".zst", ".pkg"):
         candidates.append(path)
 
@@ -235,9 +242,21 @@ def extract_zip(archive, output, roots, candidates):
                 copy_member(src, path, item.file_size, roots, candidates)
 
 
+def extract_stream(source, kind, output, roots, candidates):
+    opener = {"gzip": gzip.open, "bzip2": bz2.open, "xz": lzma.open}[kind]
+    with opener(source, "rb") as data:
+        if detect_format(data.peek(512)) == "tar" or source.name.lower().endswith(
+                (".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz")):
+            extract_tar(data, output, roots, candidates)
+            while data.read(1 << 20):
+                pass
+        else:
+            copy_member(data, output / safe_name(source.stem), None, roots, candidates)
+
+
 def extract_tar(stream, output, roots, candidates):
     entries = {}, set()
-    with tarfile.open(fileobj=stream, mode="r|*") as archive:
+    with tarfile.open(fileobj=stream, mode="r|") as archive:
         for item in archive:
             require(item.isdir() or item.isfile(), f"Unsupported TAR entry {item.name!r}")
             name = item.name.removeprefix("./")
@@ -269,7 +288,9 @@ def extract_volume(volume, output, roots, candidates):
                 stage(volume, entry, path)
                 if entry.name.casefold() == "eboot.bin":
                     roots.add(folder)
-                elif path.suffix.lower() in (".zip", ".exfat", ".img", ".tar", ".tgz", ".001", ".iso", ".7z", ".rar", ".zst", ".pkg"):
+                elif re.fullmatch(r"\.[0-9]{3,}", path.suffix) or path.suffix.lower() in (
+                        ".zip", ".exfat", ".img", ".bin", ".tar", ".tgz", ".iso", ".7z", ".rar", ".zst",
+                        ".pkg", ".gz", ".bz2", ".xz", ".tbz2", ".txz"):
                     candidates.append(path)
 
 
@@ -395,6 +416,8 @@ def unpack_layer(source, output, roots, report):
             extract_package(stream, output, candidates, report)
         elif kind == "exfat":
             extract_volume(Volume(stream), output, roots, candidates)
+        elif kind in ("gzip", "bzip2", "xz"):
+            extract_stream(joined, kind, output, roots, candidates)
         elif kind == "tar":
             extract_tar(stream, output, roots, candidates)
         elif kind == "zip" or (not kind and zipfile.is_zipfile(stream)):
@@ -408,6 +431,7 @@ def unpack_layer(source, output, roots, report):
 
 
 def extract_game(source, output=None, *, nested=True, report=None):
+    require(long_path(source).is_file(), f"Input file not found: {source}")
     source = first_part(source)
     if output is None:
         output = create_output(source)
@@ -431,7 +455,7 @@ def extract_game(source, output=None, *, nested=True, report=None):
                     if path in scheduled:
                         continue
                     scheduled.add(path)
-                    if path.suffix.lower() == ".img":
+                    if path.suffix.lower() in (".img", ".bin"):
                         with path.open("rb") as stream:
                             if not detect_format(stream.read(32774)) and not zipfile.is_zipfile(stream):
                                 continue
@@ -449,14 +473,14 @@ def extract_game(source, output=None, *, nested=True, report=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Extract a trusted raw exFAT or ZIP game dump without mounting it.")
+    parser = argparse.ArgumentParser(description="Extract a trusted game dump, archive, split set or disk image without mounting it.")
     parser.add_argument("source", type=Path, help="Image or archive file")
     parser.add_argument("output", type=Path, nargs="?", help="New folder (default: beside the input)")
     parser.add_argument("--single-layer", action="store_true", help="Keep nested archives unopened")
     args = parser.parse_args()
     try:
         output = extract_game(args.source, args.output, nested=not args.single_layer, report=print)
-    except (OSError, ValueError, RuntimeError, EOFError, tarfile.TarError, zipfile.BadZipFile, zlib.error) as error:
+    except (OSError, ValueError, RuntimeError, EOFError, lzma.LZMAError, tarfile.TarError, zipfile.BadZipFile, zlib.error) as error:
         parser.exit(1, f"extract_game: {error}\n")
     print(f"Extracted to {output}")
 
