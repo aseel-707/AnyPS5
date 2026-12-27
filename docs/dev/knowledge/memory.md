@@ -12,7 +12,8 @@ RAM and VRAM use in God of War Ragnarök (`PPSA08330`) on the owner's Windows PC
 - Each refused 16 MiB slab cut the heap-mirror budget by 256 MiB, giving 79k to 87k mirror evictions and about 9.8 GB per frame of `buffer_pool` churn. #344 (draft) cuts by 32 MiB. Details in [performance.md](performance.md).
 
 ### 2026-12-26: host-import budget
-- `APS5_HOST_IMPORT_MIB=5120` stayed full in the runs while Windows reported about 15.5 GB for host heap 1, with 633,807 to 1,008,030 refused imports (comment 8095131954). Raising the default would add RAM use, so it must be weighed against the memory guard. No PR yet.
+- `APS5_HOST_IMPORT_MIB=5120` stayed full in the runs while Windows reported about 15.5 GB for host heap 1, with 633,807 to 1,008,030 refused imports (comment 8095131954).
+- Draft #349 (`770df72c39d`) limits growth and retire credit using a Windows memory sample. It keeps 1,024 MiB spare below 17,500 MiB private and in free RAM and commit. Other allocations can use that space between samples. Keep both external stops ([issue 176, comment 7951783658](https://github.com/aseel-707/AnyPS5/issues/176#issuecomment-7951783658)). See [performance.md](performance.md) for the override and comparison settings. Game impact is unverified.
 
 ### 2026-12-22: where private memory goes before the menu (16 GB PC)
 - Run A on `main` `1d4bc90530c`, private commit 17,135 MiB: guest memory 5,991 MiB (the title's own), C++ heap 4,422 MiB (grew 276 to 782 to 4,422 MiB, owner unknown then), write-combined memory 4,359 MiB, which follows device-local VRAM (Gemini's runs, summarised by Opus in comment 7945424695).

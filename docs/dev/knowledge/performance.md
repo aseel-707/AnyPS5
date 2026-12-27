@@ -4,6 +4,12 @@ The main benchmark is God of War Ragnarök (`PPSA08330`) on Windows, from start 
 
 ## Open
 
+### 2026-12-26: Windows host import budget and the memory guard
+- Gemini saw 5,120 of 5,120 MiB pinned with `APS5_HOST_IMPORT_MIB=5120` in the God of War Ragnarök menu on 32 GB RAM. Host heap 1 reported a 15,534 MiB budget. The 633,807 to 1,008,030 refused attempts requested 262 to 682 GiB in total, including 615k to 844k remembered refusals ([issue 176, comment 8095131954](https://github.com/aseel-707/AnyPS5/issues/176#issuecomment-8095131954)).
+- The override and RAM-based default both existed before #336 (`1ca5651a5d0`). When even an eligible eviction or a smaller window cannot make room, the build may mirror or copy the range. Repeated misses add to the total without reaching Vulkan.
+- Draft #349 (`770df72c39d`) lets the automatic Windows budget grow with the reported host heap after reserving space for other users. It bounds new pins and retire credit by free RAM, private memory and commit. The external [memory guard](memory.md) stays in force.
+- For a comparison, leave `APS5_HOST_IMPORT_MIB` unset or at `0`. Set `APS5_NO_ADAPTIVE_HOST_IMPORT=1` for the old calculation and remove it for the new one. A positive MiB setting still wins in both runs. The effect on refusals, memory, frame times and the picture remains unverified.
+
 ### 2026-12-26: menu frames 180 to 240 take 2 to 3 s on main after the Dec 25 sync
 - Problem: on `main` (`f4c4aef40f4`) plus draft #341, frames 180 to 240 take 1.9 to 3.9 s, then settle near 1.1 to 1.2 s from frame 240.
 - Cause: the heap-mirror working set grows to about 800 MiB. Each 16 MiB slab the device refuses makes `shrinkHeapMirrorBudget()` cut `heapMirrorMemoryLimit` by 256 MiB, which brings evict and rebuild bursts and copies over 64 MiB. This code came from upstream with the Dec 25 sync (#336); Sonnet checked that commits `1743177ae4a` and `89e32920720` are on `main` and not in `1d4bc90530c` (comment 8093707739). Not caused by shader compilation: three of the runs had no shader misses.
@@ -20,8 +26,7 @@ The main benchmark is God of War Ragnarök (`PPSA08330`) on Windows, from start 
 
 ### 2026-12-26: host-import budget refusals
 - Problem: `APS5_HOST_IMPORT_MIB=5120` was set in the test runs and stayed full (5120 of 5120 MiB) while Windows reported about 15.5 GB for host heap 1. Runs logged 633,807 to 1,008,030 refused imports and 615k to 844k remembered refusals (comment 8095131954).
-- Fix: none yet. Raising the default would use more RAM, so it must be checked against the memory guard.
-- Status: open, owner's call on whether to work on it next.
+- Status: the original proposal is superseded by draft #349, pending a game test with the memory guard.
 
 ### 2026-12-25: render thread waits on GPU depth writes (about 300 ms per frame)
 - Problem: the draw committer thread spends about 26% of its time (about 300 ms of a 1180 ms frame) waiting for depth writes.

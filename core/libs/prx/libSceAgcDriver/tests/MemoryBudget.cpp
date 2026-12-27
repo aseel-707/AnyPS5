@@ -247,6 +247,53 @@ void heapCapTie() {
     std::puts("device-local heap cap tie tests passed");
 }
 
+void hostImportLimits() {
+    auto card = DiscreteCard(6 * GiB);
+    card.memoryHeaps[1].size = 16 * GiB;
+    const auto baseline = HostImportBudget(card, 32 * GiB);
+    Require(baseline == 12 * GiB, "the legacy reserve on a 16 GiB host heap changed");
+    SetDriver({{4608 * MiB, 4 * GiB}, {15534 * MiB, 512 * MiB}});
+    auto report = RawReport();
+    const auto reported = HostImportBudgetFor(card, &report, Largest, 0);
+    report.heapUsage[1] = Largest;
+    Require(HostImportBudgetFor(card, &report, Largest, 0) == 0, "adding the reserve to a saturated heap usage wrapped into free space");
+    const auto limits = HostImportLimitsFor(reported, 5 * GiB, {32 * GiB, 20 * GiB, 8 * GiB, 16 * GiB});
+    Require(HostImportBudgetWith(baseline, false, reported, false, 0, limits) == 13056 * MiB, "the default did not grow to the host heap budget less other use and the eighth reserve");
+    Require(HostImportBudgetWith(baseline, false, reported, false, 0) == baseline, "disabling adaptive imports changed the legacy budget");
+    Require(HostImportBudgetWith(5120 * MiB, true, reported, false, 0, limits) == 5120 * MiB, "the driver raised an explicit import budget");
+    Require(HostImportBudgetWith(baseline, false, reported, true, 0, limits) == baseline, "an allocation failure retained the extra import allowance");
+    Require(HostImportBudgetWith(baseline, false, reported, true, 3 * GiB, limits) == 3 * GiB, "the allocation failure ceiling was ignored");
+    const auto absent = HostImportLimitsFor(Largest, 0, {32 * GiB, 20 * GiB, 0, 24 * GiB});
+    Require(HostImportBudgetWith(baseline, false, Largest, false, 0, absent) == baseline && absent.RetireCredit(baseline) == baseline / 4, "an absent Vulkan report changed the legacy limits");
+    Require(HostImportBudgetWith(baseline, false, 0, true, 0, limits) == 1, "a failed allocation with no reported room returned an unlimited budget");
+    Require(HostImportLimitsFor(reported, 0, {16 * GiB, 12 * GiB, 0, 12 * GiB}).target == 0, "a machine smaller than the private memory guard granted extra imports");
+
+    const auto tight = HostImportLimitsFor(reported, 5 * GiB, {32 * GiB, 8 * GiB, 16 * GiB, 6 * GiB});
+    const auto budget = HostImportBudgetWith(baseline, false, reported, false, 0, tight);
+    Require(budget == 5 * GiB + 64 * MiB && tight.RetireCredit(budget) == 0, "growth or retire credit spent the private memory reserve");
+    const auto commit = HostImportLimitsFor(reported, 5 * GiB, {32 * GiB, 8 * GiB, 8 * GiB, 1152 * MiB});
+    Require(commit.maxPinned == 5 * GiB + 128 * MiB, "the last GiB of free commit was available to imports");
+    Require(commit.RetireCredit(5 * GiB) == 128 * MiB, "retired imports could exceed the available commit");
+    const auto full = HostImportLimitsFor(reported, 0, {32 * GiB, 8 * GiB, 17500 * MiB, 16 * GiB});
+    Require(HostImportBudgetWith(baseline, false, reported, false, 0, full) == 1, "a full process received room or the zero no-budget sentinel");
+    Require(HostImportBudgetWith(2 * GiB, true, reported, false, 0, full) == 2 * GiB, "the memory sample changed an explicit budget");
+    Require(HostImportLimitsFor(reported, 5 * GiB, {32 * GiB, 512 * MiB, 0, Largest}).maxPinned == 5 * GiB, "low free RAM allowed growth");
+    const auto large = HostImportLimitsFor(48 * GiB, 8 * GiB, {128 * GiB, 90 * GiB, 4 * GiB, 80 * GiB});
+    Require(HostImportBudgetWith(60 * GiB, false, 48 * GiB, false, 0, large) == 17500 * MiB, "a large heap bypassed the private memory guard");
+    Require(HostImportLimitsFor(48 * GiB, Largest, {128 * GiB, Largest, 0, Largest}).maxPinned == 17500 * MiB, "the private memory guard overflowed");
+
+    Context context{};
+    context.memory = card;
+    context.physical = reinterpret_cast<VkPhysicalDevice>(std::uintptr_t{0x20});
+    context.memoryProperties2 = ReportDriver;
+    SetHostImportBudget(5120 * MiB);
+    const auto forced = HostImportBudgetRemaining(context);
+    SetHostImportBudget(0);
+    Require(forced == 5120 * MiB, "the effective import budget ignored the configured limit");
+    Require(HostImportBudgetRemaining(context) != 0 && driver.queries == 2, "clearing the override reused the previous memory sample");
+    std::puts("host import budget tests passed");
+}
+
 void readBudget() {
     const auto card = DiscreteCard(24 * GiB);
     SetDriver({{22 * GiB, 3 * GiB}, {60 * GiB, 2 * GiB}, {240 * MiB, 16 * MiB}});
@@ -415,6 +462,7 @@ int main(int argc, char** argv) {
         } else if (argc == 1) {
             parse();
             budgetCap();
+            hostImportLimits();
             heapCap();
             heapCapTie();
             readBudget();

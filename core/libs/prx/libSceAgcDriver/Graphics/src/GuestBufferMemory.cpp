@@ -31,6 +31,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #ifdef _WIN32
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <fcntl.h>
 #ifdef __APPLE__
@@ -557,6 +558,7 @@ struct HostImports {
     std::uint32_t reportedHeap = 0;
     std::uint64_t reportedHeapBudget = 0;
     std::uint64_t reportedHeapUsage = 0;
+    HostImportLimits importLimits;
     std::uint64_t ceiling = 0;
     std::uint32_t allocationFailures = 0;
     bool allocationFailed = false;
@@ -2450,14 +2452,15 @@ std::uint64_t importBudget(const Context& context) {
 
 std::optional<std::uint32_t> hostHeapIndex(const VkPhysicalDeviceMemoryProperties& memory) {
     std::optional<std::uint32_t> heap;
-    for (std::uint32_t index = 0; index < memory.memoryHeapCount; ++index) {
+    const auto count = std::min<std::uint32_t>(memory.memoryHeapCount, VK_MAX_MEMORY_HEAPS);
+    for (std::uint32_t index = 0; index < count; ++index) {
         if ((memory.memoryHeaps[index].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0 && (!heap || memory.memoryHeaps[index].size > memory.memoryHeaps[*heap].size)) heap = index;
     }
     if (heap) return heap;
     constexpr VkMemoryPropertyFlags shared = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     for (std::uint32_t index = 0; index < std::min<std::uint32_t>(memory.memoryTypeCount, VK_MAX_MEMORY_TYPES); ++index) {
         const auto candidate = memory.memoryTypes[index].heapIndex;
-        if ((memory.memoryTypes[index].propertyFlags & shared) == shared && candidate < memory.memoryHeapCount && (!heap || memory.memoryHeaps[candidate].size > memory.memoryHeaps[*heap].size)) heap = candidate;
+        if ((memory.memoryTypes[index].propertyFlags & shared) == shared && candidate < count && (!heap || memory.memoryHeaps[candidate].size > memory.memoryHeaps[*heap].size)) heap = candidate;
     }
     return heap;
 }
@@ -2470,6 +2473,24 @@ void noteReportedBudget(HostImports& state, std::uint64_t configured, bool set, 
     const char* outcome = set ? "the setting stays, as the report never lowers it" : stage == 2 ? "imports are held to it since an import's vkAllocateMemory failed" : "the default stays until an import's vkAllocateMemory fails";
     std::fprintf(stderr, "[gpu] host import budget: host heap %u reports a VK_EXT_memory_budget budget of %llu MiB and a usage of %llu MiB with %llu MiB of imports live, which leaves imports %llu MiB of the %llu MiB %s; %s\n", state.reportedHeap, static_cast<unsigned long long>(state.reportedHeapBudget >> 20u), static_cast<unsigned long long>(state.reportedHeapUsage >> 20u), static_cast<unsigned long long>(state.liveBytes >> 20u), static_cast<unsigned long long>(reported >> 20u), static_cast<unsigned long long>(configured >> 20u), set ? "APS5_HOST_IMPORT_MIB sets" : "of the default", outcome);
 }
+
+#ifdef _WIN32
+HostImportLimits windowsImportLimits(const Context& context, const HostImports& state, const VkPhysicalDeviceMemoryBudgetPropertiesEXT& report) {
+    static const bool disabled = std::getenv("APS5_NO_ADAPTIVE_HOST_IMPORT") != nullptr;
+    if (disabled || state.reportedHeapBudget == 0) return {};
+    const auto& heap = context.memory.memoryHeaps[state.reportedHeap];
+    if ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 || state.reportedHeapBudget > heap.size) return {};
+
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    if (!GlobalMemoryStatusEx(&status) || !K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters))) return {};
+
+    const auto reported = context.hostImportsInHeapUsage ? state.reportedBudget : HostImportBudgetFor(context.memory, &report, heap.size, 0);
+    return HostImportLimitsFor(reported, pinnedTotal(state), {status.ullTotalPhys, status.ullAvailPhys, counters.PrivateUsage, status.ullAvailPageFile});
+}
+#endif
 
 std::uint64_t effectiveBudget(const Context& context, HostImports& state) {
     ++state.budgetChecks;
@@ -2485,20 +2506,31 @@ std::uint64_t effectiveBudget(const Context& context, HostImports& state) {
             state.reportedHeap = heap.value_or(0);
             state.reportedHeapBudget = heap ? report.heapBudget[*heap] : 0;
             state.reportedHeapUsage = heap ? report.heapUsage[*heap] : 0;
+#ifdef _WIN32
+            state.importLimits = set ? HostImportLimits{} : windowsImportLimits(context, state, report);
+#endif
             state.reportedDevice = context.physical;
             state.reportedAt = now;
         }
         reported = state.reportedBudget;
+    } else {
+        state.reportedDevice = VK_NULL_HANDLE;
+        state.reportedHeapBudget = 0;
+        state.importLimits = {};
     }
-    noteReportedBudget(state, configured, set, reported);
-    const auto budget = HostImportBudgetWith(configured, set, reported, state.allocationFailed, state.ceiling);
+    if (state.importLimits.maxPinned >= configured) noteReportedBudget(state, configured, set, reported);
+    const auto budget = HostImportBudgetWith(configured, set, reported, state.allocationFailed, state.ceiling, state.importLimits);
     if (budget > state.growthFloor) state.growthDue = true;
     return budget;
 }
 
 std::string budgetSource(const Context& context, const HostImports& state, std::uint64_t budget) {
     const auto configured = importBudget(context);
-    const char* source = state.ceiling != 0 && budget == state.ceiling ? "lowered after vkAllocateMemory failed" : budget < configured ? "the host heap's VK_EXT_memory_budget report" : configuredBudget() != 0 ? "APS5_HOST_IMPORT_MIB" : "the default";
+    const char* source = "the default";
+    if (state.ceiling != 0 && budget == state.ceiling) source = "lowered after vkAllocateMemory failed";
+    else if (configuredBudget() != 0) source = "APS5_HOST_IMPORT_MIB";
+    else if (budget == std::max<std::uint64_t>(state.importLimits.maxPinned, 1)) source = "Windows memory headroom";
+    else if (budget != configured) source = "the host heap's VK_EXT_memory_budget report";
     if (state.reportedHeapBudget == 0) return source;
     char text[192];
     std::snprintf(text, sizeof(text), "%s; host heap %u reports a budget of %llu MiB and a usage of %llu MiB", source, state.reportedHeap, static_cast<unsigned long long>(state.reportedHeapBudget >> 20u), static_cast<unsigned long long>(state.reportedHeapUsage >> 20u));
@@ -2638,7 +2670,7 @@ bool releaseMadeRoom(const Context& context, HostImports& state, const GuestAllo
     if (state.growthDue) return true;
     const auto pinned = pinnedTotal(state);
     const bool freed = retireFreesAtOnce(true);
-    const auto allowance = !freed && importRetireCredit.load(std::memory_order_relaxed) ? budget / 4 : 0;
+    const auto allowance = !freed && importRetireCredit.load(std::memory_order_relaxed) ? state.importLimits.RetireCredit(budget) : 0;
     const auto retired = pinned - budgetedLive(state);
     const auto fits = [&](std::uint64_t base, std::uint64_t bytes) {
         const auto replaced = replacedWithin(state, base, bytes);
@@ -2988,7 +3020,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const bool freed = retireFreesAtOnce(true);
     const auto pinned = pinnedTotal(state);
     const auto retired = pinned - budgetedLive(state);
-    const auto allowance = !freed && importRetireCredit.load(std::memory_order_relaxed) ? budget / 4 : 0;
+    const auto allowance = !freed && importRetireCredit.load(std::memory_order_relaxed) ? state.importLimits.RetireCredit(budget) : 0;
     const bool immediate = freed || (allowance != 0 && retired + replaced <= allowance);
     const auto reserved = state.heapOwedBytes != 0 && requester != ImportRequester::Build && (base + bytes <= state.heapOwedBase || base >= state.heapOwedBase + state.heapOwedBytes) ? state.heapOwedBytes : 0;
     const auto live = pinned - (immediate ? replaced : 0) + reserved;
@@ -3371,6 +3403,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.evictingRefusals.clear();
         state.gateRefusals.clear();
         forgetTrapRefusals(state);
+        state.reportedDevice = VK_NULL_HANDLE;
         state.ceiling = 0;
         state.allocationFailures = 0;
         state.allocationFailed = false;
@@ -5573,6 +5606,7 @@ void ClearHostImports(VkDevice device, bool retiringDevice) {
     state.evictingRefusals.clear();
     state.gateRefusals.clear();
     forgetTrapRefusals(state);
+    state.reportedDevice = VK_NULL_HANDLE;
     state.ceiling = 0;
     state.allocationFailures = 0;
     state.allocationFailed = false;
@@ -5902,9 +5936,10 @@ std::uint64_t HostImportFramesEnded() {
 }
 
 void SetHostImportBudget(std::uint64_t bytes) {
-    budgetOverride.store(bytes, std::memory_order_relaxed);
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
+    budgetOverride.store(bytes, std::memory_order_relaxed);
+    state.reportedDevice = VK_NULL_HANDLE;
     state.ceiling = 0;
     state.allocationFailures = 0;
     state.allocationFailed = false;
@@ -5917,9 +5952,9 @@ std::uint64_t HostImportBudgetFor(const VkPhysicalDeviceMemoryProperties& memory
     if (reported == nullptr || !heap || reported->heapBudget[*heap] == 0) return configured;
     const auto granted = reported->heapBudget[*heap];
     const auto others = reported->heapUsage[*heap] - std::min<std::uint64_t>(reported->heapUsage[*heap], liveBytes);
-    const auto held = others + granted / 8u;
+    const auto usable = granted - granted / 8u;
     constexpr std::uint64_t step = 64ull << 20u;
-    return std::min(configured, granted > held ? (granted - held) / step * step : 0u);
+    return std::min(configured, usable > others ? (usable - others) / step * step : 0u);
 }
 
 bool HostImportsInHeapUsage(VkDriverId driver) {
@@ -5932,8 +5967,26 @@ VkPhysicalDeviceMemoryBudgetPropertiesEXT UsageWithoutHostImports(const VkPhysic
     return reported;
 }
 
-std::uint64_t HostImportBudgetWith(std::uint64_t configured, bool set, std::uint64_t reported, bool allocationFailed, std::uint64_t ceiling) {
-    const auto budget = set || !allocationFailed ? configured : std::max<std::uint64_t>(std::min(configured, reported), 1);
+HostImportLimits HostImportLimitsFor(std::uint64_t reported, std::uint64_t pinned, const HostImportMemory& host) {
+    constexpr std::uint64_t privateGuard = 17500ull << 20u;
+    constexpr std::uint64_t reserve = 1024ull << 20u;
+    constexpr std::uint64_t step = 64ull << 20u;
+    if (reported == std::numeric_limits<std::uint64_t>::max() || host.physicalBytes == 0) return {};
+
+    const auto spare = host.physicalBytes - std::min(host.physicalBytes, privateGuard);
+    const auto target = std::min({reported, host.physicalBytes / 2, spare}) / step * step;
+    const auto privateRoom = privateGuard - std::min(privateGuard, host.privateBytes);
+    const auto room = std::min({privateRoom, host.availablePhysical, host.availableCommit});
+    const auto growth = (room - std::min(room, reserve)) / step * step;
+    return {target, std::min(privateGuard, std::min(pinned, privateGuard) + growth)};
+}
+
+std::uint64_t HostImportBudgetWith(std::uint64_t configured, bool set, std::uint64_t reported, bool allocationFailed, std::uint64_t ceiling, HostImportLimits limits) {
+    auto budget = configured;
+    if (!set) {
+        budget = allocationFailed ? std::min(configured, reported) : std::max(configured, limits.target);
+        budget = std::max<std::uint64_t>(std::min(budget, limits.maxPinned), 1);
+    }
     return ceiling != 0 ? std::min(budget, ceiling) : budget;
 }
 
