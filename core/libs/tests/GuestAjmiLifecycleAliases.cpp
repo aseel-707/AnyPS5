@@ -359,6 +359,8 @@ int main(int argc, char** argv) {
         Own<decltype(Api::finalize)>(aliasModule, nativeModule, patched, "sceAjmFinalize", "MHur6qCsUus"),
         Own<decltype(Api::create)>(aliasModule, nativeModule, patched, "sceAjmInstanceCreate", "AxoDrINp4J8"),
         Own<decltype(Api::destroy)>(aliasModule, nativeModule, patched, "sceAjmInstanceDestroy", "RbLbuKv8zho"),
+        nativeModule.Import<decltype(Api::extend)>(patched ? "YDFR0dDVGAg" : "sceAjmInstanceExtend"),
+        nativeModule.Import<decltype(Api::instanceSwitch)>(patched ? "rgLjmfdXocI" : "sceAjmInstanceSwitch"),
         Own<decltype(Api::wait)>(aliasModule, nativeModule, patched, "sceAjmBatchWait", "-qLsfDAywIY"),
         Own<decltype(Api::cancel)>(aliasModule, nativeModule, patched, "sceAjmBatchCancel", "NVDXiUesSbA"),
         Own<decltype(Api::moduleRegister)>(aliasModule, nativeModule, patched, "sceAjmModuleRegister", "Q3dyFuwGn64"),
