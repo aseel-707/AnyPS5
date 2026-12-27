@@ -1347,6 +1347,9 @@ if(BUILD_TESTING)
         add_test(NAME frame_replay_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_report.py)
         set_tests_properties(frame_replay_report PROPERTIES TIMEOUT 30)
+        add_test(NAME bad_draw_finder COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_bad_draw_finder.py)
+        set_tests_properties(bad_draw_finder PROPERTIES TIMEOUT 30)
         foreach(shard RANGE 0 2)
             if(shard EQUAL 0)
                 set(frame_replay_compare_test_name frame_replay_compare)
