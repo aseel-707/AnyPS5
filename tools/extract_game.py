@@ -1,10 +1,14 @@
 import argparse
 import errno
 import os
+import re
 import shutil
 import stat
+import tarfile
+import tempfile
 import zipfile
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
 
 from exfat import Volume, require, safe_name, stage
@@ -14,6 +18,123 @@ def check_space(output, size):
     free = shutil.disk_usage(output).free
     if size > free:
         raise OSError(errno.ENOSPC, f"Insufficient disk space. Need {size} bytes, have {free}", str(output))
+
+
+def split_parts(source):
+    if not re.fullmatch(r"\.[0-9]{3,}", source.suffix):
+        return [source]
+    stem = source.stem
+    width = len(source.suffix) - 1
+    numbered = {}
+    for path in source.parent.iterdir():
+        if path.stem != stem or not re.fullmatch(r"\.[0-9]{3,}", path.suffix):
+            continue
+        index = int(path.suffix[1:])
+        if path.suffix != f".{index:0{width}d}":
+            continue
+        require(index > 0 and path.is_file() and not path.is_symlink(), f"Invalid part {path.name}")
+        numbered[index] = path
+    require(numbered, f"No parts for {source.name}")
+    for expected, actual in enumerate(sorted(numbered), 1):
+        require(expected == actual, f"Missing part {stem}.{expected:0{width}d}")
+    return [numbered[i] for i in sorted(numbered)]
+
+
+@contextmanager
+def joined_source(source, output):
+    parts = split_parts(source)
+    if len(parts) == 1:
+        yield source
+        return
+    size = sum(path.stat().st_size for path in parts)
+    check_space(output, size)
+    with tempfile.TemporaryDirectory(dir=output.parent) as folder:
+        joined = Path(folder) / safe_name(source.stem)
+        with joined.open("xb") as dst:
+            for part in parts:
+                with part.open("rb") as src:
+                    shutil.copyfileobj(src, dst, 1 << 20)
+            require(dst.tell() == size, "Split input changed while reading")
+        yield joined
+
+
+def detect_format(header):
+    if header[3:11] == b"EXFAT   ":
+        return "exfat"
+    if header.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        return "zip"
+    if header[257:262] == b"ustar" or header.startswith((b"\x1f\x8b", b"BZh", b"\xfd7zXZ\0")):
+        return "tar"
+    return None
+
+
+def member(output, name, directory, entries):
+    parts = [safe_name(part) for part in name.removesuffix("/").split("/")]
+    path = output
+    directories, members = entries
+    parent = 0
+    for index, part in enumerate(parts):
+        path = path / part
+        key = (parent, part.casefold())
+        last = index == len(parts) - 1
+        if last:
+            require(key not in members, f"duplicate entry {name!r}")
+            members.add(key)
+        if last and not directory:
+            require(key not in directories, f"file conflicts with directory {name!r}")
+        elif key in directories:
+            spelling, parent = directories[key]
+            require(spelling == part, f"ambiguous directory {name!r}")
+        else:
+            require(last or key not in members, f"directory conflicts with file {name!r}")
+            path.mkdir()
+            parent = len(directories) + 1
+            directories[key] = (part, parent)
+    return path
+
+
+def copy_member(src, path, size, roots, candidates):
+    with path.open("xb") as dst:
+        header = src.read(512)
+        dst.write(header)
+        shutil.copyfileobj(src, dst, 1 << 20)
+        require(dst.tell() == size, f"Wrong size for {path.name!r}")
+    if path.name.casefold() == "eboot.bin":
+        roots.add(path.parent)
+    elif detect_format(header) or path.suffix.lower() in (".zip", ".exfat", ".001"):
+        candidates.append(path)
+
+
+def extract_zip(archive, output, roots, candidates):
+    check_space(output, sum(item.file_size for item in archive.infolist()))
+    entries = {}, set()
+    for item in archive.infolist():
+        name = item.orig_filename
+        require(name == item.filename and "\\" not in name, f"unsafe ZIP path {name!r}")
+        require(not item.flag_bits & 1, f"encrypted ZIP entry {name!r}")
+        directory = item.is_dir()
+        kind = stat.S_IFMT(item.external_attr >> 16)
+        require(kind in (0, stat.S_IFDIR if directory else stat.S_IFREG), f"unsupported ZIP entry {name!r}")
+        path = member(output, name, directory, entries)
+        if not directory:
+            with archive.open(item) as src:
+                copy_member(src, path, item.file_size, roots, candidates)
+
+
+def extract_tar(stream, output, roots, candidates):
+    entries = {}, set()
+    with tarfile.open(fileobj=stream, mode="r|*") as archive:
+        for item in archive:
+            require(item.isdir() or item.isfile(), f"Unsupported TAR entry {item.name!r}")
+            name = item.name.removeprefix("./")
+            if item.isdir() and name in ("", ".") and item.name in (".", "./"):
+                continue
+            path = member(output, name, item.isdir(), entries)
+            if item.isfile():
+                require(item.size >= 0, f"Invalid size for {name!r}")
+                check_space(output, item.size)
+                with archive.extractfile(item) as src:
+                    copy_member(src, path, item.size, roots, candidates)
 
 
 def extract_volume(volume, output, roots, candidates):
@@ -34,50 +155,8 @@ def extract_volume(volume, output, roots, candidates):
                 stage(volume, entry, path)
                 if entry.name.casefold() == "eboot.bin":
                     roots.add(folder)
-                elif path.suffix.lower() in (".zip", ".exfat", ".img"):
+                elif path.suffix.lower() in (".zip", ".exfat", ".img", ".tar", ".tgz", ".001"):
                     candidates.append(path)
-
-
-def extract_zip(archive, output, roots, candidates):
-    check_space(output, sum(item.file_size for item in archive.infolist()))
-    directories = {}
-    members = set()
-    for item in archive.infolist():
-        name = item.orig_filename
-        require(name == item.filename and "\\" not in name, f"unsafe ZIP path {name!r}")
-        require(not item.flag_bits & 1, f"encrypted ZIP entry {name!r}")
-        directory = item.is_dir()
-        kind = stat.S_IFMT(item.external_attr >> 16)
-        require(kind in (0, stat.S_IFDIR if directory else stat.S_IFREG), f"unsupported ZIP entry {name!r}")
-        parts = [safe_name(part) for part in name.removesuffix("/").split("/")]
-        path = output
-        parent = 0
-        for index, part in enumerate(parts):
-            path = path / part
-            key = (parent, part.casefold())
-            last = index == len(parts) - 1
-            if last:
-                require(key not in members, f"duplicate ZIP entry {name!r}")
-                members.add(key)
-            if last and not directory:
-                require(key not in directories, f"ZIP file conflicts with directory {name!r}")
-                with archive.open(item) as src, path.open("xb") as dst:
-                    header = src.read(11)
-                    dst.write(header)
-                    if part.casefold() == "eboot.bin":
-                        roots.add(path.parent)
-                    elif header[3:] == b"EXFAT   " or header.startswith((b"PK\x03\x04", b"PK\x05\x06")) or path.suffix.lower() in (".zip", ".exfat"):
-                        candidates.append(path)
-                    shutil.copyfileobj(src, dst, 1 << 20)
-                    require(dst.tell() == item.file_size, f"short ZIP entry {name!r}")
-            elif key in directories:
-                spelling, parent = directories[key]
-                require(spelling == part, f"ambiguous ZIP directory {name!r}")
-            else:
-                require(last or key not in members, f"ZIP directory conflicts with file {name!r}")
-                path.mkdir()
-                parent = len(directories) + 1
-                directories[key] = (part, parent)
 
 
 def long_path(path):
@@ -104,16 +183,18 @@ def create_output(source):
 
 def unpack_layer(source, output, roots):
     candidates = []
-    with source.open("rb") as stream:
-        header = stream.read(11)
+    with joined_source(source, output) as joined, joined.open("rb") as stream:
+        kind = detect_format(stream.read(512))
         stream.seek(0)
-        if header[3:] == b"EXFAT   ":
+        if kind == "exfat":
             extract_volume(Volume(stream), output, roots, candidates)
-        elif zipfile.is_zipfile(stream):
+        elif kind == "tar":
+            extract_tar(stream, output, roots, candidates)
+        elif kind == "zip" or zipfile.is_zipfile(stream):
             with zipfile.ZipFile(stream) as archive:
                 extract_zip(archive, output, roots, candidates)
         else:
-            raise ValueError(f"expected a raw exFAT volume or ZIP archive in {source}")
+            raise ValueError(f"Unrecognized game archive or image in {source}")
     return candidates
 
 
@@ -159,7 +240,7 @@ def main():
     args = parser.parse_args()
     try:
         output = extract_game(args.source, args.output, nested=not args.single_layer, report=print)
-    except (OSError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile, zlib.error) as error:
+    except (OSError, ValueError, RuntimeError, EOFError, tarfile.TarError, zipfile.BadZipFile, zlib.error) as error:
         parser.exit(1, f"extract_game: {error}\n")
     print(f"Extracted to {output}")
 

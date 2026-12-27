@@ -145,6 +145,59 @@ class ExtractionTests(unittest.TestCase):
                     extract_game(source)
             self.assertEqual(list(source.parent.iterdir()), [source])
 
+    def test_split(self):
+        with tempfile.TemporaryDirectory() as folder:
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as archive:
+                archive.writestr("app0/eboot.bin", b"boot")
+            data = buffer.getvalue()
+            parts = [Path(folder) / f"title.zip.{i+1:03d}" for i in range(3)]
+            for index, path in enumerate(parts):
+                path.write_bytes(data[50*index:50*(index+1)] if index < 2 else data[100:])
+            result = extract_game(parts[-1])
+            self.assertEqual((result / "app0/eboot.bin").read_bytes(), b"boot")
+            self.assertEqual(b"".join(path.read_bytes() for path in parts), data)
+            outer = Path(folder) / "outer.zip"
+            with zipfile.ZipFile(outer, "w") as archive:
+                for path in reversed(parts):
+                    archive.write(path, path.name)
+            result = extract_game(outer)
+            self.assertEqual(len(list(result.rglob("eboot.bin"))), 1)
+
+    def test_missing_part(self):
+        with tempfile.TemporaryDirectory() as folder:
+            first = Path(folder) / "title.001"
+            first.write_bytes(b"first")
+            first.with_suffix(".003").write_bytes(b"third")
+            with self.assertRaisesRegex(ValueError, "002"):
+                extract_game(first)
+            self.assertEqual(len(list(first.parent.iterdir())), 2)
+
+    def test_tar(self):
+        import tarfile
+        with tempfile.TemporaryDirectory() as folder:
+            for mode in ("w", "w:gz", "w:bz2", "w:xz"):
+                source = Path(folder) / "backup.bin"
+                with tarfile.open(source, mode) as archive:
+                    entry = tarfile.TarInfo("./app0/eboot.bin")
+                    entry.size = 4
+                    archive.addfile(entry, io.BytesIO(b"boot"))
+                self.assertEqual((extract_game(source) / "app0/eboot.bin").read_bytes(), b"boot")
+
+    def test_bad_tar(self):
+        import tarfile
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "backup.tar"
+            for name, kind in (("../escape", tarfile.REGTYPE), ("link", tarfile.SYMTYPE),
+                               ("link", tarfile.LNKTYPE), ("pipe", tarfile.FIFOTYPE)):
+                with tarfile.open(source, "w") as archive:
+                    entry = tarfile.TarInfo(name)
+                    entry.type = kind
+                    archive.addfile(entry)
+                with self.assertRaises(ValueError):
+                    extract_game(source)
+                self.assertEqual(list(source.parent.iterdir()), [source])
+
     def test_existing_output(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "dump"
