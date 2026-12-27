@@ -4,6 +4,15 @@ Four Python tools in `tools/` for game tests on the owner's PC, added by Gemini 
 
 Keep game images, captures, logs and the JSONL log on the PC. Never commit them. Post only the numbers, or the `experiment_log.py summary` output, on issue 176 or the PR. The paths below are placeholders.
 
+## Extract game files without mounting an image
+
+For [#361](https://github.com/aseel-707/AnyPS5/issues/361), use Python 3.9+ to copy a trusted raw exFAT volume starting at byte zero or an unencrypted ZIP archive to a new folder. The parent directory must exist. Allow enough space for the full unpacked tree. The tool detects the format from the contents, preserves nested folders and refuses existing destinations. It does not decrypt, convert or run the files.
+
+~~~powershell
+python tools/extract_game.py "D:\Games\title.exfat" "D:\Games\title-files"
+python tools/extract_game.py "D:\Games\backup.zip" "D:\Games\backup-files"
+~~~
+
 ## experiment_runner.py: fair A/B runs and import-limit sweeps
 
 Builds through `agent_build.ps1`, warms the shader cache, then alternates arm A and arm B. It stops at the memory guard (`--guard-mib`, default 24576 MiB, the owner's choice for the 32 GB PC) or when `COMMIT_HEAD` falls below 1024 MiB. Mode `import-sweep` tries several host-import limits (`--import-limits-gb`, default `5,6,8`). It takes the same one-agent lock as the other tools.
