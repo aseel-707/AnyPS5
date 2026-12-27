@@ -141,6 +141,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
         // The CPU reads most of these buffers back (write-back, diffs), which is very slow from
         // write-combined memory, so the default host properties prefer cached host memory.
         const bool hostVisible = (properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+        std::optional<VkPhysicalDeviceMemoryBudgetPropertiesEXT> reported;
         const bool deviceLocalSlab = headroom && !hostVisible && BufferPool::DeviceTierEnabled();
         const bool useSlab = (hostVisible || deviceLocalSlab) && BufferPool::SlabEligible(capacity, requirements.alignment, requirements.size, context.limits.nonCoherentAtomSize);
         if (deviceFallback) {
@@ -152,7 +153,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
             if (useSlab) {
                 std::optional<SlabSlot> reused;
                 if (headroom) reused = cache->TryTakeSlot(allocation.memoryTypeIndex, capacity, addressable);
-                if (reused || !headroom || context.DeviceLocalHeadroom(allocation.memoryTypeIndex, BufferPool::SlabBlockBytes(capacity))) {
+                if (reused || !headroom || context.DeviceLocalHeadroom(allocation.memoryTypeIndex, BufferPool::SlabBlockBytes(capacity), reported)) {
                     const auto slot = reused ? *reused : cache->TakeSlot(context, allocation.memoryTypeIndex, capacity, addressable, requirements.memoryTypeBits);
                     memory = slot.memory;
                     offset = slot.offset;
@@ -170,7 +171,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
                 allocation.memoryTypeIndex = context.BufferMemoryType(requirements.memoryTypeBits, properties, allocation.allocationSize);
                 memoryType = allocation.memoryTypeIndex;
             }
-            if (headroom && !context.DeviceLocalHeadroom(allocation.memoryTypeIndex, allocation.allocationSize)) {
+            if (headroom && !context.DeviceLocalHeadroom(allocation.memoryTypeIndex, allocation.allocationSize, reported)) {
                 context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr);
                 buffer = VK_NULL_HANDLE;
                 return;

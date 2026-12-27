@@ -20,6 +20,10 @@ class GuestFaultError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
+class GuestPathAmbiguityError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 extern "C" [[noreturn]] void GuestFault_nid_no_patch(const char* funcName);
 extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char* funcName, const char* file, int line);
 #define GuestFault_nid_no_patch(name) GuestFaultAt_nid_no_patch(name, __FILE__, __LINE__)
@@ -58,6 +62,7 @@ extern "C" std::filesystem::path ResolvePathNoFollow_nid_no_patch(const char* pa
 extern "C" int ResolvePathInDirectoryError_nid_no_patch(const char* baseDirectory, const char* path, std::filesystem::path& resolved, bool module = false, bool archived = false);
 extern "C" int ResolvePathInDirectoryNoFollowError_nid_no_patch(const char* baseDirectory, const char* path, std::filesystem::path& resolved, bool module = false, bool archived = false);
 extern "C" int ResolvePathNoFollowWithRootsError_nid_no_patch(const char* baseDirectory, const char* path, std::filesystem::path& resolved, std::vector<std::filesystem::path>& allowedRoots, bool rejectWindowsRoot = false, bool module = false, bool archived = false);
+extern "C" const char* SetResolutionBase_nid_no_patch(const char* base) noexcept;
 extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes);
 extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes);
 extern "C" bool GuestExecutableAddress_nid_no_patch(std::uintptr_t address);
@@ -75,6 +80,9 @@ extern "C" std::filesystem::path ResolvePathOrRelinkedModule_nid_no_patch(const 
 extern "C" std::filesystem::path ResolvePreferredModulePath_nid_no_patch(const char* path);
 extern "C" std::filesystem::path ResolveArchivedPath_nid_no_patch(const char* path, bool module = false);
 extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path);
+#ifndef _WIN32
+extern "C" bool InsideApp0_nid_no_patch(const std::filesystem::path& directory);
+#endif
 extern "C" std::filesystem::path RelinkedModulePath_nid_no_patch(const std::filesystem::path& path);
 extern "C" int SetWorkingDirectory_nid_no_patch(const char* resolved);
 extern "C" bool FinalPathComponentIsDot_nid_no_patch(const char* path);

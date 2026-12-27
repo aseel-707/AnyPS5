@@ -245,7 +245,7 @@ void TestHeapAndAllocatorFaults(const GuardRegion& region) {
     Require(Faults([&] { _sceNpHeapMalloc(region.Unmapped<NpHeap>(), 16); }), "heap malloc unmapped faults");
     Require(Faults([&] { _sceNpHeapMalloc(region.GuardCrossing<NpHeap>(), 16); }), "heap malloc guard crossing faults");
     Require(Faults([&] { _sceNpHeapRealloc(region.Unmapped<NpHeap>(), nullptr, 16); }), "heap realloc unmapped faults");
-    Require(Faults([&] { _sceNpHeapFree(region.Unmapped<NpHeap>(), nullptr); }), "heap free unmapped faults");
+    Require(Faults([&] { _sceNpHeapFree(region.Unmapped<NpHeap>(), reinterpret_cast<void*>(std::uintptr_t{0x20})); }), "heap free unmapped faults");
     Require(Faults([&] { _sceNpHeapStrdup(region.Unmapped<NpHeap>(), "abc"); }), "heap strdup unmapped faults");
     Require(Faults([&] { _sceNpHeapStrndup(region.Unmapped<NpHeap>(), "abc", 3); }), "heap strndup unmapped faults");
 

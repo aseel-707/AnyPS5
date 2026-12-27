@@ -3,8 +3,6 @@
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
 #include <cstdint>
 #include <cstring>
-#include <stdexcept>
-#include <string>
 #include <vector>
 
 namespace {
@@ -17,13 +15,13 @@ extern "C" {
 
 int APS5_VABI AES_wrap_key_nid_postfix(AesKey* key, const unsigned char* iv, unsigned char* out, const unsigned char* in, std::uint32_t inlen) {
     if (inlen < 16 || (inlen & 7) != 0) return -1;
-    if (!key || !out || !in) throw std::invalid_argument(std::string(__func__) + ": null argument");
+    if (!key || !out || !in) GuestFault_nid_no_patch("AES_wrap_key");
     const std::uint32_t blocks = inlen / 8;
     AesKey schedule;
     unsigned char a[8];
     std::vector<unsigned char> r;
     if (!LibreSsl3::CopyIn(&schedule, key, sizeof(schedule)) || !LibreSsl3::CopyIn(a, iv ? iv : DefaultIv, sizeof(a)) || !LibreSsl3::CopyInChunks(r, in, inlen)) {
-        throw std::invalid_argument(std::string(__func__) + ": unreadable key, iv or input");
+        GuestFault_nid_no_patch("AES_wrap_key");
     }
     for (std::uint32_t round = 0; round < 6; ++round) {
         for (std::uint32_t index = 1; index <= blocks; ++index) {
@@ -40,7 +38,7 @@ int APS5_VABI AES_wrap_key_nid_postfix(AesKey* key, const unsigned char* iv, uns
             }
         }
     }
-    if (!LibreSsl3::CopyOut(out, a, sizeof(a)) || !LibreSsl3::CopyOutChunks(out + 8, r.data(), inlen)) throw std::invalid_argument(std::string(__func__) + ": unwritable output");
+    if (!LibreSsl3::CopyOut(out, a, sizeof(a)) || !LibreSsl3::CopyOutChunks(out + 8, r.data(), inlen)) GuestFault_nid_no_patch("AES_wrap_key");
     return static_cast<int>(inlen + 8);
 }
 

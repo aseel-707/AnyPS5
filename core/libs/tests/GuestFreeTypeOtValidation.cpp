@@ -1196,7 +1196,7 @@ int main(int argc, char** argv) {
     Resolve(exports.getModule, handle, patched, "swrIPzOxcmM", "FT_Get_ModuleForward_nid_no_patch");
     Resolve(exports.newMemoryFace, handle, patched, "40Wa2neSLM0", "sceFreeTypeOtNewMemoryFace_nid_no_patch");
     Resolve(exports.doneFace, handle, patched, "OgFczHko0w8", "FT_Done_FaceForward_nid_no_patch");
-    Resolve(exports.setPixelSizes, handle, patched, "lJxMIwj81SQ", "FT_Set_Pixel_SizesForward_nid_no_patch");
+    Resolve(exports.setPixelSizes, handle, patched, "lJxMIwj81SQ", "sceFreeTypeOtSetPixelSizes_nid_no_patch");
     Resolve(exports.loadGlyph, handle, patched, "M156RuYoUbU", "sceFreeTypeOtLoadGlyph_nid_no_patch");
 #else
     Resolve(exports.init, handle, patched, "GNsiLzm4SH8", "FT_Init_FreeType_nid_postfix");

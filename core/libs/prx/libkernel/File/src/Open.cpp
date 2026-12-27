@@ -139,6 +139,45 @@ static std::int64_t NativeLseek(int fd, std::int64_t offset, int whence) {
     }
     return ::_lseeki64(fd, offset, whence);
 }
+static std::int64_t NativeSeekRegion(int fd, std::int64_t offset, int whence) {
+    const auto positioned = File::LockPositionedTransfer(fd);
+    const auto shared = File::SeekSharedMemory_nid_no_patch(fd, offset, whence);
+    if (shared != -2) return shared;
+    const auto handle = WindowsDescriptorHandle_nid_no_patch(fd);
+    LARGE_INTEGER size{};
+    if (GetFileType(handle) != FILE_TYPE_DISK || File::DirectoryDescriptorPath(fd) || !GetFileSizeEx(handle, &size)) {
+        errno = ENOTTY;
+        return -1;
+    }
+    if (offset < 0 || offset >= size.QuadPart) {
+        errno = ENXIO;
+        return -1;
+    }
+    const bool hole = whence == File::SeekHole;
+    while (offset < size.QuadPart) {
+        FILE_ALLOCATED_RANGE_BUFFER asked{};
+        FILE_ALLOCATED_RANGE_BUFFER found{};
+        asked.FileOffset.QuadPart = offset;
+        asked.Length.QuadPart = size.QuadPart - offset;
+        DWORD returned = 0;
+        if (!DeviceIoControl(handle, FSCTL_QUERY_ALLOCATED_RANGES, &asked, sizeof(asked), &found, sizeof(found), &returned, nullptr) && GetLastError() != ERROR_MORE_DATA) {
+            if (hole) offset = size.QuadPart;
+            break;
+        }
+        const bool allocated = returned != 0 && found.FileOffset.QuadPart <= offset;
+        if (allocated != hole) break;
+        if (hole) offset = found.FileOffset.QuadPart + found.Length.QuadPart;
+        else offset = returned != 0 ? found.FileOffset.QuadPart : size.QuadPart;
+    }
+    if (offset >= size.QuadPart) {
+        if (!hole) {
+            errno = ENXIO;
+            return -1;
+        }
+        offset = size.QuadPart;
+    }
+    return ::_lseeki64(fd, offset, SEEK_SET);
+}
 static bool NativeTransfersInParts(HANDLE handle, std::size_t n, const char* function) {
     if (File::TransferPartBytes(n, 0) == n) return false;
     if (::GetFileType(handle) == FILE_TYPE_DISK) return true;
@@ -273,6 +312,24 @@ static std::int64_t NativeLseek(int fd, std::int64_t offset, int whence) {
     const auto appending = File::LockAppendingTransfer(fd);
 #endif
     return ::lseek(fd, static_cast<off_t>(offset), whence);
+}
+static std::int64_t NativeSeekRegion(int fd, std::int64_t offset, int whence) {
+    const auto shared = File::SeekSharedMemory_nid_no_patch(fd, offset, whence);
+    if (shared != -2) return shared;
+    struct stat status{};
+    if (::fstat(fd, &status) != 0) return -1;
+    if (!S_ISREG(status.st_mode)) {
+        errno = ENOTTY;
+        return -1;
+    }
+    if (offset < 0 || offset >= status.st_size) {
+        errno = ENXIO;
+        return -1;
+    }
+    const bool hole = whence == File::SeekHole;
+    const auto result = NativeLseek(fd, offset, hole ? SEEK_HOLE : SEEK_DATA);
+    if (result >= 0 || (errno != EINVAL && errno != ENOTTY)) return result;
+    return NativeLseek(fd, hole ? static_cast<std::int64_t>(status.st_size) : offset, SEEK_SET);
 }
 static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
 #ifdef __APPLE__
@@ -804,9 +861,6 @@ int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std
     int error = 0;
     const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
     if (base == nullptr) return SceErrorFromErrno(error);
-    const std::filesystem::path basePath(reinterpret_cast<const char8_t*>(base));
-    std::string normalizedPath(path);
-    for (auto& character : normalizedPath) if (character == '\\') character = '/';
     const bool followFinal = (flags & SCE_KERNEL_O_NOFOLLOW) == 0 &&
         (flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) != (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL);
 #ifdef _WIN32
@@ -814,12 +868,14 @@ int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std
     if (followFinal) {
         const bool module = (flags & (SCE_KERNEL_O_ACCMODE | SCE_KERNEL_O_CREAT)) == SCE_KERNEL_O_RDONLY;
         if (const int resolveError = ResolveDirectoryPathError_nid_no_patch(directory, path, native, module, true)) return SceKernelError(resolveError);
-    } else {
-        native = basePath / std::filesystem::path(reinterpret_cast<const char8_t*>(normalizedPath.c_str()));
-        if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, native, false)) return SceKernelError(containmentError);
+    } else if (const int resolveError = ResolveDirectoryPathNoFollowError_nid_no_patch(directory, path, native, false, true)) {
+        return SceKernelError(resolveError);
     }
     return OpenNativeLocked(native, flags, mode);
 #else
+    const std::filesystem::path basePath(reinterpret_cast<const char8_t*>(base));
+    std::string normalizedPath(path);
+    for (auto& character : normalizedPath) if (character == '\\') character = '/';
     const auto native = basePath / std::filesystem::path(reinterpret_cast<const char8_t*>(normalizedPath.c_str()));
     if ((flags & SCE_KERNEL_O_DIRECTORY) != 0) flags &= ~SCE_KERNEL_O_CREAT;
     if (AppArchiveHasDirectory_nid_no_patch(native)) {
@@ -1002,32 +1058,14 @@ std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence) {
         if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
         if (whence < 0 || whence > 2) {
             if (const std::int64_t error = LseekDescriptorError_nid_no_patch(d)) return error;
-            if (whence == 3 || whence == 4) {
-                if (File::IsRandomDevice(d) || File::IsNullDevice(d) || File::IsDirectoryDescriptor(d)) return SCE_KERNEL_ERROR_ENOTTY;
-                if (const auto archived = File::SeekArchivedFile(d, offset, whence)) return *archived < 0 ? SceIoErrorFromErrno(-*archived) : *archived;
-#ifdef _WIN32
-                const std::int64_t size = ::_filelengthi64(d);
-                if (size < 0) return SceIoErrorFromErrno(errno);
-                if (offset < 0 || offset >= size) return SCE_KERNEL_ERROR_ENXIO;
-                const std::int64_t target = whence == 3 ? offset : size;
-                const std::int64_t positioned = NativeLseek(d, target, 0);
-                return positioned < 0 ? SceIoErrorFromErrno(errno) : positioned;
-#else
-                struct stat status{};
-                if (::fstat(d, &status) != 0) return SceIoErrorFromErrno(errno);
-                if (!S_ISREG(status.st_mode)) return SCE_KERNEL_ERROR_ENOTTY;
-                if (offset < 0) return SCE_KERNEL_ERROR_ENXIO;
-                const int nativeWhence = whence == 3 ? SEEK_DATA : SEEK_HOLE;
-#ifdef __APPLE__
-                const auto appending = File::LockAppendingTransfer(d);
-#endif
-                const off_t positioned = ::lseek(d, static_cast<off_t>(offset), nativeWhence);
-                return positioned < 0 ? SceIoErrorFromErrno(errno) : static_cast<std::int64_t>(positioned);
-#endif
-            }
-            return SCE_KERNEL_ERROR_EINVAL;
+            if (whence != File::SeekData && whence != File::SeekHole) return SCE_KERNEL_ERROR_EINVAL;
+            if (File::IsRandomDevice(d) || File::IsNullDevice(d) || File::IsDirectoryDescriptor(d)) return SCE_KERNEL_ERROR_ENOTTY;
         }
         if (const auto archived = File::SeekArchivedFile(d, offset, whence)) return *archived < 0 ? SceIoErrorFromErrno(-*archived) : *archived;
+        if (whence == File::SeekData || whence == File::SeekHole) {
+            const std::int64_t region = NativeSeekRegion(d, offset, whence);
+            return region < 0 ? SceIoErrorFromErrno(errno) : region;
+        }
         if (const auto directory = File::SeekDirectoryDescriptor(d, offset, whence)) {
             if (*directory < 0) return SceIoErrorFromErrno(errno);
             return *directory;
@@ -1125,10 +1163,10 @@ int StatInDirectory_nid_no_patch(int directory, const char* path, FileStat* sb, 
         if (const int resolveError = ResolveDirectoryPathError_nid_no_patch(directory, path, native, true, true)) return SceKernelError(resolveError);
         return StatNative(native, !normalizedPath.empty() && normalizedPath.back() == '/', sb);
     }
-    native = basePath / std::filesystem::path(reinterpret_cast<const char8_t*>(normalizedPath.c_str()));
-    if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, native, false)) return SceKernelError(containmentError);
+    if (const int resolveError = ResolveDirectoryPathNoFollowError_nid_no_patch(directory, path, native, true, true)) return SceKernelError(resolveError);
     FileStat result{};
-    if (!File::FillLinkStat(native, &result)) return SceErrorFromErrno(errno);
+    if (!File::FillArchivedStat(native, &result) && !File::FillLinkStat(native, &result))
+        return SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno);
     if (!GuestCopyOut_nid_no_patch(sb, &result, sizeof(result))) return SceErrorFromErrno(GuestEfault);
     return 0;
 #else
@@ -1136,7 +1174,7 @@ int StatInDirectory_nid_no_patch(int directory, const char* path, FileStat* sb, 
     FileStat archived{};
     if (File::FillArchivedStat(native, &archived)) {
         if (const int containmentError = VerifyHostPathContained_nid_no_patch(basePath, native, follow)) return SceKernelError(containmentError);
-        if (follow && !normalizedPath.empty() && normalizedPath.back() == '/' && (archived.st_mode & 0170000) != 0040000)
+        if (!normalizedPath.empty() && normalizedPath.back() == '/' && (archived.st_mode & 0170000) != 0040000)
             return SceErrorFromErrno(20);
         if (sb == nullptr || !GuestCopyOut_nid_no_patch(sb, &archived, sizeof(archived))) return SceErrorFromErrno(GuestEfault);
         return 0;
