@@ -1566,7 +1566,7 @@ void CheckMemoryExports() {
             }
             void* directBase = nullptr;
             MapReceipt directReceipt{};
-            Require(DoMapDirect(&directBase, PageSize * RunPages, GuestProtReadWrite, 0, runPhys[0], PageSize, &directReceipt) == 0 &&
+            Require(DoMapDirect(&directBase, PageSize * RunPages, GuestProtReadWrite, 0, runPhys[0], PageSize, KeepMemoryType, true, &directReceipt) == 0 &&
                         directBase != nullptr && directReceipt.mappingSerial != 0,
                     "DoMapDirect for coinciding serial-unmap test failed");
             auto* directBytes = static_cast<unsigned char*>(directBase);
