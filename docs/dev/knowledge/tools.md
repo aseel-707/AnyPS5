@@ -14,7 +14,7 @@ python tools/experiment_runner.py --name pr-341-ab --game-dir <game> --libs-back
 
 ## experiment_log.py: one record per run
 
-`import-run` reads a run folder (`videoout.jsonl`, `memory.csv`, `err.log`) and appends one JSON line. `append` adds a record by hand. `summary` prints the records as Markdown for issue 176.
+`import-run` reads a run folder (`videoout.jsonl`, `memory.csv`, `err.log`) and appends one JSON line. `append` adds a record by hand. `summary` prints the records as Markdown for the area's topic issue.
 
 ```text
 python tools/experiment_log.py import-run --log <experiments.jsonl> --run-dir <run folder> --commit <sha> --prs 341
