@@ -47,6 +47,11 @@ These are the owner's standing rules for the fork, in force until he changes the
 - Do not push anything that starts CI on his desktop runner while he may be using the PC.
 - Status: in force.
 
+### 2026-12-27: game tests use the diagnosis tools
+- Every game test runs through `tools/experiment_runner.py` and logs each run with `tools/experiment_log.py`; see [tools.md](tools.md). Post the summary, never the images or captures.
+- The owner chose 24576 MiB as `experiment_runner.py`'s default memory guard for his 32 GB PC. Raising it further is still his call.
+- Status: in force.
+
 ### 2026-12-26: local runs are focused, the full suite runs on GitHub
 - Replaces "full build and all tests before opening a PR" from the 2026-12-15 plan. On 2026-12-26 two agents each ran a full build and the full test suite on the owner's PC at the same time, then waited on each other, and about half a day produced nothing.
 - On the PC, an agent builds the targets its change reaches and runs the tests it reaches, with [tools/agent_build.ps1](../../../tools/agent_build.ps1). The full Windows and Linux suites run on GitHub, and they stay required before merge.
@@ -73,7 +78,7 @@ These are the owner's standing rules for the fork, in force until he changes the
 
 ## Do not change
 
-- **The memory guard.** The owner's PC stops a run above about 17.5 GB of private memory. Never remove or loosen it; the minimum `COMMIT_HEAD` threshold he set is 1024 MiB and must not be lowered (his Opus task, issue 176 comment 7936047426).
+- **The memory guard.** The owner's PC stopped runs above about 17.5 GB of private memory while it had 16 GB of RAM; with 32 GB, `experiment_runner.py` defaults to 24576 MiB by his choice (2026-12-27). Never remove or loosen it; the minimum `COMMIT_HEAD` threshold he set is 1024 MiB and must not be lowered (his Opus task, issue 176 comment 7936047426).
 - **No title-specific code.** Never hardcode a guest address, title ID, shader address, resource size or anything one title needs; addresses from traces are evidence only.
 - **No skipped work.** Never skip a required flush, barrier, wait or writeback to gain speed, never force a fence, never fake a memory value. A faster run with a wrong picture is rejected.
 - **BDA staging stays on** unless equal correctness has been shown.
