@@ -490,7 +490,7 @@ def build_parser():
     imp.add_argument("--cache-state", choices=("auto", "cold", "warm", "unknown"), default="auto")
     imp.add_argument("--note")
 
-    sm = sub.add_parser("summary", help="Format experiment log entries for issue 176.")
+    sm = sub.add_parser("summary", help="Format experiment log entries for a topic issue.")
     sm.add_argument("--log", required=True, help="Path to local JSONL log file")
     sm.add_argument("--last", type=int, help="Show only the last N entries")
     sm.add_argument("--commit", help="Filter by commit SHA prefix")
