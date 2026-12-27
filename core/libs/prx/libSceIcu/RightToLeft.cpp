@@ -260,15 +260,32 @@ std::int32_t APS5_VABI uloc_getCharacterOrientation(const char* localeId, std::i
 }
 
 std::int32_t APS5_VABI uloc_getLineOrientation_nid_postfix(const char* localeId, std::int32_t* status) {
-    if (!status) return ULOC_LAYOUT_UNKNOWN;
     std::int32_t incoming = 0;
-    if (!CopyIn(status, incoming)) GuestFault_nid_no_patch(__func__);
+    if (!status || !CopyIn(status, incoming)) GuestFault_nid_no_patch(__func__);
     if (incoming > 0) return ULOC_LAYOUT_UNKNOWN;
     std::string copiedLocale;
     if (localeId && !CopyInCString(localeId, copiedLocale)) GuestFault_nid_no_patch(__func__);
-    const char* safeLocale = localeId ? copiedLocale.c_str() : Icu::DefaultLocaleName();
-    auto local = static_cast<UErrorCode>(incoming);
-    const ULayoutType orientation = uloc_getLineOrientation(safeLocale, &local);
+    UErrorCode local = static_cast<UErrorCode>(incoming);
+    std::int32_t result = ULOC_LAYOUT_UNKNOWN;
+    std::int32_t resolveStatus = incoming;
+    const std::string requested = localeId ? Icu::ResolveDefaultLocaleId(copiedLocale.c_str(), &resolveStatus)
+                                           : std::string(Icu::DefaultLocaleName());
+    if (resolveStatus > 0) local = static_cast<UErrorCode>(resolveStatus);
+    std::array<char, ULOC_FULLNAME_CAPACITY + 1> canonical{};
+    if (U_SUCCESS(local)) uloc_canonicalize(requested.c_str(), canonical.data(), ULOC_FULLNAME_CAPACITY, &local);
+    if (U_SUCCESS(local)) {
+        std::int32_t length = 0;
+        const UChar* value = uloc_getTableStringWithFallback(nullptr, canonical.data(), "layout", nullptr, "lines", &length, &local);
+        if (U_SUCCESS(local) && length != 0) {
+            switch (value[0]) {
+            case u'b': result = ULOC_LAYOUT_BTT; break;
+            case u'l': result = ULOC_LAYOUT_LTR; break;
+            case u'r': result = ULOC_LAYOUT_RTL; break;
+            case u't': result = ULOC_LAYOUT_TTB; break;
+            default: local = U_INTERNAL_PROGRAM_ERROR; break;
+            }
+        }
+    }
     const auto outgoing = static_cast<std::int32_t>(local);
     if (outgoing != incoming) {
         const int savedErrno = errno;
@@ -276,7 +293,7 @@ std::int32_t APS5_VABI uloc_getLineOrientation_nid_postfix(const char* localeId,
         errno = savedErrno;
         if (!copied) GuestFault_nid_no_patch(__func__);
     }
-    return static_cast<std::int32_t>(orientation);
+    return result;
 }
 
 }

@@ -1,6 +1,8 @@
 #include "prx/libSceNpSpeechToText/libSceNpSpeechToText.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include "GuardedBuffer.hpp"
+
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -41,6 +43,17 @@ void RequireAllUnimplementedThrow() {
     RequireNotImplemented(sceNpSpeechToTextStop, "sceNpSpeechToTextStop");
 }
 
+template <typename Callable>
+bool Faults(Callable&& callable, const char* function) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 } // namespace
 
 int main() {
@@ -56,7 +69,7 @@ int main() {
 
     const auto* const unmapped = reinterpret_cast<const void*>(std::uintptr_t{0x10});
     errno = sentinelErrno;
-    Require(sceNpSpeechToTextInitialize(unmapped) == invalidArgument);
+    Require(Faults([&] { sceNpSpeechToTextInitialize(unmapped); }, "sceNpSpeechToTextInitialize"));
     Require(errno == sentinelErrno);
 
 #if !defined(_WIN32)
@@ -72,7 +85,7 @@ int main() {
         straddling[2] = 0x02;
         Require(mprotect(base + pageSize, pageSize, PROT_NONE) == 0);
         errno = sentinelErrno;
-        Require(sceNpSpeechToTextInitialize(straddling) == invalidArgument);
+        Require(Faults([&] { sceNpSpeechToTextInitialize(straddling); }, "sceNpSpeechToTextInitialize"));
         Require(errno == sentinelErrno);
         Require(munmap(mapping, pageSize * 2) == 0);
     }
@@ -92,7 +105,27 @@ int main() {
     param[4] = 1;
     Require(sceNpSpeechToTextInitialize(param) == invalidArgument);
     param[4] = 0;
-
+    errno = 71;
+    Require(Faults([] { sceNpSpeechToTextInitialize(reinterpret_cast<const void*>(std::uintptr_t{0x10})); }, "sceNpSpeechToTextInitialize"));
+    Require(errno == 71);
+    {
+        GuardedBuffer guarded;
+        auto* const header = guarded.At<std::byte>(sizeof(std::uint32_t));
+        const std::uint32_t invalid = 0;
+        std::memcpy(header, &invalid, sizeof(invalid));
+        errno = 71;
+        Require(sceNpSpeechToTextInitialize(header) == invalidArgument);
+        Require(errno == 71);
+    }
+    {
+        GuardedBuffer guarded;
+        auto* const header = guarded.At<std::byte>(sizeof(std::uint32_t));
+        const std::uint32_t valid = 0x20000u;
+        std::memcpy(header, &valid, sizeof(valid));
+        errno = 71;
+        Require(Faults([&] { sceNpSpeechToTextInitialize(header); }, "sceNpSpeechToTextInitialize"));
+        Require(errno == 71);
+    }
     for (int call = 0; call < 2; ++call) {
         Require(sceNpSpeechToTextCreateContext() == notInitialized);
         Require(sceNpSpeechToTextDestroyContext() == notInitialized);
@@ -112,7 +145,7 @@ int main() {
     Require(sceNpSpeechToTextInitialize(nullptr) == invalidArgument);
     Require(errno == sentinelErrno);
     errno = sentinelErrno;
-    Require(sceNpSpeechToTextInitialize(unmapped) == invalidArgument);
+    Require(Faults([&] { sceNpSpeechToTextInitialize(unmapped); }, "sceNpSpeechToTextInitialize"));
     Require(errno == sentinelErrno);
     param[4] = 1;
     Require(sceNpSpeechToTextInitialize(param) == invalidArgument);

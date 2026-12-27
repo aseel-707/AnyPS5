@@ -163,5 +163,6 @@ extern "C" void FreeTypeUnpinLibrary_nid_no_patch(FreeType::GuestLibrary* librar
 extern "C" bool FreeTypePinFace_nid_no_patch(FreeType::GuestFaceRec* face, FreeType::GuestFace** outFace,
                                              FT_Face* outHostFace, FT_Library* outHostLibrary);
 extern "C" void FreeTypeUnpinFace_nid_no_patch(FreeType::GuestLibrary* library, FreeType::GuestFace* owner, FT_Face hostFace);
+extern "C" void FreeTypeSyncSize_nid_no_patch(FreeType::GuestFaceRec* face);
 
 #endif
