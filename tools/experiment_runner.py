@@ -20,6 +20,7 @@ MUTEX_NAME = r"Global\AnyPS5AgentBuild"
 DEFAULT_SHOT_FLIPS = (190, 210, 230, 260, 290)
 DEFAULT_IMPORT_LIMITS_GB = (5, 6, 8)
 MIN_COMMIT_HEAD_MIB = 1024
+IMAGE_SUFFIXES = (".png", ".bmp", ".jpg", ".jpeg")
 DEFAULT_ENV = {
     "APS5_OUTPUT_RESOLUTION": "1920x1080",
     "ANYPS5_PRESENT_MODE": "mailbox",
@@ -347,14 +348,16 @@ def parse_videoout_flips(videoout_path):
             if event.get("ev") == "flip_complete":
                 n = event.get("n")
                 process_us = event.get("process_us")
-                if isinstance(n, int) and isinstance(process_us, int):
+                if type(n) is int and type(process_us) is int:
                     flips[n] = process_us
     return flips
 
 
 def span_ms_per_flip(flips, start_flip, end_flip):
     if start_flip in flips and end_flip in flips and end_flip > start_flip:
-        return round((flips[end_flip] - flips[start_flip]) / 1000.0 / (end_flip - start_flip), 1)
+        delta_us = flips[end_flip] - flips[start_flip]
+        if delta_us >= 0:
+            return round(delta_us / 1000.0 / (end_flip - start_flip), 1)
     return None
 
 
@@ -382,11 +385,11 @@ def peak_up_to_flip(mem_rows, target_flip):
 
 
 def evaluate_stop_condition(private_mib, commit_head_mib, flip, elapsed_s, *, guard_mib, soft_limit_mib, target_flip, pending_shots, max_seconds):
+    if private_mib > guard_mib:
+        return f"PM guard ({guard_mib} MiB)"
     if soft_limit_mib is not None and private_mib >= soft_limit_mib and soft_limit_mib < guard_mib:
         headroom = guard_mib - private_mib
         return f"pre-guard stop ({private_mib} MiB, headroom {headroom} MiB to {guard_mib} MiB guard)"
-    if private_mib > guard_mib:
-        return f"PM guard ({guard_mib} MiB)"
     if commit_head_mib < MIN_COMMIT_HEAD_MIB:
         return f"COMMIT_HEAD guard ({MIN_COMMIT_HEAD_MIB} MiB)"
     if target_flip > 0 and flip >= target_flip and not pending_shots:
@@ -425,20 +428,16 @@ def log_run_via_tool1(log_tool_path, log_path, result):
         return
     tool = Path(log_tool_path) if log_tool_path else Path(__file__).resolve().with_name("experiment_log.py")
     if tool.is_file():
+        cache_arg = result["cache_state"] if result.get("cache_state") in ("cold", "warm") else "auto"
         cmd = [
             sys.executable,
             str(tool),
             "append",
-            "--log",
-            str(log_path),
-            "--run",
-            result["run"],
-            "--commit",
-            result["commit"],
-            "--prs",
-            ",".join(result.get("prs") or []) or "none",
-            "--cache-state",
-            result["cache_state"],
+            f"--log={log_path}",
+            f"--run={result['run']}",
+            f"--commit={result['commit']}",
+            f"--prs={','.join(result.get('prs') or []) or 'none'}",
+            f"--cache-state={cache_arg}",
         ]
         optional_flags = [
             ("--arm", result.get("arm")),
@@ -465,7 +464,7 @@ def log_run_via_tool1(log_tool_path, log_path, result):
         ]
         for flag, value in optional_flags:
             if value is not None:
-                cmd.extend([flag, str(value)])
+                cmd.append(f"{flag}={value}")
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"experiment_log.py failed ({proc.returncode}): {proc.stderr.strip()}")
@@ -494,6 +493,33 @@ def fmt_int(value):
     return "-" if value is None else str(int(value))
 
 
+def md_cell(value):
+    return str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("|", "/")
+
+
+def is_image_complete(path):
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return False
+    if size == 0:
+        return False
+    suffix = path.suffix.lower()
+    if suffix == ".png":
+        if size < 24:
+            return False
+        try:
+            with path.open("rb") as handle:
+                handle.seek(-12, os.SEEK_END)
+                tail = handle.read(12)
+            return tail[4:8] == b"IEND"
+        except OSError:
+            return False
+    if suffix == ".bmp":
+        return size >= 54
+    return True
+
+
 def format_fixed_table(results, mode):
     lines = []
     if mode == "import-sweep":
@@ -506,17 +532,17 @@ def format_fixed_table(results, mode):
             pk_str = "/".join(fmt_int(pk.get(k)) for k in ("100", "150", "200", "300", "menu"))
             cache_str = f"{r['cache_state']} ({fmt_int(r['cache_hits'])}/{fmt_int(r['cache_misses'])})"
             lines.append(
-                f"| {r['run']} | {fmt_int(r['import_limit_mib'])} | {fmt_int(r['cap_mib'])} | {pk_str} | "
+                f"| {md_cell(r['run'])} | {fmt_int(r['import_limit_mib'])} | {fmt_int(r['cap_mib'])} | {pk_str} | "
                 f"{fmt_int(pk.get('overall'))} | {fmt_int(r.get('headroom_mib'))} MiB | {fmt_int(r.get('min_commit_head_mib'))} MiB | "
-                f"{cache_str} | {ms.get('180_200') if ms.get('180_200') is not None else '-'} | "
+                f"{md_cell(cache_str)} | {ms.get('180_200') if ms.get('180_200') is not None else '-'} | "
                 f"{ms.get('200_240') if ms.get('200_240') is not None else '-'} | "
                 f"{ms.get('240_300') if ms.get('240_300') is not None else '-'} | "
-                f"{fmt_int(r.get('shots'))} | {r.get('stop') or '-'} |"
+                f"{fmt_int(r.get('shots'))} | {md_cell(r.get('stop') or '-')} |"
             )
         return "\n".join(lines)
 
     lines.append("### Fixed Experiment Table (mean and spread)")
-    lines.append("| Arm | Runs | 180-200 ms/f | 200-240 ms/f | 240-300 ms/f | Peak MiB max (100/150/200/300/menu) | Cache hits/misses (last) | Shots (flips) |")
+    lines.append("| Arm | Runs | 180-200 ms/f | 200-240 ms/f | 240-300 ms/f | Peak MiB max (100/150/200/300/menu) | Cache hits/misses | Shots (flips) |")
     lines.append("|---|---:|---|---|---|---|---|---|")
     by_arm = {}
     for r in results:
@@ -529,15 +555,18 @@ def format_fixed_table(results, mode):
         for k in ("100", "150", "200", "300", "menu"):
             vals = [x["peak_mib"].get(k) for x in items if x["peak_mib"].get(k) is not None]
             peak_max.append(str(max(vals)) if vals else "-")
+        cache_runs = ", ".join(
+            f"{fmt_int(x.get('cache_hits'))}/{fmt_int(x.get('cache_misses'))} ({x.get('cache_state')})"
+            for x in items
+        )
         last = items[-1]
-        cache_str = f"{fmt_int(last.get('cache_hits'))}/{fmt_int(last.get('cache_misses'))} ({last.get('cache_state')})"
         shot_flips = ",".join(str(f) for f in sorted(last.get("shot_flips_captured") or [])) or "-"
         lines.append(
-            f"| {arm} | {len(items)} | "
+            f"| {md_cell(arm)} | {len(items)} | "
             f"{mean_and_spread([x['ms_per_flip'].get('180_200') for x in items])} | "
             f"{mean_and_spread([x['ms_per_flip'].get('200_240') for x in items])} | "
             f"{mean_and_spread([x['ms_per_flip'].get('240_300') for x in items])} | "
-            f"{'/'.join(peak_max)} | {cache_str} | {fmt_int(last.get('shots'))} ({shot_flips}) |"
+            f"{'/'.join(peak_max)} | {md_cell(cache_runs)} | {fmt_int(last.get('shots'))} ({shot_flips}) |"
         )
     lines.append("")
     lines.append("### Per-Run Breakdown")
@@ -549,11 +578,11 @@ def format_fixed_table(results, mode):
         pk_str = "/".join(fmt_int(pk.get(k)) for k in ("100", "150", "200", "300", "menu"))
         cache_str = f"{r['cache_state']} ({fmt_int(r['cache_hits'])}/{fmt_int(r['cache_misses'])})"
         lines.append(
-            f"| {r['run']} | {r.get('arm') or '-'} | {cache_str} | "
+            f"| {md_cell(r['run'])} | {md_cell(r.get('arm') or '-')} | {md_cell(cache_str)} | "
             f"{ms.get('180_200') if ms.get('180_200') is not None else '-'} | "
             f"{ms.get('200_240') if ms.get('200_240') is not None else '-'} | "
             f"{ms.get('240_300') if ms.get('240_300') is not None else '-'} | "
-            f"{pk_str} | {fmt_int(r.get('headroom_mib'))} MiB | {fmt_int(r.get('shots'))} | {r.get('stop') or '-'} |"
+            f"{pk_str} | {fmt_int(r.get('headroom_mib'))} MiB | {fmt_int(r.get('shots'))} | {md_cell(r.get('stop') or '-')} |"
         )
     return "\n".join(lines)
 
@@ -582,9 +611,6 @@ def execute_single_run(
     is_warmup=False,
     note=None,
 ):
-    busy = check_busy_processes()
-    if busy:
-        raise RuntimeError(f"cannot start run while busy processes are active: {', '.join(busy)}")
     game = Path(game_dir)
     game_exe = game / "game.exe"
     libs_dir = game / "libs"
@@ -592,6 +618,10 @@ def execute_single_run(
         raise FileNotFoundError(f"game executable not found: {game_exe}")
     if not Path(driver_path).is_file():
         raise FileNotFoundError(f"driver not found: {driver_path}")
+    if not Path(base_libs).is_dir():
+        raise FileNotFoundError(f"base libs directory not found: {base_libs}")
+    if not Path(libs_backup).is_dir():
+        raise FileNotFoundError(f"libs backup directory not found: {libs_backup}")
 
     stamp = datetime.datetime.now().strftime("%m%d-%H%M%S")
     run_dir = Path(out_root) / f"{run_name}-{stamp}"
@@ -632,6 +662,10 @@ def execute_single_run(
     free_before = get_free_commit_mib()
 
     with build_lock(lock_file, f"experiment_runner ({run_name}, {arm})", wait_minutes=lock_wait_minutes):
+        busy = check_busy_processes()
+        if busy:
+            raise RuntimeError(f"cannot start run while busy processes are active: {', '.join(busy)}")
+        free_before = get_free_commit_mib()
         bad_pre, extra_pre = verify_libs(libs_dir, libs_backup)
         if bad_pre or extra_pre:
             raise RuntimeError(f"game libs differ from backup before run: {len(bad_pre)} differing, {len(extra_pre)} extra")
@@ -666,13 +700,17 @@ def execute_single_run(
                                 try:
                                     ev = json.loads(line)
                                     n = ev.get("n")
-                                    if isinstance(n, int) and n > last_flip:
+                                    if type(n) is int and n > last_flip:
                                         last_flip = n
                                 except json.JSONDecodeError:
                                     pass
 
-                current_files = sorted(item.name for item in shots_dir.iterdir() if item.is_file())
-                new_files = [name for name in current_files if name not in known_shots]
+                current_files = sorted(
+                    item.name
+                    for item in shots_dir.iterdir()
+                    if item.is_file() and item.suffix.lower() in IMAGE_SUFFIXES
+                )
+                new_files = [name for name in current_files if name not in known_shots and is_image_complete(shots_dir / name)]
                 if new_files:
                     for name in new_files:
                         known_shots.add(name)
@@ -681,6 +719,7 @@ def execute_single_run(
                             active_shot_flip = None
 
                 if active_shot_flip is not None and time.monotonic() >= active_shot_deadline:
+                    trigger_path.unlink(missing_ok=True)
                     active_shot_flip = None
 
                 if active_shot_flip is None and pending_flips and last_flip >= pending_flips[0]:
@@ -763,7 +802,9 @@ def execute_single_run(
     menu_vals = [row["private_mib"] for row in mem_rows if row["flip"] >= 180]
     overall_peak = max((row["private_mib"] for row in mem_rows), default=None)
     min_head = min((row["commit_head"] for row in mem_rows), default=None)
-    shot_count = sum(1 for item in shots_dir.iterdir() if item.is_file())
+    shot_count = sum(
+        1 for item in shots_dir.iterdir() if item.is_file() and item.suffix.lower() in IMAGE_SUFFIXES
+    )
     import_mib = int(settings["APS5_HOST_IMPORT_MIB"]) if settings.get("APS5_HOST_IMPORT_MIB", "").isdigit() else None
     vram_mib = int(settings["APS5_DEVICE_LOCAL_BUDGET_MIB"]) if settings.get("APS5_DEVICE_LOCAL_BUDGET_MIB", "").isdigit() else None
 
@@ -836,6 +877,7 @@ def build_parser():
     parser.add_argument("--src-b", help="Optional source worktree for arm B")
     parser.add_argument("--build-b", help="Optional build directory for arm B")
     parser.add_argument("--agent", default="Gemini", help="Agent name passed to agent_build.ps1")
+    parser.add_argument("--build-base", default="origin/main", help="Base ref passed to agent_build.ps1 -Base")
     parser.add_argument("--build-tests", default="", help="Optional -Tests regex passed to agent_build.ps1")
     parser.add_argument("--jobs", type=int, default=12, help="Parallel build jobs for agent_build.ps1")
     parser.add_argument("--skip-build", action="store_true", help="Skip calling agent_build.ps1 and reuse built drivers")
@@ -863,11 +905,17 @@ def main(argv=None):
     try:
         if args.repeats < 1:
             raise ValueError("--repeats must be >= 1")
+        if args.seconds < 1:
+            raise ValueError("--seconds must be >= 1")
+        if args.lock_wait_minutes <= 0:
+            raise ValueError("--lock-wait-minutes must be > 0")
         if args.guard_mib < 1024:
             raise ValueError("--guard-mib must be >= 1024")
         if args.stop_before_guard_mib < 0 or args.stop_before_guard_mib >= args.guard_mib:
             raise ValueError("--stop-before-guard-mib must be in [0, guard_mib)")
         shot_flips = parse_int_csv(args.shot_flips, "--shot-flips", minimum=1)
+        if args.target_flip > 0 and max(shot_flips) > args.target_flip:
+            raise ValueError(f"--shot-flips max ({max(shot_flips)}) exceeds --target-flip ({args.target_flip})")
         import_limits_gb = parse_int_csv(args.import_limits_gb, "--import-limits-gb", minimum=1)
         env_common = parse_kv_list(args.env_common)
         env_a = parse_kv_list(args.env_a)
@@ -884,9 +932,9 @@ def main(argv=None):
         if not args.agent_build or not args.src_a or not args.build_a:
             print("error: --agent-build, --src-a, and --build-a are required unless --skip-build is set", file=sys.stderr)
             return 2
-        build_via_agent_build(args.agent_build, args.src_a, args.build_a, args.agent, args.build_tests, args.jobs)
+        build_via_agent_build(args.agent_build, args.src_a, args.build_a, args.agent, args.build_tests, args.jobs, base=args.build_base)
         if args.mode == "ab" and not args.only_a and args.src_b and args.build_b:
-            build_via_agent_build(args.agent_build, args.src_b, args.build_b, args.agent, args.build_tests, args.jobs)
+            build_via_agent_build(args.agent_build, args.src_b, args.build_b, args.agent, args.build_tests, args.jobs, base=args.build_base)
 
     commit = args.commit or detect_git_commit(args.src_a)
     soft_limit = args.guard_mib - args.stop_before_guard_mib if args.mode == "import-sweep" and args.stop_before_guard_mib > 0 else None
@@ -894,7 +942,11 @@ def main(argv=None):
 
     if not args.no_warmup:
         warmup_targets = [("A", args.driver_a, args.cache_dir_a, {**env_common, **env_a})]
-        if args.mode == "ab" and not args.only_a and (Path(driver_b) != Path(args.driver_a) or Path(cache_b) != Path(args.cache_dir_a)):
+        if args.mode == "ab" and not args.only_a and (
+            Path(driver_b) != Path(args.driver_a)
+            or Path(cache_b) != Path(args.cache_dir_a)
+            or env_a != env_b
+        ):
             warmup_targets.append(("B", driver_b, cache_b, {**env_common, **env_b}))
         for label, drv, cdir, wenv in warmup_targets:
             print(f"[warmup] Warming shader cache for arm {label} in {cdir} before timed runs...", flush=True)
