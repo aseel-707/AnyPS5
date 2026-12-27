@@ -198,6 +198,48 @@ class ExtractionTests(unittest.TestCase):
                     extract_game(source)
                 self.assertEqual(list(source.parent.iterdir()), [source])
 
+    def test_signatures(self):
+        from extract_game import detect_format
+        for sig, kind in ((b"7z\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07\x01\0", "rar5"),
+                          (b"Rar!\x1a\x07\0", "rar"), (bytes(3) + b"NTFS    ", "ntfs"),
+                          (bytes(82) + b"FAT32   ", "fat"), (bytes(32769) + b"CD001", "iso"),
+                          (bytes(32769) + b"BEA01", "udf"), (b"\x28\xb5\x2f\xfd", "zstd")):
+            self.assertEqual(detect_format(sig), kind)
+
+    def test_unsafe_listing(self):
+        from extract_game import external_entries
+        for field in ("Symbolic Link = x", "Hard Link = x", "Encrypted = +", "Alternate Stream = +",
+                      "Path = other", "Split After = +", "invalid"):
+            with self.assertRaises(ValueError):
+                list(external_entries(f"Path = file\nSize = 1\n{field}\n\n"))
+
+    def test_external(self):
+        import subprocess
+        from extract_game import find_7zip
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "app0").mkdir()
+            (root / "app0/eboot.bin").write_bytes(b"boot")
+            (root / "app0/other").write_bytes(b"other")
+            source = root / "game.bin"
+            subprocess.run([find_7zip(), "a", "-t7z", str(source), "app0"], cwd=root,
+                           stdout=subprocess.DEVNULL, check=True)
+            output = extract_game(source)
+            self.assertEqual((output / "app0/eboot.bin").read_bytes(), b"boot")
+            self.assertEqual((output / "app0/other").read_bytes(), b"other")
+
+    def test_zstd(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "game.zip.zst"
+            inner = io.BytesIO()
+            with zipfile.ZipFile(inner, "w") as archive:
+                archive.writestr("eboot.bin", b"boot")
+            data = inner.getvalue()
+            source.write_bytes(b"\x28\xb5\x2f\xfd\x20" + bytes([len(data)]) +
+                               (len(data) * 8 + 1).to_bytes(3, "little") + data)
+            result = extract_game(source)
+            self.assertEqual(next(result.rglob("eboot.bin")).read_bytes(), b"boot")
+
     def test_existing_output(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "dump"

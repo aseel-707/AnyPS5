@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import tarfile
 import tempfile
 import zipfile
@@ -63,9 +64,108 @@ def detect_format(header):
         return "exfat"
     if header.startswith((b"PK\x03\x04", b"PK\x05\x06")):
         return "zip"
-    if header[257:262] == b"ustar" or header.startswith((b"\x1f\x8b", b"BZh", b"\xfd7zXZ\0")):
+    if header[257:262] == b"ustar" or header.startswith((b"\x1f\x8b\x08", b"BZh", b"\xfd7zXZ\0")):
         return "tar"
+    for magic, kind in ((b"7z\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07\x01\0", "rar5"),
+                        (b"Rar!\x1a\x07\0", "rar"), (b"\x28\xb5\x2f\xfd", "zstd")):
+        if header.startswith(magic):
+            return kind
+    if header[3:11] == b"NTFS    ":
+        return "ntfs"
+    if header[82:90] == b"FAT32   " or header[54:62] in (b"FAT12   ", b"FAT16   "):
+        return "fat"
+    if header[32769:32774] == b"BEA01":
+        return "udf"
+    if header[32769:32774] == b"CD001":
+        return "iso"
     return None
+
+
+def first_part(source):
+    match = re.fullmatch(r"(.+\.part)([0-9]+)(\.rar)", source.name, re.I)
+    if not match:
+        return source
+    prefix, number, suffix = match.groups()
+    first = source.with_name(prefix + "1".zfill(len(number)) + suffix)
+    if not first.is_file():
+        first = source.with_name(prefix + "1" + suffix)
+    require(first.is_file(), f"Missing first RAR volume for {source.name}")
+    return first
+
+
+def find_7zip():
+    if os.name == "nt":
+        for key in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+            if os.environ.get(key):
+                path = Path(os.environ[key]) / "7-Zip/7z.exe"
+                if path.is_file():
+                    return str(path)
+    else:
+        path = shutil.which("7zz") or shutil.which("7z")
+        if path:
+            return path
+    raise RuntimeError("Install 7-Zip to read this archive or disk image")
+
+
+@contextmanager
+def run_7zip(source, kind, *args):
+    command = [find_7zip(), *args, "-t" + kind, "-sccUTF-8", "-spd", "--", str(source)]
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as process:
+        try:
+            yield process.stdout
+        finally:
+            process.stdout.close()
+        if process.wait():
+            raise ValueError(f"7-Zip could not read {source.name}. Check all parts and archive integrity.")
+
+
+def external_entries(listing):
+    for block in listing.replace("\r\n", "\n").strip("\n").split("\n\n"):
+        if not block:
+            continue
+        fields = {}
+        for line in block.split("\n"):
+            key, sep, value = line.partition(" = ")
+            require(sep and key not in fields, "Invalid 7-Zip listing")
+            fields[key] = value
+        name = fields.get("Path")
+        require(name and not name.startswith("@"), "Invalid 7-Zip member name")
+        for field in ("Encrypted", "Alternate Stream", "Split Before", "Split After", "Symbolic Link",
+                      "Hard Link", "Copy Link", "Reparse Point"):
+            require(fields.get(field, "") in ("", "-"), f"Unsupported {field} in {name!r}")
+        attrs = fields.get("Attributes", "")
+        require(not any(mode.startswith("l") for mode in attrs.split()), f"Link in {name!r}")
+        directory = fields.get("Folder") == "+" or attrs.startswith("D")
+        size = fields.get("Size", "")
+        require(directory or size.isdecimal(), f"Missing size for {name!r}")
+        yield name, directory, 0 if directory else int(size), fields.get("CRC", "")
+
+
+def extract_external(source, kind, output, roots, candidates):
+    if kind == "zstd":
+        path = output / safe_name(source.stem)
+        with run_7zip(source, kind, "x", "-so") as src:
+            copy_member(src, path, None, roots, candidates)
+        return
+    with run_7zip(source, kind, "l", "-ba", "-slt") as stream:
+        listing = stream.read().decode("utf-8")
+    entries = {}, set()
+    files = []
+    for name, directory, size, crc in external_entries(listing):
+        path = member(output, name.replace("\\", "/"), directory, entries)
+        if not directory:
+            files.append((name, path, size, crc))
+    check_space(output, sum(size for _, _, size, _ in files))
+    if files and all(crc or not size for _, _, size, crc in files):
+        with run_7zip(source, kind, "x", "-so") as src:
+            for _, path, size, crc in files:
+                copy_member(src, path, size, roots, candidates, crc)
+            require(not src.read(1), "Unexpected data after last archive member")
+        return
+    for name, path, size, crc in files:
+        with run_7zip(source, kind, "x", "-so", "-i!" + name) as src:
+            copy_member(src, path, size, roots, candidates, crc)
+            require(not src.read(1), f"Unexpected data after {name!r}")
 
 
 def member(output, name, directory, entries):
@@ -93,15 +193,25 @@ def member(output, name, directory, entries):
     return path
 
 
-def copy_member(src, path, size, roots, candidates):
+def copy_member(src, path, size, roots, candidates, crc=""):
     with path.open("xb") as dst:
-        header = src.read(512)
-        dst.write(header)
-        shutil.copyfileobj(src, dst, 1 << 20)
-        require(dst.tell() == size, f"Wrong size for {path.name!r}")
+        header = src.read(32774 if size is None else min(size, 32774))
+        chunk = header
+        checksum = 0
+        while chunk:
+            require(size is None or dst.tell() + len(chunk) <= size, f"Excess data in {path.name!r}")
+            dst.write(chunk)
+            if crc:
+                checksum = zlib.crc32(chunk, checksum)
+            chunk = src.read(1 << 20 if size is None else min(size - dst.tell(), 1 << 20))
+        require(size is None or dst.tell() == size, f"Wrong size for {path.name!r}")
+        require(not crc or checksum == int(crc, 16), f"CRC mismatch in {path.name!r}")
     if path.name.casefold() == "eboot.bin":
         roots.add(path.parent)
-    elif detect_format(header) or path.suffix.lower() in (".zip", ".exfat", ".001"):
+    elif re.fullmatch(r"\.[0-9]{3,}", path.suffix):
+        if int(path.suffix[1:]) == 1:
+            candidates.append(path)
+    elif detect_format(header) or path.suffix.lower() in (".zip", ".exfat", ".iso", ".img", ".7z", ".rar", ".zst"):
         candidates.append(path)
 
 
@@ -155,7 +265,7 @@ def extract_volume(volume, output, roots, candidates):
                 stage(volume, entry, path)
                 if entry.name.casefold() == "eboot.bin":
                     roots.add(folder)
-                elif path.suffix.lower() in (".zip", ".exfat", ".img", ".tar", ".tgz", ".001"):
+                elif path.suffix.lower() in (".zip", ".exfat", ".img", ".tar", ".tgz", ".001", ".iso", ".7z", ".rar", ".zst"):
                     candidates.append(path)
 
 
@@ -184,21 +294,24 @@ def create_output(source):
 def unpack_layer(source, output, roots):
     candidates = []
     with joined_source(source, output) as joined, joined.open("rb") as stream:
-        kind = detect_format(stream.read(512))
+        kind = detect_format(stream.read(32774))
         stream.seek(0)
         if kind == "exfat":
             extract_volume(Volume(stream), output, roots, candidates)
         elif kind == "tar":
             extract_tar(stream, output, roots, candidates)
-        elif kind == "zip" or zipfile.is_zipfile(stream):
+        elif kind == "zip" or (not kind and zipfile.is_zipfile(stream)):
             with zipfile.ZipFile(stream) as archive:
                 extract_zip(archive, output, roots, candidates)
+        elif kind:
+            extract_external(joined, kind, output, roots, candidates)
         else:
             raise ValueError(f"Unrecognized game archive or image in {source}")
     return candidates
 
 
 def extract_game(source, output=None, *, nested=True, report=None):
+    source = first_part(source)
     if output is None:
         output = create_output(source)
     else:
@@ -213,12 +326,17 @@ def extract_game(source, output=None, *, nested=True, report=None):
                 report(f"Extracting {current.name}")
             candidates = unpack_layer(current, folder, roots)
             if nested:
+                scheduled = set()
                 for path in candidates:
                     if any(parent in roots for parent in path.parents):
                         continue
+                    path = first_part(path)
+                    if path in scheduled:
+                        continue
+                    scheduled.add(path)
                     if path.suffix.lower() == ".img":
                         with path.open("rb") as stream:
-                            if stream.read(11)[3:] != b"EXFAT   " and not zipfile.is_zipfile(stream):
+                            if not detect_format(stream.read(32774)) and not zipfile.is_zipfile(stream):
                                 continue
                     pending.append((path, create_output(path)))
         if report:
