@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 import zlib
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
@@ -163,6 +163,56 @@ class ScreenshotMetricsTests(unittest.TestCase):
             rows = json.loads(stdout.getvalue())
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["flip"], 190)
+
+    def test_pairs_directories_by_filename_flip_and_rejects_corrupt_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cand_dir = root / "cand"
+            ref_dir = root / "ref"
+            cand_dir.mkdir()
+            ref_dir.mkdir()
+            px = bytearray([80, 90, 100] * (32 * 32))
+            make_bmp(cand_dir / "runA-flip190.bmp", 32, 32, px)
+            make_bmp(ref_dir / "runB-flip190.bmp", 32, 32, px)
+            make_bmp(cand_dir / "replay-0.bmp", 32, 32, px)
+            make_bmp(ref_dir / "reference-0.bmp", 32, 32, px)
+            pairs = sm.pair_paths(cand_dir, ref_dir)
+            self.assertEqual([(f, c.name, r.name) for f, c, r in pairs], [
+                (0, "replay-0.bmp", "reference-0.bmp"),
+                (190, "runA-flip190.bmp", "runB-flip190.bmp"),
+            ])
+
+            corrupt_png = root / "corrupt.png"
+            corrupt_png.write_bytes(
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0))
+                + _png_chunk(b"IDAT", b"not-zlib")
+                + _png_chunk(b"IEND", b"")
+            )
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                rc_bad = sm.main(["--candidate", str(corrupt_png), "--pure-python"])
+            self.assertEqual(rc_bad, 2)
+            self.assertIn("corrupt PNG", stderr.getvalue())
+
+            trunc_png = root / "trunc.png"
+            trunc_png.write_bytes(
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0))
+                + _png_chunk(b"IDAT", zlib.compress(b"\x00\x01\x02"))
+                + _png_chunk(b"IEND", b"")
+            )
+            stderr2 = io.StringIO()
+            with redirect_stderr(stderr2):
+                rc_trunc = sm.main(["--candidate", str(trunc_png), "--pure-python"])
+            self.assertEqual(rc_trunc, 2)
+            self.assertIn("truncated PNG", stderr2.getvalue())
+
+            stderr3 = io.StringIO()
+            with redirect_stderr(stderr3):
+                rc_neg = sm.main(["--candidate", str(cand_dir / "replay-0.bmp"), "--dark-region=-0.1,0.2,0.2,0.2"])
+            self.assertEqual(rc_neg, 2)
+            self.assertIn("non-negative", stderr3.getvalue())
 
 
 if __name__ == "__main__":

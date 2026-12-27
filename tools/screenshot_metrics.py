@@ -3,6 +3,7 @@ import collections
 import json
 import math
 import os
+import re
 import struct
 import sys
 import zlib
@@ -12,6 +13,8 @@ from pathlib import Path
 IMAGE_SUFFIXES = (".png", ".bmp")
 PIXEL_FORMAT_24BPP_RGB = 0x00021808
 IMAGE_LOCK_MODE_READ = 1
+FLIP_NAME_RE = re.compile(r"(?:^|[-_])flip[-_]?(\d+)(?:\D|$)", re.IGNORECASE)
+REPLAY_INDEX_RE = re.compile(r"^(?:replay|reference)-(\d+)$", re.IGNORECASE)
 
 
 class Image:
@@ -69,19 +72,29 @@ def read_png_bytes_pure(data):
     compressed = bytearray()
     while pos + 8 <= len(data):
         length, kind = struct.unpack_from(">I4s", data, pos)
+        if pos + 12 + length > len(data):
+            raise ValueError("truncated PNG chunk")
         body = data[pos + 8:pos + 8 + length]
         pos += 12 + length
         if kind == b"IHDR":
+            if len(body) != 13:
+                raise ValueError("invalid PNG IHDR length")
             width, height, depth, color, _, _, interlace = struct.unpack(">IIBBBBB", body)
         elif kind == b"IDAT":
             compressed += body
         elif kind == b"IEND":
             break
-    if width is None or depth != 8 or color not in (2, 6) or interlace != 0:
+    if width is None or width <= 0 or height <= 0 or depth != 8 or color not in (2, 6) or interlace != 0:
         raise ValueError("unsupported PNG (8-bit RGB or RGBA, non-interlaced only)")
     channels = 3 if color == 2 else 4
-    raw = zlib.decompress(bytes(compressed))
+    try:
+        raw = zlib.decompress(bytes(compressed))
+    except zlib.error as error:
+        raise ValueError(f"corrupt PNG compressed data: {error}") from error
     stride = width * channels
+    expected_len = height * (1 + stride)
+    if len(raw) < expected_len:
+        raise ValueError("truncated PNG scanline data")
     previous = bytearray(stride)
     pixels = bytearray(width * height * 3)
     pos = 0
@@ -147,6 +160,29 @@ def _read_png_gdiplus(path):
         ]
 
     gdiplus = ctypes.WinDLL("gdiplus")
+    gdiplus.GdiplusStartup.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(GdiplusStartupInput), ctypes.c_void_p]
+    gdiplus.GdiplusStartup.restype = ctypes.c_int
+    gdiplus.GdiplusShutdown.argtypes = [ctypes.c_size_t]
+    gdiplus.GdiplusShutdown.restype = None
+    gdiplus.GdipCreateBitmapFromFile.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    gdiplus.GdipCreateBitmapFromFile.restype = ctypes.c_int
+    gdiplus.GdipGetImageWidth.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.UINT)]
+    gdiplus.GdipGetImageWidth.restype = ctypes.c_int
+    gdiplus.GdipGetImageHeight.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.UINT)]
+    gdiplus.GdipGetImageHeight.restype = ctypes.c_int
+    gdiplus.GdipBitmapLockBits.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(Rect),
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.POINTER(BitmapData),
+    ]
+    gdiplus.GdipBitmapLockBits.restype = ctypes.c_int
+    gdiplus.GdipBitmapUnlockBits.argtypes = [ctypes.c_void_p, ctypes.POINTER(BitmapData)]
+    gdiplus.GdipBitmapUnlockBits.restype = ctypes.c_int
+    gdiplus.GdipDisposeImage.argtypes = [ctypes.c_void_p]
+    gdiplus.GdipDisposeImage.restype = ctypes.c_int
+
     token = ctypes.c_size_t()
     startup_input = GdiplusStartupInput(1, None, False, False)
     if gdiplus.GdiplusStartup(ctypes.byref(token), ctypes.byref(startup_input), None) != 0:
@@ -155,7 +191,7 @@ def _read_png_gdiplus(path):
     locked = False
     bdata = BitmapData()
     try:
-        if gdiplus.GdipCreateBitmapFromFile(ctypes.c_wchar_p(str(Path(path).resolve())), ctypes.byref(bitmap)) != 0:
+        if gdiplus.GdipCreateBitmapFromFile(str(Path(path).resolve()), ctypes.byref(bitmap)) != 0:
             return None
         width = wintypes.UINT()
         height = wintypes.UINT()
@@ -165,14 +201,19 @@ def _read_png_gdiplus(path):
             return None
         w = int(width.value)
         h = int(height.value)
+        if w <= 0 or h <= 0:
+            return None
         rect = Rect(0, 0, w, h)
         if gdiplus.GdipBitmapLockBits(bitmap, ctypes.byref(rect), IMAGE_LOCK_MODE_READ, PIXEL_FORMAT_24BPP_RGB, ctypes.byref(bdata)) != 0:
             return None
         locked = True
         stride = bdata.Stride
         abs_stride = abs(stride)
+        if not bdata.Scan0 or abs_stride < w * 3:
+            return None
         total = abs_stride * h
-        raw = (ctypes.c_ubyte * total).from_address(bdata.Scan0)
+        base_addr = bdata.Scan0 if stride >= 0 else bdata.Scan0 - (h - 1) * abs_stride
+        raw = (ctypes.c_ubyte * total).from_address(base_addr)
         buf = memoryview(raw).tobytes()
         pixels = bytearray(w * h * 3)
         row_rgb = w * 3
@@ -220,6 +261,8 @@ def parse_region_spec(spec):
         raise ValueError(f"invalid region specification: {spec!r}")
     if any(not math.isfinite(v) for v in vals):
         raise ValueError(f"region coordinates must be finite: {spec!r}")
+    if vals[0] < 0 or vals[1] < 0:
+        raise ValueError(f"region x and y must be non-negative: {spec!r}")
     if vals[2] <= 0 or vals[3] <= 0:
         raise ValueError(f"region width and height must be positive: {spec!r}")
     return tuple(vals)
@@ -533,18 +576,44 @@ def list_images(directory):
     )
 
 
+def extract_flip_from_name(path_or_name):
+    stem = Path(path_or_name).stem
+    match = FLIP_NAME_RE.search(stem)
+    if match:
+        return int(match.group(1))
+    replay_match = REPLAY_INDEX_RE.match(stem)
+    if replay_match:
+        return int(replay_match.group(1))
+    return None
+
+
 def pair_run_directories(cand_run, ref_run):
-    cand_meta = json.loads((Path(cand_run) / "shots.json").read_text(encoding="utf-8-sig"))
-    ref_meta = json.loads((Path(ref_run) / "shots.json").read_text(encoding="utf-8-sig"))
+    cand_meta_path = Path(cand_run) / "shots.json"
+    ref_meta_path = Path(ref_run) / "shots.json"
+    if not cand_meta_path.is_file() or not ref_meta_path.is_file():
+        return pair_paths(Path(cand_run) / "shots", Path(ref_run) / "shots")
+    cand_meta = json.loads(cand_meta_path.read_text(encoding="utf-8-sig"))
+    ref_meta = json.loads(ref_meta_path.read_text(encoding="utf-8-sig"))
     cand_flips = cand_meta.get("flips") or {}
     ref_flips = ref_meta.get("flips") or {}
-    common = sorted(set(cand_flips.keys()) & set(ref_flips.keys()), key=lambda k: int(k))
+    cand_by_int = {}
+    for key, val in cand_flips.items():
+        try:
+            cand_by_int[int(key)] = val
+        except (TypeError, ValueError):
+            continue
+    ref_by_int = {}
+    for key, val in ref_flips.items():
+        try:
+            ref_by_int[int(key)] = val
+        except (TypeError, ValueError):
+            continue
     pairs = []
-    for flip_key in common:
-        cpath = Path(cand_run) / "shots" / cand_flips[flip_key]
-        rpath = Path(ref_run) / "shots" / ref_flips[flip_key]
+    for flip_num in sorted(set(cand_by_int.keys()) & set(ref_by_int.keys())):
+        cpath = Path(cand_run) / "shots" / cand_by_int[flip_num]
+        rpath = Path(ref_run) / "shots" / ref_by_int[flip_num]
         if cpath.is_file() and rpath.is_file():
-            pairs.append((int(flip_key), cpath, rpath))
+            pairs.append((flip_num, cpath, rpath))
     return pairs
 
 
@@ -554,25 +623,34 @@ def pair_paths(candidate, reference):
     if cand.is_file():
         if ref is not None and not ref.is_file():
             raise ValueError(f"reference must be a file when candidate is a file: {ref}")
-        return [(None, cand, ref)]
+        return [(extract_flip_from_name(cand.name), cand, ref)]
     if not cand.is_dir():
         raise ValueError(f"candidate path does not exist: {cand}")
     cand_files = list_images(cand)
     if ref is None:
-        return [(None, item, None) for item in cand_files]
+        return [(extract_flip_from_name(item.name), item, None) for item in cand_files]
     if ref.is_file():
-        return [(None, item, ref) for item in cand_files]
+        return [(extract_flip_from_name(item.name), item, ref) for item in cand_files]
     if not ref.is_dir():
         raise ValueError(f"reference path does not exist: {ref}")
-    ref_map = {item.name: item for item in list_images(ref)}
+    ref_files = list_images(ref)
+    ref_map = {item.name: item for item in ref_files}
+    ref_by_flip = {}
+    for item in ref_files:
+        flip = extract_flip_from_name(item.name)
+        if flip is not None and flip not in ref_by_flip:
+            ref_by_flip[flip] = item
     pairs = []
     for item in cand_files:
+        flip = extract_flip_from_name(item.name)
         if item.name in ref_map:
-            pairs.append((None, item, ref_map[item.name]))
+            pairs.append((flip, item, ref_map[item.name]))
         elif item.name.startswith("replay-"):
             alt = "reference-" + item.name[len("replay-"):]
             if alt in ref_map:
-                pairs.append((None, item, ref_map[alt]))
+                pairs.append((flip, item, ref_map[alt]))
+        elif flip is not None and flip in ref_by_flip:
+            pairs.append((flip, item, ref_by_flip[flip]))
     return pairs
 
 
@@ -600,8 +678,9 @@ def format_table(rows):
         "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in rows:
+        safe_name = str(r["name"]).replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("|", "/")
         lines.append(
-            f"| {fmt_val(r['flip'])} | {r['name']} | {fmt_val(r['dark_pixels'])} | "
+            f"| {fmt_val(r['flip'])} | {safe_name} | {fmt_val(r['dark_pixels'])} | "
             f"{fmt_val(r['dark_excess_vs_ref'])} | {fmt_val(r['largest_dark_patch_px'])} | "
             f"{fmt_val(r['bg_mae'])} | {fmt_val(r['bg_changed_percent'])} | {fmt_val(r['bg_max_diff'])} | "
             f"{fmt_val(r['colored_line_pixels'])} | {fmt_val(r['colored_line_components'])} | "
@@ -639,6 +718,10 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.dark_stride < 1 or args.bg_stride < 1 or args.line_stride < 1:
+            raise ValueError("stride values must be >= 1")
+        if args.min_line_span_px < 1:
+            raise ValueError("--min-line-span-px must be >= 1")
         dark_region = None
         bg_regions = []
         line_region = (0.0, 0.0, 1.0, 1.0)
