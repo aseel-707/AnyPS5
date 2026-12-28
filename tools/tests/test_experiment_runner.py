@@ -16,6 +16,9 @@ import experiment_runner as runner
 
 
 class ExperimentRunnerTests(unittest.TestCase):
+    def test_default_host_import_limit_is_8_gb(self):
+        self.assertEqual(runner.DEFAULT_ENV["APS5_HOST_IMPORT_MIB"], "8192")
+
     def test_alternating_schedule_and_import_sweep_schedule(self):
         ab = runner.build_schedule("ab", 3, only_a=False)
         self.assertEqual([s["arm"] for s in ab], ["A", "B", "A", "B", "A", "B"])
