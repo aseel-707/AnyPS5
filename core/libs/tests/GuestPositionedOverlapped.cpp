@@ -17,6 +17,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -361,6 +362,92 @@ void CheckReopenFallback(const std::filesystem::path& root) {
 }
 #endif
 
+void CheckAppendOnlyFiles(const std::filesystem::path& root) {
+    const auto file = root / "append-only.bin";
+    {
+        std::ofstream stream(file, std::ios::binary);
+        stream << "HEAD";
+        Require(stream.good());
+    }
+    const int fd = sceKernelOpen(file.string().c_str(), SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_APPEND, 0);
+    Require(fd >= 0);
+    Require(sceKernelLseek(fd, 2, SEEK_SET) == 2);
+    Require(sceKernelPwrite(fd, "TAIL", 4, 0) == 4);
+    Require(sceKernelLseek(fd, 0, SEEK_CUR) == 2);
+    char part1[2]{'1', '2'};
+    char part2[2]{'3', '4'};
+    const KernelIovec iov[2]{{part1, sizeof(part1)}, {part2, sizeof(part2)}};
+    Require(sceKernelPwritev(fd, iov, 2, 0) == 4);
+    Require(sceKernelLseek(fd, 0, SEEK_CUR) == 2);
+    char aioBuf[2]{'5', '6'};
+    KernelAioResult res{-1, 0};
+    KernelAioRwRequest req{0, sizeof(aioBuf), aioBuf, &res, fd};
+    std::int32_t id = 0;
+    Require(sceKernelAioSubmitWriteCommands(&req, 1, 1, &id) == 0);
+    Require(res.state == 3 && res.return_value == 2);
+    DeleteAioRequest(id);
+    Require(sceKernelLseek(fd, 0, SEEK_CUR) == 2);
+    char byte = 0;
+    Require(sceKernelPread(fd, &byte, 1, 0) == SCE_KERNEL_ERROR_EBADF);
+    Require(sceKernelClose(fd) == 0);
+
+    std::string contents;
+    {
+        std::ifstream stream(file, std::ios::binary);
+        Require(static_cast<bool>(stream));
+        contents.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+    }
+    Require(contents == "HEADTAIL123456");
+
+    constexpr int FSetfl = 4;
+    const int toggleFd = sceKernelOpen(file.string().c_str(), SCE_KERNEL_O_RDWR, 0);
+    Require(toggleFd >= 0);
+    char probe[4]{};
+    Require(sceKernelPread(toggleFd, probe, sizeof(probe), 0) == 4);
+    Require(std::memcmp(probe, "HEAD", 4) == 0);
+    Require(fcntl_nid_postfix(toggleFd, FSetfl, SCE_KERNEL_O_APPEND) == 0);
+    Require(sceKernelLseek(toggleFd, 3, SEEK_SET) == 3);
+    Require(sceKernelPwrite(toggleFd, "78", 2, 0) == 2);
+    Require(sceKernelLseek(toggleFd, 0, SEEK_CUR) == 3);
+    Require(sceKernelClose(toggleFd) == 0);
+    {
+        std::ifstream stream(file, std::ios::binary);
+        Require(static_cast<bool>(stream));
+        contents.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+    }
+    Require(contents == "HEADTAIL12345678");
+
+#ifdef _WIN32
+    const auto winFile = root / "append-only-win.bin";
+    {
+        std::ofstream stream(winFile, std::ios::binary);
+        stream << "HEAD";
+        Require(stream.good());
+    }
+    const HANDLE handle = ::CreateFileW(winFile.c_str(), FILE_APPEND_DATA | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Require(handle != INVALID_HANDLE_VALUE);
+    const int winFd = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle), _O_WRONLY | _O_APPEND | _O_BINARY);
+    Require(winFd >= 0);
+    Require(sceKernelLseek(winFd, 2, SEEK_SET) == 2);
+    Require(sceKernelPwrite(winFd, "TAIL", 4, 0) == 4);
+    Require(sceKernelLseek(winFd, 0, SEEK_CUR) == 2);
+    KernelAioResult winRes{-1, 0};
+    KernelAioRwRequest winReq{0, sizeof(aioBuf), aioBuf, &winRes, winFd};
+    std::int32_t winId = 0;
+    Require(sceKernelAioSubmitWriteCommands(&winReq, 1, 1, &winId) == 0);
+    Require(winRes.state == 3 && winRes.return_value == 2);
+    DeleteAioRequest(winId);
+    Require(sceKernelLseek(winFd, 0, SEEK_CUR) == 2);
+    Require(sceKernelClose(winFd) == 0);
+    {
+        std::ifstream stream(winFile, std::ios::binary);
+        Require(static_cast<bool>(stream));
+        contents.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+    }
+    Require(contents == "HEADTAIL56");
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -370,6 +457,7 @@ int main() {
     CheckConcurrentPositionedAndAio(root);
     CheckPosixSemantics(root);
     CheckDupAndConcurrentClose(root);
+    CheckAppendOnlyFiles(root);
 #ifdef _WIN32
     CheckReopenFallback(root);
 #endif

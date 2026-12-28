@@ -188,6 +188,7 @@ bool TryQueryHandleAccess(HANDLE handle, ACCESS_MASK& access) {
 std::shared_ptr<CompanionHandle> TryOpenCompanion(HANDLE handle) {
     ACCESS_MASK granted = 0;
     if (!TryQueryHandleAccess(handle, granted)) return nullptr;
+    if ((granted & FILE_APPEND_DATA) != 0 && (granted & FILE_WRITE_DATA) == 0) return nullptr;
     DWORD desired = 0;
     if ((granted & FILE_READ_DATA) != 0) desired |= FILE_READ_DATA;
     if ((granted & FILE_WRITE_DATA) != 0) desired |= FILE_WRITE_DATA;
@@ -593,7 +594,7 @@ static int NativeWriteErrno(DWORD error) {
     }
 }
 
-static std::int64_t NativeOverlappedTransfer(HANDLE companionHandle, void* buf, std::size_t nbytes, std::int64_t offset, bool write, bool appends) {
+static std::int64_t NativeOverlappedTransfer(HANDLE companionHandle, void* buf, std::size_t nbytes, std::int64_t offset, bool write) {
     const HANDLE event = HostThreadLocal<OverlappedEvent, OverlappedEventTag>().Get();
     if (event == nullptr) return -2;
     char empty = 0;
@@ -601,7 +602,7 @@ static std::int64_t NativeOverlappedTransfer(HANDLE companionHandle, void* buf, 
     DWORD error = ERROR_SUCCESS;
     do {
         const auto part = File::TransferPartBytes(nbytes, done);
-        const auto at = appends ? ~std::uint64_t{} : static_cast<std::uint64_t>(offset) + done;
+        const auto at = static_cast<std::uint64_t>(offset) + done;
         OVERLAPPED overlapped{};
         overlapped.Offset = static_cast<DWORD>(at);
         overlapped.OffsetHigh = static_cast<DWORD>(at >> 32u);
@@ -705,7 +706,7 @@ static std::int64_t NativePositionedTransferLocked(int descriptor, void* buf, st
 
 std::int64_t NativePositioned_nid_no_patch(int descriptor, void* buf, std::size_t nbytes, std::int64_t offset, bool write) {
     if (write) {
-        if (File::HasFixedSizeWrites(descriptor)) {
+        if (File::HasFixedSizeWrites(descriptor) || File::Appends(descriptor)) {
             const auto positioned = File::LockPositionedTransfer(descriptor);
             return NativePositionedTransferLocked(descriptor, buf, nbytes, offset, true);
         }
@@ -714,8 +715,7 @@ std::int64_t NativePositioned_nid_no_patch(int descriptor, void* buf, std::size_
     }
     if (const auto entry = FindPositionedState(descriptor); entry && entry->companionState.load(std::memory_order_acquire) == CompanionReady) {
         const auto companion = entry->companion;
-        const bool appends = write && File::Appends(descriptor);
-        const auto transferred = NativeOverlappedTransfer(companion->handle, buf, nbytes, offset, write, appends);
+        const auto transferred = NativeOverlappedTransfer(companion->handle, buf, nbytes, offset, write);
         if (transferred != -2) return transferred;
     }
     auto positioned = File::LockPositionedTransfer(descriptor);
@@ -749,8 +749,7 @@ std::int64_t NativePositioned_nid_no_patch(int descriptor, void* buf, std::size_
         if (state == CompanionReady) {
             const auto companion = entry->companion;
             positioned.unlock();
-            const bool appends = write && File::Appends(descriptor);
-            const auto transferred = NativeOverlappedTransfer(companion->handle, buf, nbytes, offset, write, appends);
+            const auto transferred = NativeOverlappedTransfer(companion->handle, buf, nbytes, offset, write);
             if (transferred != -2) return transferred;
             positioned.lock();
         }
