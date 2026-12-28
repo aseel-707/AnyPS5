@@ -3573,6 +3573,7 @@ public:
         _trapping.store(true, std::memory_order_release);
         if (!protect(first, last, PAGE_NOACCESS)) {
             protect(first, last, PAGE_READWRITE);
+            _generation.fetch_add(1, std::memory_order_release);
             _activeTraps.fetch_sub(1, std::memory_order_release);
             return false;
         }
@@ -3673,30 +3674,51 @@ public:
         if (!_trapping.load(std::memory_order_acquire)) return false;
         const KeepErrors keep;
         const auto page = pageStart(address);
-        if (_activeTraps.load(std::memory_order_acquire) == 0) return retryOpen(page);
+        if (_activeTraps.load(std::memory_order_acquire) == 0) {
+            const auto retry = retryOpen(page);
+            if (retry == RetryResult::Retry) return true;
+            if (retry == RetryResult::Exhausted) return false;
+        }
         const auto self = GetCurrentThreadId();
-        bool pageClosed = false;
-        {
-            const std::lock_guard lock(_lock);
-            pageClosed = closed(page);
-            if (pageClosed) {
-                const auto bypass = _bypass.load(std::memory_order_acquire);
-                if (self == _resolverThread.load(std::memory_order_acquire) || ownedBy(page, self) || (bypass != nullptr && bypass())) {
-                    ForEachCoveringPage(_traps, page, [&](Trap& trap) {
-                        trap.open[(page - trap.first) / PageBytes] = 1;
-                        if (!trap.opened) {
-                            trap.opened = true;
-                            _openedTraps.fetch_add(1, std::memory_order_release);
-                        }
+        bool retried = false;
+        std::uint64_t retryDropped = 0;
+        std::uint64_t retryGeneration = 0;
+        for (;;) {
+            bool pageClosed = false;
+            {
+                const std::lock_guard lock(_lock);
+                pageClosed = closed(page);
+                if (pageClosed) {
+                    const auto bypass = _bypass.load(std::memory_order_acquire);
+                    if (self == _resolverThread.load(std::memory_order_acquire) || ownedBy(page, self) || (bypass != nullptr && bypass())) {
+                        ForEachCoveringPage(_traps, page, [&](Trap& trap) {
+                            trap.open[(page - trap.first) / PageBytes] = 1;
+                            if (!trap.opened) {
+                                trap.opened = true;
+                                _openedTraps.fetch_add(1, std::memory_order_release);
+                            }
+                            return false;
+                        });
+                        _generation.fetch_add(1, std::memory_order_release);
+                        DWORD previous = 0;
+                        return VirtualProtect(reinterpret_cast<void*>(page), PageBytes, PAGE_READWRITE, &previous) != 0;
+                    }
+                } else {
+                    const auto dropped = _dropped.load(std::memory_order_acquire);
+                    const auto generation = _generation.load(std::memory_order_acquire);
+                    if (retried && dropped == retryDropped && generation == retryGeneration && _reopening.load(std::memory_order_acquire) == 0) {
                         return false;
-                    });
-                    _generation.fetch_add(1, std::memory_order_release);
-                    DWORD previous = 0;
-                    return VirtualProtect(reinterpret_cast<void*>(page), PageBytes, PAGE_READWRITE, &previous) != 0;
+                    }
+                    retryDropped = dropped;
+                    retryGeneration = generation;
                 }
             }
+            if (pageClosed) break;
+            const auto retry = retryOpen(page);
+            if (retry == RetryResult::Retry) return true;
+            if (retry == RetryResult::Exhausted) return false;
+            retried = true;
         }
-        if (!pageClosed) return retryOpen(page);
         Slot* slot = nullptr;
         while (slot == nullptr) {
             for (auto& candidate : _slots) {
@@ -4084,11 +4106,13 @@ private:
         });
     }
 
-    bool retryOpen(std::uintptr_t page) {
+    enum class RetryResult { Retry, NotOpen, Exhausted };
+
+    RetryResult retryOpen(std::uintptr_t page) {
         for (;;) {
             const bool reopening = _reopening.load(std::memory_order_acquire) != 0;
             if (readWrite(page, page + PageBytes)) break;
-            if (!reopening && _reopening.load(std::memory_order_acquire) == 0) return false;
+            if (!reopening && _reopening.load(std::memory_order_acquire) == 0) return RetryResult::NotOpen;
             SwitchToThread();
         }
         const auto generation = _generation.load(std::memory_order_acquire);
@@ -4105,7 +4129,7 @@ private:
             retryGeneration = generation;
             retries = 0;
         }
-        return ++pageRetries <= PageRetries && ++retries <= UntrappedRetries;
+        return (++pageRetries <= PageRetries && ++retries <= UntrappedRetries) ? RetryResult::Retry : RetryResult::Exhausted;
     }
 
     void collectReopen(const Trap& removed, std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& runs) const {
