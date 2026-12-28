@@ -23,4 +23,14 @@ void APS5_VABI sceFreeTypeOlDoneMemory_nid_no_patch(FreeType::GuestMemoryRec* me
 }
 APS5_EXPORT("UTumVjeIQtg", sceFreeTypeOlDoneMemory_nid_no_patch);
 
+int APS5_VABI sceFreeTypeOlStubSetCharSizes_nid_no_patch(FreeType::GuestSizeRec* size, std::int64_t width, std::int64_t height,
+                                                         std::uint32_t horiResolution, std::uint32_t vertResolution) {
+    return FreeTypeStubSetCharSizes_nid_no_patch(size, width, height, horiResolution, vertResolution);
+}
+APS5_EXPORT("dGrmvw2Y1qA", sceFreeTypeOlStubSetCharSizes_nid_no_patch);
+
+int APS5_VABI sceFreeTypeOlStubSetPixelSizes_nid_no_patch(FreeType::GuestSizeRec* size, std::uint32_t width, std::uint32_t height) {
+    return FreeTypeStubSetPixelSizes_nid_no_patch(size, width, height);
+}
+APS5_EXPORT("-gdRfP6ZTys", sceFreeTypeOlStubSetPixelSizes_nid_no_patch);
 }
