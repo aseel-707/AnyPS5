@@ -106,6 +106,19 @@ class PeModulesTests(unittest.TestCase):
             (root / "c.txt").write_bytes(b"MZ")
             self.assertEqual([path.name for path in check_emutls_imports.pe_modules(root)], ["a.prx"])
 
+    def test_fork_emutls_imports(self):
+        result = subprocess.CompletedProcess([], 0, stdout=IMPORTS.encode())
+        with tempfile.TemporaryDirectory() as directory, patch.object(subprocess, "run", return_value=result), \
+                patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()) as errors:
+            root = Path(directory)
+            for name in ("libSceAddressSanitizer.prx", "libSceJson.prx", "libSceVorbisDec.prx"):
+                (root / name).write_bytes(b"MZ")
+            args = [directory, "--objdump", sys.executable]
+            self.assertEqual(check_emutls_imports.main(args), 0, errors.getvalue())
+            (root / "libSceNpTrophy2.prx").write_bytes(b"MZ")
+            self.assertEqual(check_emutls_imports.main(args), 1)
+            self.assertIn("libSceNpTrophy2.prx imports __emutls_get_address", errors.getvalue())
+
     def test_empty_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(RuntimeError):
@@ -123,6 +136,22 @@ class PeModulesTests(unittest.TestCase):
                 os.chdir(previous)
             self.assertTrue(Path(resolved).is_absolute())
             self.assertEqual(resolved, str(tool.resolve()))
+
+
+class StaleNoteTests(unittest.TestCase):
+    def test_names_only_modules_that_were_built(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("importer.prx", "clean.prx"):
+                (root / name).write_bytes(b"MZ")
+            output = io.StringIO()
+            with patch.object(check_emutls_imports, "ALLOWED", {"importer.prx", "clean.prx", "unbuilt.prx"}), \
+                    patch.object(check_emutls_imports, "find_objdump", return_value="objdump"), \
+                    patch.object(check_emutls_imports, "module_imports",
+                                 side_effect=lambda path, _: "libgcc_s_seh-1.dll" if path.name == "importer.prx" else None), \
+                    patch.object(check_emutls_imports.sys, "stdout", output):
+                self.assertEqual(check_emutls_imports.main([directory]), 0)
+            self.assertIn("no longer import __emutls_get_address: clean.prx\n", output.getvalue())
 
 
 def minimal_pe():
