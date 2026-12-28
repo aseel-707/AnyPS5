@@ -328,11 +328,65 @@ static void CheckStoreBeforeChainedImports() {
     CloseHandle(section);
 }
 
+static void CheckBatchedArmOwnedAndOwnedUnchanged() {
+    constexpr std::size_t blockBytes = GuestArena::WindowsMappings::ownedBlockBytes;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+
+    {
+        constexpr std::size_t blocks = 64;
+        constexpr std::size_t bytes = blocks * blockBytes;
+        const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, bytes, nullptr);
+        Require(section != nullptr);
+        {
+            SharedView view(mappings, section, bytes, true);
+            std::vector<std::uint64_t> words(blocks);
+            Require(mappings.ArmOwned(view.start, bytes, words.data(), words.size(), 0));
+            Require(mappings.OwnedUnchanged(view.start, bytes, words.data(), words.size()));
+            reinterpret_cast<unsigned char*>(view.start + 40 * blockBytes)[123] = 9;
+            Require(!mappings.OwnedUnchanged(view.start, bytes, words.data(), words.size()));
+            Require(mappings.ArmOwned(view.start, bytes, words.data(), words.size(), 0));
+            Require(mappings.OwnedUnchanged(view.start, bytes, words.data(), words.size()));
+            reinterpret_cast<unsigned char*>(view.start + 5 * blockBytes)[123] = 7;
+            Require(!mappings.OwnedUnchanged(view.start, bytes, words.data(), words.size()));
+            Require(mappings.ArmOwned(view.start, bytes, words.data(), words.size(), 0));
+            Require(mappings.OwnedUnchanged(view.start, bytes, words.data(), words.size()));
+            const auto dirty = Collected(mappings, view.start, bytes);
+            Require(dirty.contains(view.start + 5 * blockBytes));
+            Require(dirty.contains(view.start + 40 * blockBytes));
+        }
+        mappings.ForgetSection(section);
+        CloseHandle(section);
+    }
+
+    {
+        constexpr std::size_t blocks = 8;
+        constexpr std::size_t bytes = blocks * blockBytes;
+        auto* reserved = static_cast<unsigned char*>(mappings.Reserve(nullptr, 2 * bytes));
+        Require(reserved != nullptr);
+        const auto start = (reinterpret_cast<std::uintptr_t>(reserved) + bytes - 1) & ~static_cast<std::uintptr_t>(bytes - 1);
+        auto* base = reinterpret_cast<unsigned char*>(start);
+        mappings.Commit(base, bytes, PAGE_READWRITE, bytes / 2, true);
+        std::vector<std::uint64_t> words(blocks);
+        Require(mappings.ArmOwned(start, bytes, words.data(), words.size(), GuestArena::WindowsMappings::OwnedPrivate));
+        Require(mappings.OwnedUnchanged(start, bytes, words.data(), words.size()));
+        base[5 * blockBytes + 64] = 11;
+        Require(!mappings.OwnedUnchanged(start, bytes, words.data(), words.size()));
+        Require(mappings.ArmOwned(start, bytes, words.data(), words.size(), GuestArena::WindowsMappings::OwnedPrivate));
+        Require(mappings.OwnedUnchanged(start, bytes, words.data(), words.size()));
+        const auto dirty = Collected(mappings, start, bytes);
+        Require(dirty.contains(start + 5 * blockBytes));
+        mappings.Reset(base, bytes);
+        Require(VirtualFree(reserved, 2 * bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS));
+        Require(VirtualFree(reserved, 0, MEM_RELEASE));
+    }
+}
+
 int main() {
     try {
         CheckConcurrentCollect();
         CheckPointerImportsAgainstStores();
         CheckStoreBeforeChainedImports();
+        CheckBatchedArmOwnedAndOwnedUnchanged();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

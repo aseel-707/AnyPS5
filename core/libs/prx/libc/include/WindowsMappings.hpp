@@ -658,17 +658,22 @@ public:
         }
         disown(first, end + 1);
         while (ownedWords.size() > ownedEntryLimit - count) ownedWords.erase(ownedWords.begin());
-        for (auto block = first; block < end; block += ownedBlockBytes) {
-            auto& pending = ownedPending[block];
+        const auto limit = end + 1;
+        for (auto block = first; block < limit;) {
+            const auto batchEnd = ownedBatchEnd(block, limit);
             auto run = residentRuns.upper_bound(block);
             if (run != residentRuns.begin() && std::prev(run)->second.end > block) --run;
-            for (; run != residentRuns.end() && run->first < block + ownedBlockBytes; ++run) run->second.reset = true;
-            std::array<void*, ownedBlockBytes / 4096> written{};
+            for (; run != residentRuns.end() && run->first < batchEnd; ++run) run->second.reset = true;
+            std::array<void*, ownedBatchBlocks * (ownedBlockBytes / 4096)> written{};
             ULONG_PTR reported = written.size();
             DWORD granularity = 0;
-            if (watchWrites(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(block), ownedBlockBytes, written.data(), &reported, &granularity) != 0) return false;
-            for (ULONG_PTR index = 0; index < reported; ++index) pending |= std::uint16_t{1} << ((reinterpret_cast<std::uintptr_t>(written[index]) - block) / 4096);
-            if (pending == 0) ownedPending.erase(block);
+            if (watchWrites(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(block), batchEnd - block, written.data(), &reported, &granularity) != 0) return false;
+            for (ULONG_PTR index = 0; index < reported; ++index) {
+                const auto page = reinterpret_cast<std::uintptr_t>(written[index]);
+                const auto pageBlock = page & ~(ownedBlockBytes - 1);
+                ownedPending[pageBlock] |= static_cast<std::uint16_t>(std::uint16_t{1} << ((page - pageBlock) / 4096));
+            }
+            block = batchEnd;
         }
         for (auto block = first; block < end; block += ownedBlockBytes) {
             ownedWords[block] = nextOwned++;
@@ -682,16 +687,29 @@ public:
         if (words == nullptr || !ownedRange(address, bytes, count)) return false;
         const auto first = address & ~(ownedBlockBytes - 1);
         const auto end = (address + bytes - 1) | (ownedBlockBytes - 1);
-        for (auto block = first; block < end; block += ownedBlockBytes) {
+        const auto limit = end + 1;
+        for (auto block = first; block < limit; block += ownedBlockBytes) {
             const auto found = ownedWords.find(block);
             if (found == ownedWords.end() || found->second != words[(block - first) / ownedBlockBytes]) return false;
-            std::array<void*, ownedBlockBytes / 4096> written{};
+        }
+        for (auto block = first; block < limit;) {
+            const auto batchEnd = ownedBatchEnd(block, limit);
+            std::array<void*, ownedBatchBlocks * (ownedBlockBytes / 4096)> written{};
             ULONG_PTR reported = written.size();
             DWORD granularity = 0;
-            if (watchWrites(0, reinterpret_cast<void*>(block), ownedBlockBytes, written.data(), &reported, &granularity) != 0 || reported != 0) {
-                ownedWords.erase(found);
+            const auto status = watchWrites(0, reinterpret_cast<void*>(block), batchEnd - block, written.data(), &reported, &granularity);
+            if (status != 0 || reported != 0) {
+                if (status == 0) {
+                    for (ULONG_PTR index = 0; index < reported; ++index) {
+                        const auto pageBlock = reinterpret_cast<std::uintptr_t>(written[index]) & ~(ownedBlockBytes - 1);
+                        ownedWords.erase(pageBlock);
+                    }
+                } else {
+                    ownedWords.erase(ownedWords.lower_bound(block), ownedWords.lower_bound(batchEnd));
+                }
                 return false;
             }
+            block = batchEnd;
         }
         return true;
     }
@@ -1716,6 +1734,26 @@ private:
 
     std::uintptr_t privateAllocationEnd(std::uintptr_t address) const {
         return rangeEnd(privateAllocations, address);
+    }
+
+    static constexpr std::size_t ownedBatchBlocks = 32;
+
+    std::uintptr_t ownedBatchEnd(std::uintptr_t block, std::uintptr_t limit) const {
+        const auto maxEnd = std::min(limit, block + ownedBatchBlocks * ownedBlockBytes);
+        const auto nextRun = residentRuns.upper_bound(block);
+        if (nextRun != residentRuns.begin()) {
+            const auto run = std::prev(nextRun);
+            if (block < run->second.end) {
+                const auto runEnd = std::min(maxEnd, run->second.end & ~(ownedBlockBytes - 1));
+                return runEnd > block ? runEnd : block + ownedBlockBytes;
+            }
+        }
+        const auto allocEnd = privateAllocationEnd(block);
+        if (allocEnd != 0) {
+            const auto privEnd = std::min(maxEnd, allocEnd & ~(ownedBlockBytes - 1));
+            return privEnd > block ? privEnd : block + ownedBlockBytes;
+        }
+        return block + ownedBlockBytes;
     }
 
     static constexpr std::size_t pageBytes = 0x4000;
