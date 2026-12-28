@@ -328,11 +328,49 @@ static void CheckStoreBeforeChainedImports() {
     CloseHandle(section);
 }
 
+static void CheckBatchedStillZeroWithNoAccessHoles() {
+    constexpr std::size_t pageBytes = 4096;
+    constexpr std::size_t pages = 64;
+    constexpr std::size_t bytes = pages * pageBytes;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    auto* reserved = static_cast<unsigned char*>(mappings.Reserve(nullptr, 2 * bytes));
+    Require(reserved != nullptr);
+    const auto start = (reinterpret_cast<std::uintptr_t>(reserved) + bytes - 1) & ~static_cast<std::uintptr_t>(bytes - 1);
+    auto* base = reinterpret_cast<unsigned char*>(start);
+    mappings.Commit(base, bytes, PAGE_READWRITE, bytes, true);
+
+    for (std::size_t p = 0; p < 24; ++p) base[p * pageBytes] = 0;
+    base[5 * pageBytes] = 42;
+    base[15 * pageBytes] = 99;
+    base[18 * pageBytes] = 77;
+    DWORD previous = 0;
+    Require(VirtualProtect(base + 8 * pageBytes, pageBytes, PAGE_NOACCESS, &previous));
+    mappings.SetProtection(start + 8 * pageBytes, pageBytes, PAGE_NOACCESS);
+
+    std::set<std::uintptr_t> zeroSet;
+    mappings.KnownZero(start, bytes, [](void* context, std::uintptr_t begin, std::uintptr_t end) {
+        auto* out = static_cast<std::set<std::uintptr_t>*>(context);
+        for (auto at = begin; at < end; at += 4096) out->insert(at);
+    }, &zeroSet);
+
+    for (std::size_t p = 0; p < 24; ++p) {
+        const bool expectedZero = p != 5 && p != 8 && p != 15 && p != 18;
+        Require(zeroSet.contains(start + p * pageBytes) == expectedZero);
+    }
+
+    Require(VirtualProtect(base + 8 * pageBytes, pageBytes, PAGE_READWRITE, &previous));
+    mappings.SetProtection(start + 8 * pageBytes, pageBytes, PAGE_READWRITE);
+    mappings.Reset(base, bytes);
+    Require(VirtualFree(reserved, 2 * bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS));
+    Require(VirtualFree(reserved, 0, MEM_RELEASE));
+}
+
 int main() {
     try {
         CheckConcurrentCollect();
         CheckPointerImportsAgainstStores();
         CheckStoreBeforeChainedImports();
+        CheckBatchedStillZeroWithNoAccessHoles();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

@@ -1471,11 +1471,15 @@ private:
         return false;
     }
 
-    bool stillZero(std::uintptr_t page) const {
+    bool isZeroCandidate(std::uintptr_t page) const {
         const auto found = zeroPages.find(page & ~(chunkBytes - 1));
         if (found == zeroPages.end()) return false;
         const auto bit = (page & (chunkBytes - 1)) >> 12;
-        if ((found->second[bit >> 6] >> (bit & 63) & 1) == 0) return false;
+        return (found->second[bit >> 6] >> (bit & 63) & 1) != 0;
+    }
+
+    bool stillZero(std::uintptr_t page) const {
+        if (!isZeroCandidate(page)) return false;
         thread_local std::array<std::uint64_t, 512> bytes{};
         SIZE_T read = 0;
         if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(page), bytes.data(), sizeof(bytes), &read) || read != sizeof(bytes)) return false;
@@ -1489,12 +1493,55 @@ private:
         const auto first = reinterpret_cast<std::uintptr_t>(address) & ~std::uintptr_t{4095};
         const auto last = (reinterpret_cast<std::uintptr_t>(address) + bytes + 4095) & ~std::uintptr_t{4095};
         const bool complete = dropZero && (*count < capacity || capacity >= (last - first) / 4096);
+        if (!complete) {
+            for (ULONG_PTR index = 0; index < *count; ++index) {
+                const auto page = reinterpret_cast<std::uintptr_t>(pages[index]) & ~std::uintptr_t{4095};
+                forgetZero(page, page + 4096);
+            }
+            return result;
+        }
+        constexpr ULONG_PTR maxBatchPages = 16;
+        thread_local std::array<std::uint64_t, 512 * maxBatchPages> batch{};
         ULONG_PTR kept = 0;
-        for (ULONG_PTR index = 0; index < *count; ++index) {
+        for (ULONG_PTR index = 0; index < *count;) {
             const auto page = reinterpret_cast<std::uintptr_t>(pages[index]) & ~std::uintptr_t{4095};
-            if (complete && stillZero(page)) continue;
-            forgetZero(page, page + 4096);
-            pages[kept++] = pages[index];
+            if (!isZeroCandidate(page)) {
+                pages[kept++] = pages[index++];
+                continue;
+            }
+            ULONG_PTR runLen = 1;
+            while (index + runLen < *count && runLen < maxBatchPages) {
+                const auto nextPage = reinterpret_cast<std::uintptr_t>(pages[index + runLen]) & ~std::uintptr_t{4095};
+                if (nextPage != page + runLen * 4096 || !isZeroCandidate(nextPage)) break;
+                ++runLen;
+            }
+            if (runLen == 1) {
+                if (!stillZero(page)) {
+                    forgetZero(page, page + 4096);
+                    pages[kept++] = pages[index];
+                }
+                ++index;
+                continue;
+            }
+            const SIZE_T batchBytes = static_cast<SIZE_T>(runLen) * 4096;
+            SIZE_T read = 0;
+            if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(page), batch.data(), batchBytes, &read) && read == batchBytes) {
+                for (ULONG_PTR k = 0; k < runLen; ++k) {
+                    const auto* words = batch.data() + k * 512;
+                    if (std::all_of(words, words + 512, [](std::uint64_t word) { return word == 0; })) continue;
+                    const auto p = page + k * 4096;
+                    forgetZero(p, p + 4096);
+                    pages[kept++] = pages[index + k];
+                }
+            } else {
+                for (ULONG_PTR k = 0; k < runLen; ++k) {
+                    const auto p = page + k * 4096;
+                    if (stillZero(p)) continue;
+                    forgetZero(p, p + 4096);
+                    pages[kept++] = pages[index + k];
+                }
+            }
+            index += runLen;
         }
         *count = kept;
         return result;
