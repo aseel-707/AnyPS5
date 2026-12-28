@@ -50,6 +50,7 @@ inline constexpr std::uint32_t OrderedTurnLostWord = AtomicLockCount + 2u;
 inline constexpr std::uint32_t AtomicLockTableDwords = AtomicLockCount + 3u;
 inline constexpr std::uint32_t StateExportMappings = 0u;
 inline constexpr std::uint32_t StateDwords = 2u;
+inline constexpr std::uint32_t StateQuadPixelMaskDwords = 1u;
 inline constexpr std::uint32_t StateVertexSelectors = 0u;
 inline constexpr std::uint32_t VertexSelectorsPerDword = 2u;
 inline constexpr std::uint32_t ImageModeMask = 0xffu;

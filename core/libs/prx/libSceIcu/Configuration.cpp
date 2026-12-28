@@ -12,6 +12,8 @@
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include <array>
+#include <atomic>
 #include <cstring>
 #include <cstdint>
 #include <mutex>
@@ -29,6 +31,7 @@ struct MemoryFunctions {
     Icu::MemoryFree release = nullptr;
 };
 
+std::array<std::atomic<Icu::LibraryCleanup>, 8> Cleanups{};
 std::mutex MemoryLock;
 MemoryFunctions Memory;
 const std::int32_t ZeroMemory[] = {0, 0, 0, 0, 0, 0};
