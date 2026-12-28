@@ -2405,7 +2405,7 @@ private:
 
     static std::size_t queuedSpirvBytes(const std::shared_ptr<const CompiledVariant>& variant) {
         if (variant == nullptr || variant->artifact.spirv.Mapped()) return 0;
-        return variant->artifact.spirv.Words().size_bytes();
+        return variant->artifact.spirv.size() * sizeof(std::uint32_t);
     }
 
     static std::shared_ptr<const CompiledVariant> mapPersistedVariant(std::span<const std::byte> key, const CompiledVariant& variant, std::span<const std::byte> file, const std::filesystem::path& path) {
@@ -2413,20 +2413,12 @@ private:
         if (mapped == nullptr) return nullptr;
         const auto bytes = mapped->Bytes();
         if (bytes.size() != file.size() || bytes.size() < sizeof(FileHeader) || std::memcmp(bytes.data(), file.data(), sizeof(FileHeader)) != 0) return nullptr;
-        const auto expectedWords = variant.artifact.spirv.Words();
-        const auto countOffset = PayloadOffset(key.size()) + sizeof(std::uint32_t);
-        const auto spirvOffset = countOffset + sizeof(std::uint64_t);
-        if (spirvOffset > bytes.size() || expectedWords.size_bytes() > bytes.size() - spirvOffset) return nullptr;
-        std::uint64_t storedCount = 0;
-        std::memcpy(&storedCount, bytes.data() + countOffset, sizeof(storedCount));
-        if (storedCount != expectedWords.size()) return nullptr;
-        const auto* first = bytes.data() + spirvOffset;
-        if (reinterpret_cast<std::uintptr_t>(first) % alignof(std::uint32_t) != 0) return nullptr;
-        SharedSpirv mappedSpirv(std::move(mapped), std::span(reinterpret_cast<const std::uint32_t*>(first), expectedWords.size()));
-        ReleaseMapped(mappedSpirv);
-        auto swapped = std::make_shared<CompiledVariant>(variant);
-        swapped->artifact.spirv = std::move(mappedSpirv);
-        return swapped;
+        auto persisted = std::make_shared<CompiledVariant>();
+        if (DecodeEntry(bytes, key, *persisted, std::move(mapped)) != LoadStatus::Loaded) return nullptr;
+        ReleaseMapped(persisted->artifact.spirv);
+        persisted->layout = variant.layout;
+        persisted->artifact.variantId = variant.artifact.variantId;
+        return persisted;
     }
 
     bool loadPrebuilt(std::span<const std::byte> key, CompiledVariant& variant, bool nonConstantImageOffsets) {

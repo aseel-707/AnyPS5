@@ -104,7 +104,14 @@ int APS5_VABI get_module_info_list_nid_postfix(KernelModule* handles, std::size_
 }
 
 int APS5_VABI get_page_table_stats_nid_postfix(int* cpuTotal, int* cpuAvailable, int* gpuTotal, int* gpuAvailable) {
-    return SyscallFromSce(sceKernelGetPageTableStats(cpuTotal, cpuAvailable, gpuTotal, gpuAvailable));
+    // The syscall reports a bad output pointer as EFAULT; sceKernelGetPageTableStats faults like the console module.
+    int values[4]{};
+    const int result = sceKernelGetPageTableStats(&values[0], &values[1], &values[2], &values[3]);
+    if (result != 0) return SyscallFromSce(result);
+    if (!CopyOutBytes(cpuTotal, &values[0], sizeof(int)) || !CopyOutBytes(cpuAvailable, &values[1], sizeof(int)) ||
+        !CopyOutBytes(gpuTotal, &values[2], sizeof(int)) || !CopyOutBytes(gpuAvailable, &values[3], sizeof(int)))
+        return SyscallFromSce(SCE_KERNEL_ERROR_EFAULT);
+    return 0;
 }
 
 int APS5_VABI get_sdk_compiled_version_nid_postfix(std::int32_t* version) {

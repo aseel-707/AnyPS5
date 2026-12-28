@@ -272,15 +272,15 @@ void FillData(PadData& data, PadSlot& slot, const PadInputState& state, std::uin
     std::memset(&data, 0, sizeof(data));
     const bool intercepted = state.intercepted || forceIntercepted;
     data.buttons = intercepted ? kInterceptedButton : state.buttons | injected.buttons;
-    auto sticks = intercepted ? std::array<std::uint8_t, 4>{128, 128, 128, 128} : state.sticks;
+    auto sticks = forceIntercepted ? std::array<std::uint8_t, 4>{128, 128, 128, 128} : state.sticks;
     if (!intercepted) InjectSticks(sticks, injected);
     data.left_stick_x = sticks[0];
     data.left_stick_y = sticks[1];
     data.right_stick_x = sticks[2];
     data.right_stick_y = sticks[3];
     const auto trigger = [&](std::uint8_t analog, std::uint32_t bit) -> std::uint8_t {
-        if (intercepted) return 0;
-        return (injected.buttons & bit) != 0 || (analog == 0 && (state.buttons & bit) != 0) ? 255 : analog;
+        if (forceIntercepted) return 0;
+        return !intercepted && ((injected.buttons & bit) != 0 || (analog == 0 && (state.buttons & bit) != 0)) ? 255 : analog;
     };
     data.analog_buttons_l2 = trigger(state.analogButtonsL2, 0x100);
     data.analog_buttons_r2 = trigger(state.analogButtonsR2, 0x200);
