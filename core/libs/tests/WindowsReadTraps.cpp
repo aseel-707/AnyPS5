@@ -528,6 +528,43 @@ void CheckConcurrentRelease() {
     }
 }
 
+void CheckConcurrentTrap() {
+    constexpr unsigned Rounds = 200;
+    constexpr unsigned Readers = 4;
+    constexpr std::size_t Span = 16 * Page;
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(+[](std::uintptr_t, std::uintptr_t) { resolved.fetch_add(1, std::memory_order_acq_rel); }), "cannot set the read trap resolver");
+    Region region(Span);
+    std::atomic<unsigned> ready{0};
+    std::atomic<bool> stop{false};
+    std::atomic<bool> unexpected{false};
+    std::vector<std::thread> readers;
+    for (unsigned reader = 0; reader < Readers; ++reader) {
+        readers.emplace_back([&, reader] {
+            ready.fetch_add(1, std::memory_order_release);
+            const auto* bytes = static_cast<const volatile std::uint8_t*>(region.base);
+            while (!stop.load(std::memory_order_acquire)) {
+                if (bytes[reader * Page] != 0x11) {
+                    unexpected.store(true, std::memory_order_release);
+                }
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) < Readers) SwitchToThread();
+    for (unsigned round = 0; round < Rounds; ++round) {
+        const unsigned before = resolved.load(std::memory_order_acquire);
+        Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), Span), "a read-write range was not trapped during concurrent reads");
+        const auto deadline = GetTickCount64() + 5000;
+        while (resolved.load(std::memory_order_acquire) == before || Protection(region.base) != PAGE_READWRITE || Protection(region.base + Span - Page) != PAGE_READWRITE) {
+            Require(GetTickCount64() <= deadline, "concurrent readers did not resolve and reopen the trap");
+            SwitchToThread();
+        }
+    }
+    stop.store(true, std::memory_order_release);
+    for (auto& reader : readers) reader.join();
+    Require(!unexpected.load(std::memory_order_acquire), "a concurrent reader saw an unexpected byte");
+    Require(resolved.load(std::memory_order_acquire) == Rounds, "concurrent trapping did not resolve each trap exactly once");
+}
+
 void CheckGuardedRecovery() {
     Region region(Block);
     Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), Page), "a read-write page was not trapped");
@@ -555,7 +592,7 @@ void CheckGuardedRecovery() {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, host, arenahost, unknown, reset, alias, trapped, generation, untrapped, holder, unmaplock, threads, store, onepage, bypassonly, releasewatch, rearm, writewatchafterrelease, concurrentrelease or guardedrecovery");
+        Require(argc == 2, "expected trap, release, host, arenahost, unknown, reset, alias, trapped, generation, untrapped, holder, unmaplock, threads, store, onepage, bypassonly, releasewatch, rearm, writewatchafterrelease, concurrentrelease, concurrenttrap or guardedrecovery");
         const std::string mode = argv[1];
         if (mode == "holder") {
             CheckHolder();
@@ -571,6 +608,10 @@ int main(int argc, char** argv) {
         }
         if (mode == "onepage") {
             CheckOnePage();
+            return 0;
+        }
+        if (mode == "concurrenttrap") {
+            CheckConcurrentTrap();
             return 0;
         }
         if (mode == "releasewatch" && !GuestArena::GuestArenaWriteWatched_nid_postfix()) {

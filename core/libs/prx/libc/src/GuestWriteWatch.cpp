@@ -3568,13 +3568,15 @@ public:
         if (held()) return true;
         if (ForEachOverlapping(_hostWrites, first, last, [](const HostWrite&) { return true; })) return false;
         if (ForEachOverlapping(_traps, first, last, [](const Trap&) { return true; })) return false;
+        _traps.reserve(_traps.size() + 1);
+        _activeTraps.fetch_add(1, std::memory_order_acq_rel);
+        _trapping.store(true, std::memory_order_release);
         if (!protect(first, last, PAGE_NOACCESS)) {
             protect(first, last, PAGE_READWRITE);
+            _activeTraps.fetch_sub(1, std::memory_order_release);
             return false;
         }
         InsertSortedTrap(_traps, std::move(trap));
-        _activeTraps.fetch_add(1, std::memory_order_release);
-        _trapping.store(true, std::memory_order_release);
         return true;
     }
 
