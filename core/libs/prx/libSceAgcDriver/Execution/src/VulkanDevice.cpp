@@ -29,6 +29,7 @@
 #include "prx/libSceAgcDriver/Execution/include/FloatFlushProbe.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FragmentBarycentricProbe.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OrderedTurnProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
@@ -786,7 +787,8 @@ struct VulkanDevice::State {
     bool float32DenormPreserve = false;
     bool float16HostNanCandidate = false;
     bool float16HostNans = false;
-    bool probingFloatControls = false;
+    bool startupProbe = false;
+    bool orderedTurns = false;
     bool demoteToHelperInvocation = false;
     bool earlyFragmentSampleMaskTestBeforeSampleCounting = false;
     bool robustBufferAccess2 = false;
@@ -969,15 +971,20 @@ struct VulkanDevice::State {
     std::unique_ptr<Graphics::Buffer> oversizedBuffer;
     std::unique_ptr<Graphics::Buffer> atomicLockTable;
 
-    void RequireOrderedTurns() {
-        if (atomicLockTable == nullptr) return;
+    bool TakeLostOrderedTurn() {
+        if (atomicLockTable == nullptr) return false;
         auto* word = atomicLockTable->Bytes().data() + std::size_t{ShaderRecompiler::RuntimeAbi::OrderedTurnLostWord} * sizeof(std::uint32_t);
         std::uint32_t lost = 0;
         std::memcpy(&lost, word, sizeof(lost));
-        if (lost == 0) return;
+        if (lost == 0) return false;
         lost = 0;
         std::memcpy(word, &lost, sizeof(lost));
-        throw std::runtime_error("Vulkan dispatch: a wave waited too long for its turn to count in wave order (APS5_ORDERED_TURNS), so an earlier dispatch is incomplete");
+        return true;
+    }
+
+    void RequireOrderedTurns() {
+        if (startupProbe || !TakeLostOrderedTurn()) return;
+        throw std::runtime_error("Vulkan dispatch: a wave waited too long for its turn to count in wave order, so an earlier dispatch is incomplete; APS5_NO_ORDERED_TURNS=1 runs these programs one workgroup at a time");
     }
 
     std::unique_ptr<Graphics::PlaceholderImages> placeholderImages;
@@ -3298,25 +3305,25 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     if (state->float32FlushToZeroCandidate) {
         const auto probeStart = std::chrono::steady_clock::now();
-        state->probingFloatControls = true;
+        state->startupProbe = true;
         const auto probe = ProbeFloat32FlushToZero(*this, Target());
-        state->probingFloatControls = false;
+        state->startupProbe = false;
         state->float32FlushToZero = probe.mismatches == 0u;
         std::fprintf(stderr, "[float-controls] f32 denormal flush: %s (%u of %u probe results differ from the emulated flush, %.0f ms)\n", state->float32FlushToZero ? "hardware" : "emulated", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
     }
     if (state->float32DenormPreserve) {
         const auto probeStart = std::chrono::steady_clock::now();
-        state->probingFloatControls = true;
+        state->startupProbe = true;
         const auto probe = ProbeFloat32DenormPreserve(*this, Target());
-        state->probingFloatControls = false;
+        state->startupProbe = false;
         state->float32DenormPreserve = probe.mismatches == 0u;
         std::fprintf(stderr, "[float-controls] f32 denormal preserve: %s (%u of %u probe results on normal values differ from the default mode by more than the Vulkan precision bounds, %.0f ms)\n", state->float32DenormPreserve ? "requested" : "not requested", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
     }
     if (std::getenv("APS5_NO_NATIVE_F16_NANS") == nullptr) {
         const auto probeStart = std::chrono::steady_clock::now();
-        state->probingFloatControls = true;
+        state->startupProbe = true;
         const auto probe = ProbeFloat16Conversions(*this, Target());
-        state->probingFloatControls = false;
+        state->startupProbe = false;
         state->float16WidenNans = probe.widen.probed && probe.widen.mismatches == 0u;
         state->float16NarrowNans = probe.narrow.probed && probe.narrow.mismatches == 0u;
         const auto describe = [](const Float16ConversionProbeDirection& direction, bool native) {
@@ -3333,12 +3340,13 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     if (state->float16HostNanCandidate) {
         const auto probeStart = std::chrono::steady_clock::now();
-        state->probingFloatControls = true;
+        state->startupProbe = true;
         const auto probe = ProbeFloat16HostNans(*this, Target());
-        state->probingFloatControls = false;
+        state->startupProbe = false;
         state->float16HostNans = probe.mismatches == 0u;
         std::fprintf(stderr, "[float-controls] f16 NaN results with IEEE_MODE clear: %s (%u of %u probe results differ from the selected NaN, %.0f ms)\n", state->float16HostNans ? "host" : "selected", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
     }
+    if (std::getenv("APS5_NO_ORDERED_TURNS") == nullptr) SelectOrderedTurns(OrderedTurnReads);
     if (state->fragmentBarycentricBuiltins) {
         const auto probeStart = std::chrono::steady_clock::now();
         const auto plain = ProbeFragmentBarycentricBuiltins(graphicsContext(), false);
@@ -3356,6 +3364,19 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     // journal is replayed once, on the device the title draws with.
     state->journalReplayPending.store(!compileOnly, std::memory_order_release);
     if (window != nullptr) startJournalReplay();
+}
+
+bool VulkanDevice::SelectOrderedTurns(std::uint32_t turnReads) {
+    const auto probeStart = std::chrono::steady_clock::now();
+    WaitIdle();
+    state->startupProbe = true;
+    const auto dispatches = DispatchOrderedTurnProbe(*this, turnReads);
+    state->startupProbe = false;
+    const bool missed = state->TakeLostOrderedTurn();
+    state->orderedTurns = dispatches != 0u && !missed;
+    const char* verdict = state->orderedTurns ? "16 waves at a time" : missed ? "one workgroup at a time, a wave of the startup check missed its turn" : "one workgroup at a time, the device's subgroups cannot take turns";
+    std::fprintf(stderr, "[ordered-count] programs that count in wave order: %s (%u probe dispatches, %.0f ms)\n", verdict, dispatches, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
+    return state->orderedTurns;
 }
 
 void VulkanDevice::startJournalReplay() {
@@ -5677,6 +5698,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::ComputeTarget(std::uint32_t waveSize
     auto target = Target();
     target.float32FlushToZero = state->float32FlushToZero;
     if (waveSize == 32u && state->computeWave32) target.subgroupSize = 32u;
+    if (state->orderedTurns && !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoOrderedTurns)) target.orderedTurnReads = OrderedTurnReads;
     return target;
 }
 
@@ -7767,7 +7789,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     const Graphics::PipelineSpecialization specialization(shader, context.atomicLockTable);
     const auto subgroupSize = computeSubgroupSize(shader);
     const auto stageFlags = computeStageFlags(shader);
-    if (const auto* directory = ComputePipelineDumpDirectory(); directory != nullptr && *directory != 0 && !state->probingFloatControls && state->warm == CompileOnly::Warm::None && ComputePipelineCapture::OptionalEnabled() && CaptureComputePipeline(shader.spirv.size())) {
+    if (const auto* directory = ComputePipelineDumpDirectory(); directory != nullptr && *directory != 0 && !state->startupProbe && state->warm == CompileOnly::Warm::None && ComputePipelineCapture::OptionalEnabled() && CaptureComputePipeline(shader.spirv.size())) {
         const auto bindingFlags = context.descriptorCache != nullptr ? context.descriptorCache->BindingFlags(setLayout) : std::nullopt;
         if (!bindingFlags.has_value()) {
             std::fprintf(stderr, "[compute-capture] skipped compute pipeline capture: its descriptor set layout did not come from the descriptor cache, so its binding flags are unknown\n");
@@ -7782,7 +7804,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     objects->destroyModule(objects->device, objects->module, nullptr);
     objects->module = VK_NULL_HANDLE;
     if (probe) return objects;
-    if (!state->probingFloatControls) {
+    if (!state->startupProbe) {
         computePipelinesCreated.fetch_add(1, std::memory_order_relaxed);
         state->computePipelinesCreated.fetch_add(1, std::memory_order_relaxed);
         if (GuestMemory::GpuMutex().HeldByThisThread()) computePipelinesCreatedLocked.fetch_add(1, std::memory_order_relaxed);
@@ -7879,7 +7901,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
     try {
         if (const auto hook = computeCreateHookForTest.load(std::memory_order_acquire)) hook(buildingAhead);
         objects = createComputePipeline(context, shader, setLayout, layoutKey, pushStages, programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse);
-        if (Graphics::PipelineJournalEnabled() && !state->probingFloatControls) Graphics::RecordComputePipeline(shader, pushStages != 0);
+        if (Graphics::PipelineJournalEnabled() && !state->startupProbe) Graphics::RecordComputePipeline(shader, pushStages != 0);
     } catch (...) {
         return finish(nullptr, std::current_exception());
     }

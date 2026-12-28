@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OrderedTurnProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -22,9 +23,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -50,7 +53,7 @@ constexpr std::size_t OrderedOperationLiteral = 10;
 constexpr std::uint32_t OrderedAdd = 0xd8fe0310u;
 constexpr std::uint32_t OrderedSwap = 0xd8fe1310u;
 constexpr std::uint32_t OrderedAddHeld = 0xd8fe0210u;
-constexpr std::uint32_t OrderedTurnReads = 1000000u;
+constexpr std::uint32_t OrderedTurnReads = AgcDriver::OrderedTurnReads;
 alignas(256) std::array<std::uint32_t, MaxThreads * Results> Output{};
 alignas(16) std::array<std::uint32_t, Counters> CounterReadback{};
 
@@ -342,6 +345,29 @@ void CheckMissedTurn(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& que
     job.name = "a dispatch after a missed turn";
     job.turnReads = OrderedTurnReads;
     CheckGroupJob(device, queue, job);
+}
+
+void CheckSelectedMode(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& queue, bool turns, const std::string& what) {
+    for (const std::uint32_t waveSize : {32u, 64u}) {
+        const auto reads = device.ComputeTarget(waveSize).orderedTurnReads;
+        Require((reads != 0u) == turns, what + ": a wave" + std::to_string(waveSize) + " program is compiled with " + std::to_string(reads) + " turn reads");
+        CheckGroupJob(device, queue, {.name = what, .threads = waveSize, .waveSize = waveSize, .emitters = true, .turnReads = reads});
+    }
+}
+
+void CheckModeSelection(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& queue) {
+    const bool startup = device.ComputeTarget(32).orderedTurnReads != 0u;
+    std::cout << "the startup check selected " << (startup ? "16 waves at a time" : "one workgroup at a time") << std::endl;
+    CheckSelectedMode(device, queue, startup, "the mode of the startup check");
+    SetCounters(queue);
+    device.WaitIdle();
+    const auto* gds = reinterpret_cast<const std::uint8_t*>(AgcDriver::Pm4::GdsAddress());
+    const std::vector<std::uint8_t> before(gds, gds + AgcDriver::Pm4::GdsBytes);
+    Require(!device.SelectOrderedTurns(1), "a device whose waves miss their turn in the check is still selected to take turns");
+    Require(std::memcmp(before.data(), gds, before.size()) == 0, "the check changed the global data share");
+    CheckSelectedMode(device, queue, false, "a device that failed the check");
+    Require(device.SelectOrderedTurns(OrderedTurnReads) == startup, "a second check of the same device gives another result");
+    CheckSelectedMode(device, queue, startup, "a device checked again");
 }
 
 void CheckOrderedBase(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& queue, const Workgroup& workgroup, std::uint32_t operation) {
@@ -645,7 +671,7 @@ void Check(const Workgroup& workgroup, std::uint32_t pass, const std::array<std:
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -655,6 +681,11 @@ int main() {
             return VulkanTestSkipped;
         }
         AgcDriver::QueueState queue;
+        if (argc > 1 && std::string_view(argv[1]) == "--no-turns") {
+            CheckSelectedMode(*device, queue, false, "a device with APS5_NO_ORDERED_TURNS");
+            std::puts("gds append consume tests without ordered turns passed");
+            return 0;
+        }
         for (const auto& workgroup : Workgroups) {
             SetCounters(queue);
             Require(ReadCounters(queue) == Starts, workgroup.Name() + ": the GDS counters did not read back as set");
@@ -692,6 +723,7 @@ int main() {
         }
         CheckGroupJobs(*device, queue);
         CheckMissedTurn(*device, queue);
+        CheckModeSelection(*device, queue);
         std::puts("gds append consume tests passed");
         return 0;
     } catch (const std::exception& error) {
