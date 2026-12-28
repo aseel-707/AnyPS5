@@ -206,7 +206,8 @@ public:
                         compared = slot.comparedWhenShared;
                         physical.erase(found);
                     }
-                    views.emplace(base + at, View{nullptr, protection, {}, 0, compared, 0, owned, offset + done + at, 0, 0, true});
+                    const auto created = views.emplace(base + at, View{nullptr, protection, {}, 0, compared, 0, owned, offset + done + at, 0, 0, true}).first;
+                    created->second.allocationBase = base;
                 }
                 forgetClean(base, base + runBytes);
                 remember(freshRanges, base, base + runBytes);
@@ -228,6 +229,7 @@ public:
                 shared->aliasStamp = aliasSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
                 const auto created = views.emplace(base, View{shared, protection, {}, 0, false, 0, owned, offset + done, 0, 0, false, slot, hostPages(viewBytes)}).first;
                 created->second.fileBacked = true;
+                created->second.allocationBase = base;
                 if (shared->comparedWhenShared) created->second.unreported = allSubpages;
                 remember(freshRanges, base, base + pageBytes);
                 invalidate(*shared);
@@ -258,6 +260,7 @@ public:
                 shared->aliasStamp = aliasSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
                 invalidate(*shared);
                 const auto created = views.emplace(base + at, View{std::move(shared), protection, {}, 0, false, 0, owned, offset + done + at, 0, 0, false, std::move(slot)}).first;
+                created->second.allocationBase = base;
                 if (created->second.page->comparedWhenShared) created->second.unreported = allSubpages;
             }
             remember(freshRanges, base, base + runBytes);
@@ -284,6 +287,7 @@ public:
         disown(address, address + bytes);
         openArmed(address, address + bytes);
         ownedPins.emplace(address, address + bytes);
+        ProtectCoalescer coalescer("pin shared guest page writable", ProtectCoalescer::Mode::Disarm);
         for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < address + bytes; ++it) {
             if (it->second.resident) {
                 if (it->second.armed != 0) resumeResidentWrites(it->first);
@@ -295,12 +299,13 @@ public:
             ++page.pins;
             for (const auto alias : page.aliases) {
                 auto& view = views.at(alias);
-                if (view.armed == 0) continue;
-                protectSubpages(alias, view.armed, view.protection, "pin shared guest page writable", view.viewBytes);
-                view.armed = 0;
+                const auto armed = static_cast<std::uint8_t>(view.armed & ~coalescer.PendingMask(view));
+                if (armed == 0) continue;
+                coalescer.Add(alias, view, armed, view.protection);
             }
             invalidate(page);
         }
+        coalescer.Flush();
     }
 
     void Unpin(std::uintptr_t address, std::size_t bytes) {
@@ -324,6 +329,7 @@ public:
     void CompareWhenShared(std::uintptr_t address, std::size_t bytes, bool residentOnly = false) {
         std::lock_guard lock(mutex);
         collectableRanges.clear();
+        ProtectCoalescer coalescer("stop arming a compared shared page", ProtectCoalescer::Mode::Disarm);
         for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < address + bytes; ++it) {
             if (residentOnly && !it->second.resident && !it->second.aliasDemoted) continue;
             if (it->second.resident) {
@@ -338,11 +344,12 @@ public:
                 auto& view = views.at(alias);
                 if (view.resident) continue;
                 if (!marked) view.unreported = allSubpages;
-                if (view.armed == 0) continue;
-                protectSubpages(alias, view.armed, view.protection, "stop arming a compared shared page", view.viewBytes);
-                view.armed = 0;
+                const auto armed = static_cast<std::uint8_t>(view.armed & ~coalescer.PendingMask(view));
+                if (armed == 0) continue;
+                coalescer.Add(alias, view, armed, view.protection);
             }
         }
+        coalescer.Flush();
     }
 
     void ComparedPages(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool unreported) {
@@ -461,6 +468,7 @@ public:
         disown(address, end);
         openArmed(address, end);
         forgetZero(address, end);
+        ProtectCoalescer coalescer("open shared memory to a host write", ProtectCoalescer::Mode::Disarm);
         for (auto it = first; it != views.end() && it->first < end; ++it) {
             auto& view = it->second;
             const auto written = subpagesOf(it->first, address, end);
@@ -468,8 +476,9 @@ public:
             else if (view.resident) forgetClean(it->first, it->first + pageBytes);
             const auto opened = static_cast<std::uint8_t>((store || view.resident) ? view.armed & written : 0);
             if (opened == 0) continue;
-            protectSubpages(it->first, opened, view.protection, "open shared memory to a host write", view.viewBytes, &view.armed);
+            coalescer.Add(it->first, view, opened, view.protection);
         }
+        coalescer.Flush();
         const auto access = ownedHostAccess.emplace(address, end);
         if (store) {
             try {
@@ -899,7 +908,9 @@ private:
         Views::iterator position = views.end();
         std::uintptr_t cleanStart = 0;
         std::uintptr_t cleanEnd = 0;
+        ProtectCoalescer coalescer("arm shared memory write tracking", ProtectCoalescer::Mode::Arm);
         const auto flushClean = [&] {
+            coalescer.Flush();
             if (cleanEnd > cleanStart) rememberClean(cleanStart, cleanEnd);
             cleanStart = cleanEnd = 0;
         };
@@ -995,15 +1006,14 @@ private:
                     for (const auto alias : view.page->aliases) {
                         auto& other = views.at(alias);
                         if (other.resident) continue;
-                        const auto arming = static_cast<std::uint8_t>(settled & ~other.armed);
+                        const auto arming = static_cast<std::uint8_t>(settled & ~(other.armed | coalescer.PendingMask(other)));
                         if (!writable(other.protection) || arming == 0) continue;
                         if (other.hostWrites != 0) {
                             untracked |= arming;
                             continue;
                         }
                         const DWORD protection = other.protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY;
-                        protectSubpages(alias, arming, protection, "arm shared memory write tracking", other.viewBytes);
-                        other.armed |= arming;
+                        coalescer.Add(alias, other, arming, protection);
                     }
                     const auto tracked = static_cast<std::uint8_t>(settled & ~untracked);
                     for (std::size_t sub = 0; sub < subpages; ++sub) {
@@ -1787,6 +1797,96 @@ private:
         bool aliasDemoted = false;
         std::uint8_t unreported = 0;
         bool fileBacked = false;
+        std::uintptr_t allocationBase = 0;
+    };
+    class ProtectCoalescer {
+    public:
+        enum class Mode { Arm, Disarm };
+
+        ProtectCoalescer(const char* operation, Mode mode) : operation(operation), mode(mode) {}
+
+        std::uint8_t PendingMask(const View& view) const {
+            std::uint8_t pending = 0;
+            for (std::size_t i = 0; i < pieceCount; ++i) {
+                if (pieces[i].view == &view) pending |= pieces[i].mask;
+            }
+            return pending;
+        }
+
+        void Add(std::uintptr_t base, View& view, std::uint8_t mask, DWORD protection) {
+            if (mask == 0) return;
+            const auto allocBase = view.allocationBase;
+            for (std::size_t sub = 0; sub < subpages;) {
+                if ((mask & (1u << sub)) == 0) {
+                    ++sub;
+                    continue;
+                }
+                auto stop = sub + 1;
+                while (stop < subpages && (mask & (1u << stop)) != 0 && stop * subpageBytes != view.viewBytes) ++stop;
+                const auto from = base + sub * subpageBytes;
+                const auto to = base + stop * subpageBytes;
+                const auto changed = static_cast<std::uint8_t>(((1u << stop) - 1) & ~((1u << sub) - 1));
+                const auto partAllocBase = sub * subpageBytes < view.viewBytes ? allocBase : base + view.viewBytes;
+                addPiece(from, to, protection, partAllocBase, &view, changed);
+                sub = stop;
+            }
+        }
+
+        void Flush() {
+            for (std::size_t i = 0; i < spanCount; ++i) {
+                DWORD previous;
+                if (!VirtualProtect(reinterpret_cast<void*>(spans[i].begin), spans[i].end - spans[i].begin, spans[i].protection, &previous)) fail(operation);
+                for (std::size_t j = 0; j < pieceCount; ++j) {
+                    if (pieces[j].span != i) continue;
+                    if (mode == Mode::Arm) pieces[j].view->armed |= pieces[j].mask;
+                    else pieces[j].view->armed &= static_cast<std::uint8_t>(~pieces[j].mask);
+                }
+            }
+            spanCount = 0;
+            pieceCount = 0;
+        }
+
+    private:
+        struct Span {
+            std::uintptr_t begin = 0;
+            std::uintptr_t end = 0;
+            std::uintptr_t allocationBase = 0;
+            DWORD protection = 0;
+        };
+        struct Piece {
+            View* view = nullptr;
+            std::uint8_t span = 0;
+            std::uint8_t mask = 0;
+        };
+
+        void addPiece(std::uintptr_t from, std::uintptr_t to, DWORD protection, std::uintptr_t allocBase, View* view, std::uint8_t mask) {
+            if (pieceCount == maxPieces) Flush();
+            std::size_t target = maxSpans;
+            if (allocBase != 0) {
+                for (std::size_t i = 0; i < spanCount; ++i) {
+                    if (spans[i].end == from && spans[i].protection == protection && spans[i].allocationBase == allocBase) {
+                        spans[i].end = to;
+                        target = i;
+                        break;
+                    }
+                }
+            }
+            if (target == maxSpans) {
+                if (spanCount == maxSpans) Flush();
+                target = spanCount++;
+                spans[target] = {from, to, allocBase, protection};
+            }
+            pieces[pieceCount++] = {view, static_cast<std::uint8_t>(target), mask};
+        }
+
+        static constexpr std::size_t maxSpans = 8;
+        static constexpr std::size_t maxPieces = 128;
+        const char* operation;
+        Mode mode;
+        std::array<Span, maxSpans> spans{};
+        std::array<Piece, maxPieces> pieces{};
+        std::size_t spanCount = 0;
+        std::size_t pieceCount = 0;
     };
     struct Run {
         std::uintptr_t end;
@@ -1981,6 +2081,7 @@ private:
         }
         const auto* before = saved.data();
         for (auto it = views.lower_bound(start); it != views.end() && it->first < stop; ++it) {
+            it->second.allocationBase = it->first < at ? start : at;
             std::uint8_t written = 0;
             for (std::size_t sub = 0; sub < subpages; ++sub) {
                 if ((it->second.armed & (1u << sub)) == 0) continue;
@@ -2042,22 +2143,52 @@ private:
         if (!VirtualProtect(reinterpret_cast<void*>(start), stop - start, PAGE_READONLY, &previous)) fail("fence resident guest pages");
         const auto section = views.at(start).section;
         auto window = open(section->handle, views.at(start).offset, stop - start);
-        if (query(reinterpret_cast<std::uintptr_t>(window.bytes)).State == MEM_RESERVE && !VirtualAlloc(window.bytes, stop - start, MEM_COMMIT, PAGE_READWRITE)) fail("commit direct memory pages");
+        const auto windowMemory = query(reinterpret_cast<std::uintptr_t>(window.bytes));
+        if ((windowMemory.State != MEM_COMMIT || windowMemory.RegionSize < stop - start) && !VirtualAlloc(window.bytes, stop - start, MEM_COMMIT, PAGE_READWRITE)) {
+            const auto error = GetLastError();
+            close(window);
+            throw std::system_error(static_cast<int>(error), std::system_category(), "commit direct memory pages");
+        }
         std::memcpy(window.bytes, reinterpret_cast<const void*>(start), stop - start);
         close(window);
         forgetArmed(start, stop);
         if (!VirtualFree(reinterpret_cast<void*>(start), stop - start, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("release resident guest pages");
         physical.merge(staged);
         for (auto& [key, slot] : staged) physical.find(key)->second = std::move(slot);
+        mapRun(start, stop - start, section->handle, views.at(start).offset);
+        std::uintptr_t spanBegin = 0;
+        std::uintptr_t spanEnd = 0;
+        DWORD spanProtection = 0;
+        const auto flushProtection = [&] {
+            if (spanBegin == spanEnd) return;
+            DWORD oldProtection;
+            if (!VirtualProtect(reinterpret_cast<void*>(spanBegin), spanEnd - spanBegin, spanProtection, &oldProtection)) fail("protect demoted guest pages");
+            spanBegin = spanEnd = 0;
+        };
+        for (auto page = start; page < stop; page += pageBytes) {
+            const auto& view = views.at(page);
+            if (view.protection != PAGE_EXECUTE_READWRITE) {
+                if (spanBegin != spanEnd && spanEnd == page && spanProtection == view.protection) {
+                    spanEnd = page + pageBytes;
+                } else {
+                    flushProtection();
+                    spanBegin = page;
+                    spanEnd = page + pageBytes;
+                    spanProtection = view.protection;
+                }
+            } else {
+                flushProtection();
+            }
+        }
+        flushProtection();
         for (auto page = start; page < stop; page += pageBytes) {
             auto& view = views.at(page);
-            split(page, pageBytes);
-            mapShared(page, view.section->handle, view.offset, view.protection);
             auto& [shared, slot] = created[(page - start) / pageBytes];
             view.page = std::move(shared);
             view.slot = std::move(slot);
             view.slot->stored = true;
             view.resident = false;
+            view.allocationBase = start;
             view.aliasDemoted = alias;
             view.unreported = view.page->comparedWhenShared ? allSubpages : std::uint8_t{0};
             view.seen.fill(0);
