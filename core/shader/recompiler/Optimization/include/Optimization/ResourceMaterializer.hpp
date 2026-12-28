@@ -70,6 +70,7 @@ struct ImageTableReuseCounts {
     std::uint64_t decodesShared = 0;
     std::uint64_t columnHits = 0;
     std::uint64_t columnInsertions = 0;
+    std::uint64_t resolutionInputsCompared = 0;
 };
 
 struct RuntimeImageModeMatch {
@@ -130,6 +131,7 @@ public:
     void Materialize(const IrResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot) const;
     static std::uint64_t SpecializationNanoseconds();
     static ImageTableReuseCounts TableReuse();
+    static void SetTableColumnsFirst(bool (*gate)());
     static std::uint64_t EvaluateNanoseconds();
     static std::uint64_t MaterializeNanoseconds();
 };
