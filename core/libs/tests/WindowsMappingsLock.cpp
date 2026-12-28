@@ -328,229 +328,93 @@ static void CheckStoreBeforeChainedImports() {
     CloseHandle(section);
 }
 
-static void CheckDemoteMixedProtectionsAndPartialReset() {
-    constexpr std::size_t pageBytes = 0x4000;
-    constexpr std::size_t pages = 16;
-    constexpr std::size_t bytes = pages * pageBytes;
-    auto& mappings = GuestArena::WindowsMappings::Get();
-    auto* reserved = static_cast<unsigned char*>(mappings.Reserve(nullptr, 2 * bytes));
-    Require(reserved != nullptr);
-    const auto start = (reinterpret_cast<std::uintptr_t>(reserved) + bytes - 1) & ~static_cast<std::uintptr_t>(bytes - 1);
-    auto* base = reinterpret_cast<unsigned char*>(start);
-    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
-    Require(section != nullptr);
-    mappings.Map(base, bytes, section, 0, PAGE_READWRITE, true, true);
-    for (std::size_t p = 0; p < pages; ++p) base[p * pageBytes] = static_cast<unsigned char>(p + 1);
-
-    DWORD previous = 0;
-    Require(VirtualProtect(base + 4 * pageBytes, 4 * pageBytes, PAGE_EXECUTE_READWRITE, &previous));
-    mappings.SetProtection(start + 4 * pageBytes, 4 * pageBytes, PAGE_EXECUTE_READWRITE);
-    Require(VirtualProtect(base + 8 * pageBytes, 4 * pageBytes, PAGE_READONLY, &previous));
-    mappings.SetProtection(start + 8 * pageBytes, 4 * pageBytes, PAGE_READONLY);
-
-    const auto expectedProtection = [](std::size_t p) -> DWORD {
-        if (p >= 4 && p < 8) return PAGE_EXECUTE_READWRITE;
-        if (p >= 8 && p < 12) return PAGE_READONLY;
-        return PAGE_READWRITE;
-    };
-
-    {
-        SharedView alias(mappings, section, bytes, false);
-        std::uintptr_t first = 0;
-        std::uintptr_t last = 0;
-        Require(!mappings.ResidentSpan(start, bytes, &first, &last));
-        for (std::size_t p = 0; p < pages; ++p) {
-            MEMORY_BASIC_INFORMATION info{};
-            Require(VirtualQuery(base + p * pageBytes, &info, sizeof(info)) == sizeof(info));
-            Require(info.State == MEM_COMMIT);
-            Require(info.Type == MEM_MAPPED);
-            Require(info.AllocationBase == base);
-            Require((info.Protect & 0xffu) == expectedProtection(p));
-            std::uint32_t tracked = 0;
-            Require(mappings.Protection(start + p * pageBytes, &tracked) && tracked == expectedProtection(p));
-            Require(base[p * pageBytes] == static_cast<unsigned char>(p + 1));
-        }
-
-        Collected(mappings, start, bytes);
-        Require(Collected(mappings, start, bytes).empty());
-
-        mappings.Reset(base + 6 * pageBytes, 4 * pageBytes);
-        for (std::size_t p = 0; p < pages; ++p) {
-            MEMORY_BASIC_INFORMATION info{};
-            Require(VirtualQuery(base + p * pageBytes, &info, sizeof(info)) == sizeof(info));
-            if (p >= 6 && p < 10) {
-                Require(info.State == MEM_RESERVE);
-                std::uint32_t tracked = 0;
-                Require(!mappings.Protection(start + p * pageBytes, &tracked));
-                continue;
-            }
-            Require(info.State == MEM_COMMIT);
-            Require(info.Type == MEM_MAPPED);
-            Require(info.AllocationBase == (p < 6 ? base : base + 10 * pageBytes));
-            std::uint32_t tracked = 0;
-            Require(mappings.Protection(start + p * pageBytes, &tracked) && tracked == expectedProtection(p));
-            Require(base[p * pageBytes] == static_cast<unsigned char>(p + 1));
-        }
-
-        Require(mappings.BeginHostWrite(start, 6 * pageBytes));
-        base[0] = 91;
-        base[4 * pageBytes] = 92;
-        mappings.EndHostWrite(start, 6 * pageBytes);
-        Require(mappings.BeginHostWrite(start + 12 * pageBytes, 4 * pageBytes));
-        base[12 * pageBytes] = 93;
-        mappings.EndHostWrite(start + 12 * pageBytes, 4 * pageBytes);
-        const auto dirtyFirst = Collected(mappings, start, 6 * pageBytes);
-        Require(dirtyFirst.contains(start) && dirtyFirst.contains(start + 4 * pageBytes));
-        const auto dirtySecond = Collected(mappings, start + 10 * pageBytes, 6 * pageBytes);
-        Require(dirtySecond.contains(start + 12 * pageBytes));
-    }
-
-    mappings.Reset(base, bytes);
-    Require(VirtualFree(reserved, 2 * bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS));
-    Require(VirtualFree(reserved, 0, MEM_RELEASE));
-    mappings.ForgetSection(section);
-    CloseHandle(section);
-}
-
-static void CheckCoalescedCollectArming() {
-    constexpr std::size_t pageBytes = 0x4000;
-    constexpr std::size_t pages = 16;
-    constexpr std::size_t bytes = pages * pageBytes;
-    auto& mappings = GuestArena::WindowsMappings::Get();
-    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
-    Require(section != nullptr);
-    {
-        SharedView first(mappings, section, bytes, false);
-        SharedView second(mappings, section, bytes, false);
-        auto* base = reinterpret_cast<unsigned char*>(first.start);
-        DWORD previous = 0;
-        Require(VirtualProtect(base + 8 * pageBytes, 8 * pageBytes, PAGE_EXECUTE_READWRITE, &previous));
-        mappings.SetProtection(first.start + 8 * pageBytes, 8 * pageBytes, PAGE_EXECUTE_READWRITE);
-
-        mappings.Reset(base + 6 * pageBytes, 2 * pageBytes);
-        mappings.Map(base + 6 * pageBytes, 2 * pageBytes, section, 6 * pageBytes, PAGE_READWRITE, true, false);
-
-        Collected(mappings, first.start, bytes);
-        Require(Collected(mappings, first.start, bytes).empty());
-
-        for (std::size_t p = 0; p < pages; ++p) {
-            MEMORY_BASIC_INFORMATION info{};
-            Require(VirtualQuery(base + p * pageBytes, &info, sizeof(info)) == sizeof(info));
-            const DWORD expectedArmed = p >= 8 ? PAGE_EXECUTE_READ : PAGE_READONLY;
-            Require((info.Protect & 0xffu) == expectedArmed);
-        }
-
-        Require(mappings.HandleWrite(first.start + pageBytes));
-        base[pageBytes] = 17;
-        Require(mappings.HandleWrite(first.start + 10 * pageBytes + 4096));
-        base[10 * pageBytes + 4096] = 29;
-        const auto dirty = Collected(mappings, first.start, bytes);
-        Require(dirty.size() == 2 && dirty.contains(first.start + pageBytes) && dirty.contains(first.start + 10 * pageBytes + 4096));
-        Require(Collected(mappings, first.start, bytes).empty());
-
-        mappings.Pin(first.start, bytes);
-        for (std::size_t p = 0; p < pages; ++p) {
-            MEMORY_BASIC_INFORMATION info{};
-            Require(VirtualQuery(base + p * pageBytes, &info, sizeof(info)) == sizeof(info));
-            const DWORD expectedWritable = p >= 8 ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
-            Require((info.Protect & 0xffu) == expectedWritable);
-        }
-        mappings.Unpin(first.start, bytes);
-        Collected(mappings, first.start, bytes);
-        Require(Collected(mappings, first.start, bytes).empty());
-
-        mappings.CompareWhenShared(first.start, bytes);
-        for (std::size_t p = 0; p < pages; ++p) {
-            MEMORY_BASIC_INFORMATION info{};
-            Require(VirtualQuery(base + p * pageBytes, &info, sizeof(info)) == sizeof(info));
-            const DWORD expectedWritable = p >= 8 ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
-            Require((info.Protect & 0xffu) == expectedWritable);
-        }
-    }
-    mappings.ForgetSection(section);
-    CloseHandle(section);
-}
-
-static void CheckBatchedStillZeroWithNoAccessHoles() {
-    constexpr std::size_t pageBytes = 4096;
-    constexpr std::size_t pages = 64;
-    constexpr std::size_t bytes = pages * pageBytes;
-    auto& mappings = GuestArena::WindowsMappings::Get();
-    auto* reserved = static_cast<unsigned char*>(mappings.Reserve(nullptr, 2 * bytes));
-    Require(reserved != nullptr);
-    const auto start = (reinterpret_cast<std::uintptr_t>(reserved) + bytes - 1) & ~static_cast<std::uintptr_t>(bytes - 1);
-    auto* base = reinterpret_cast<unsigned char*>(start);
-    mappings.Commit(base, bytes, PAGE_READWRITE, bytes, true);
-
-    for (std::size_t p = 0; p < 20; ++p) base[p * pageBytes] = 0;
-    base[5 * pageBytes] = 42;
-    base[15 * pageBytes] = 99;
-    DWORD previous = 0;
-    Require(VirtualProtect(base + 8 * pageBytes, pageBytes, PAGE_NOACCESS, &previous));
-    mappings.SetProtection(start + 8 * pageBytes, pageBytes, PAGE_NOACCESS);
-
-    std::set<std::uintptr_t> zeroSet;
-    mappings.KnownZero(start, bytes, [](void* context, std::uintptr_t begin, std::uintptr_t end) {
-        auto* out = static_cast<std::set<std::uintptr_t>*>(context);
-        for (auto at = begin; at < end; at += 4096) out->insert(at);
-    }, &zeroSet);
-
-    for (std::size_t p = 0; p < 20; ++p) {
-        const bool expectedZero = p != 5 && p != 8 && p != 15;
-        Require(zeroSet.contains(start + p * pageBytes) == expectedZero);
-    }
-
-    Require(VirtualProtect(base + 8 * pageBytes, pageBytes, PAGE_READWRITE, &previous));
-    mappings.SetProtection(start + 8 * pageBytes, pageBytes, PAGE_READWRITE);
-    mappings.Reset(base, bytes);
-    Require(VirtualFree(reserved, 2 * bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS));
-    Require(VirtualFree(reserved, 0, MEM_RELEASE));
-}
-
-static void CheckBatchedArmOwnedAndOwnedUnchanged() {
-    constexpr std::size_t blockBytes = GuestArena::WindowsMappings::ownedBlockBytes;
-    constexpr std::size_t blocks = 8;
-    constexpr std::size_t bytes = blocks * blockBytes;
-    auto& mappings = GuestArena::WindowsMappings::Get();
-
-    {
-        const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, bytes, nullptr);
+static void CheckTwoReadersHoldLockWhileWriterWaits() {
+    Within("two shared readers while a writer waits", [] {
+        constexpr std::size_t bytes = 64 * 1024;
+        auto& mappings = GuestArena::WindowsMappings::Get();
+        const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
         Require(section != nullptr);
         {
-            SharedView view(mappings, section, bytes, true);
-            std::vector<std::uint64_t> words(blocks);
-            Require(mappings.ArmOwned(view.start, bytes, words.data(), words.size(), 0));
-            Require(mappings.OwnedUnchanged(view.start, bytes, words.data(), words.size()));
-            reinterpret_cast<unsigned char*>(view.start + 5 * blockBytes)[123] = 7;
-            Require(!mappings.OwnedUnchanged(view.start, bytes, words.data(), words.size()));
-            Require(mappings.ArmOwned(view.start, bytes, words.data(), words.size(), 0));
-            Require(mappings.OwnedUnchanged(view.start, bytes, words.data(), words.size()));
-            const auto dirty = Collected(mappings, view.start, bytes);
-            Require(dirty.contains(view.start + 5 * blockBytes));
+            SharedView view(mappings, section, bytes, false);
+            static std::uintptr_t target = 0;
+            static std::atomic<int> activeReaders{0};
+            static std::atomic<int> nestedChecked{0};
+            static std::atomic<bool> checkNested{false};
+            static std::atomic<bool> releaseReaders{false};
+            static std::atomic<int> hookFailures{0};
+            target = view.start;
+            activeReaders.store(0, std::memory_order_release);
+            nestedChecked.store(0, std::memory_order_release);
+            checkNested.store(false, std::memory_order_release);
+            releaseReaders.store(false, std::memory_order_release);
+            hookFailures.store(0, std::memory_order_release);
+
+            struct HookGuard {
+                HookGuard() {
+                    GuestArena::WindowsMappings::SetSharedReadHook([] {
+                        activeReaders.fetch_add(1, std::memory_order_acq_rel);
+                        while (!checkNested.load(std::memory_order_acquire)) std::this_thread::yield();
+                        if (GuestArena::WindowsMappings::Get().HandleRead(target)) hookFailures.fetch_add(1, std::memory_order_acq_rel);
+                        nestedChecked.fetch_add(1, std::memory_order_acq_rel);
+                        while (!releaseReaders.load(std::memory_order_acquire)) std::this_thread::yield();
+                    });
+                }
+                ~HookGuard() {
+                    GuestArena::WindowsMappings::SetSharedReadHook(nullptr);
+                }
+            } guard;
+
+            std::atomic<int> readerFailures{0};
+            std::thread reader1([&] {
+                if (!mappings.HandleRead(view.start)) readerFailures.fetch_add(1, std::memory_order_acq_rel);
+            });
+            std::thread reader2([&] {
+                std::uint32_t prot = 0;
+                if (!mappings.Protection(view.start, &prot) || prot != PAGE_READWRITE) readerFailures.fetch_add(1, std::memory_order_acq_rel);
+            });
+
+            const auto startWait = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (activeReaders.load(std::memory_order_acquire) < 2 && std::chrono::steady_clock::now() < startWait) std::this_thread::yield();
+            const bool bothEntered = activeReaders.load(std::memory_order_acquire) == 2;
+
+            std::atomic<bool> writerStarted{false};
+            std::atomic<bool> writerEntered{false};
+            std::atomic<bool> writerOpened{false};
+            std::thread writer([&] {
+                writerStarted.store(true, std::memory_order_release);
+                const bool opened = mappings.BeginHostWrite(view.start, 64);
+                writerEntered.store(true, std::memory_order_release);
+                writerOpened.store(opened, std::memory_order_release);
+                if (opened) mappings.EndHostWrite(view.start, 64);
+            });
+
+            while (!writerStarted.load(std::memory_order_acquire)) std::this_thread::yield();
+            Sleep(20);
+            const bool writerBlockedBeforeNested = !writerEntered.load(std::memory_order_acquire);
+
+            checkNested.store(true, std::memory_order_release);
+            const auto nestedWait = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (nestedChecked.load(std::memory_order_acquire) < 2 && std::chrono::steady_clock::now() < nestedWait) std::this_thread::yield();
+            const bool bothCheckedNested = nestedChecked.load(std::memory_order_acquire) == 2;
+            const bool writerBlockedAfterNested = !writerEntered.load(std::memory_order_acquire);
+
+            releaseReaders.store(true, std::memory_order_release);
+            reader1.join();
+            reader2.join();
+            writer.join();
+
+            Require(bothEntered);
+            Require(writerBlockedBeforeNested);
+            Require(bothCheckedNested);
+            Require(writerBlockedAfterNested);
+            Require(writerEntered.load(std::memory_order_acquire));
+            Require(writerOpened.load(std::memory_order_acquire));
+            Require(hookFailures.load(std::memory_order_acquire) == 0);
+            Require(readerFailures.load(std::memory_order_acquire) == 0);
         }
         mappings.ForgetSection(section);
         CloseHandle(section);
-    }
-
-    {
-        auto* reserved = static_cast<unsigned char*>(mappings.Reserve(nullptr, 2 * bytes));
-        Require(reserved != nullptr);
-        const auto start = (reinterpret_cast<std::uintptr_t>(reserved) + bytes - 1) & ~static_cast<std::uintptr_t>(bytes - 1);
-        auto* base = reinterpret_cast<unsigned char*>(start);
-        mappings.Commit(base, bytes, PAGE_READWRITE, bytes / 2, true);
-        std::vector<std::uint64_t> words(blocks);
-        Require(mappings.ArmOwned(start, bytes, words.data(), words.size(), GuestArena::WindowsMappings::OwnedPrivate));
-        Require(mappings.OwnedUnchanged(start, bytes, words.data(), words.size()));
-        base[5 * blockBytes + 64] = 11;
-        Require(!mappings.OwnedUnchanged(start, bytes, words.data(), words.size()));
-        Require(mappings.ArmOwned(start, bytes, words.data(), words.size(), GuestArena::WindowsMappings::OwnedPrivate));
-        Require(mappings.OwnedUnchanged(start, bytes, words.data(), words.size()));
-        const auto dirty = Collected(mappings, start, bytes);
-        Require(dirty.contains(start + 5 * blockBytes));
-        mappings.Reset(base, bytes);
-        Require(VirtualFree(reserved, 2 * bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS));
-        Require(VirtualFree(reserved, 0, MEM_RELEASE));
-    }
+    });
 }
 
 static void CheckConcurrentHandleReadSharedLock() {
@@ -558,7 +422,7 @@ static void CheckConcurrentHandleReadSharedLock() {
     constexpr std::size_t readers = 6;
     constexpr std::size_t rounds = 500;
     auto& mappings = GuestArena::WindowsMappings::Get();
-    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, bytes, nullptr);
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
     Require(section != nullptr);
     {
         SharedView view(mappings, section, bytes, false);
@@ -611,10 +475,7 @@ int main() {
         CheckConcurrentCollect();
         CheckPointerImportsAgainstStores();
         CheckStoreBeforeChainedImports();
-        CheckDemoteMixedProtectionsAndPartialReset();
-        CheckCoalescedCollectArming();
-        CheckBatchedStillZeroWithNoAccessHoles();
-        CheckBatchedArmOwnedAndOwnedUnchanged();
+        CheckTwoReadersHoldLockWhileWriterWaits();
         CheckConcurrentHandleReadSharedLock();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
