@@ -705,13 +705,9 @@ static std::int64_t NativePositionedTransferLocked(int descriptor, void* buf, st
 }
 
 std::int64_t NativePositioned_nid_no_patch(int descriptor, void* buf, std::size_t nbytes, std::int64_t offset, bool write) {
-    if (write) {
-        if (File::HasFixedSizeWrites(descriptor) || File::Appends(descriptor)) {
-            const auto positioned = File::LockPositionedTransfer(descriptor);
-            return NativePositionedTransferLocked(descriptor, buf, nbytes, offset, true);
-        }
-        const auto result = File::PwriteSharedMemory_nid_no_patch(descriptor, buf, nbytes, offset);
-        if (result != -2) return result;
+    if (write && (File::HasFixedSizeWrites(descriptor) || File::Appends(descriptor) || File::IsSharedMemoryDescriptor_nid_no_patch(descriptor))) {
+        const auto positioned = File::LockPositionedTransfer(descriptor);
+        return NativePositionedTransferLocked(descriptor, buf, nbytes, offset, true);
     }
     if (const auto entry = FindPositionedState(descriptor); entry && entry->companionState.load(std::memory_order_acquire) == CompanionReady) {
         const auto companion = entry->companion;
@@ -732,7 +728,8 @@ std::int64_t NativePositioned_nid_no_patch(int descriptor, void* buf, std::size_
     if (const auto entry = FindPositionedState(descriptor)) {
         auto state = entry->companionState.load(std::memory_order_acquire);
         if (state == CompanionUninitialized) {
-            if (ClassifyWindowsFileLocked(*entry, handle) == File::WindowsFileKind::Disk) {
+            if (!File::HasFixedSizeWrites(descriptor) && !File::IsSharedMemoryDescriptor_nid_no_patch(descriptor) &&
+                ClassifyWindowsFileLocked(*entry, handle) == File::WindowsFileKind::Disk) {
                 if (auto opened = TryOpenCompanion(handle)) {
                     entry->companion = std::move(opened);
                     entry->companionState.store(CompanionReady, std::memory_order_release);

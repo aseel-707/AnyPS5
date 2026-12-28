@@ -225,13 +225,42 @@ void CheckPosixSemantics(const std::filesystem::path& root) {
     const int shmFd = shm_open_nid_postfix(reinterpret_cast<const char*>(std::uintptr_t{1}), SCE_KERNEL_O_RDWR | SCE_KERNEL_O_CREAT, 0600);
     Require(shmFd >= 0);
     Require(ftruncate_nid_postfix(shmFd, 8) == 0);
-    const char shmData[12] = "0123456789A";
-    const auto written = sceKernelPwrite(shmFd, shmData, 10, 4);
-    Require(written == 4 || written == 10);
+    Require(sceKernelLseek(shmFd, 3, SEEK_SET) == 3);
     char shmOut[8]{};
-    Require(sceKernelPread(shmFd, shmOut, 4, 4) == 4);
+    Require(sceKernelPread(shmFd, shmOut, 4, 0) == 4);
+    const char shmData[12] = "0123456789A";
+    Require(sceKernelPwrite(shmFd, shmData, 10, 4) == 4);
+    Require(sceKernelPwrite(shmFd, shmData, 4, 8) == 0);
+    Require(sceKernelLseek(shmFd, 0, SEEK_CUR) == 3);
+    Require(sceKernelLseek(shmFd, 0, SEEK_END) == 8);
+    Require(sceKernelPread(shmFd, shmOut, 8, 4) == 4);
     Require(std::memcmp(shmOut, "0123", 4) == 0);
+    char shmAioBuf[6]{'a', 'b', 'c', 'd', 'e', 'f'};
+    KernelAioResult shmAioRes{-1, 0};
+    KernelAioRwRequest shmAioReq{4, sizeof(shmAioBuf), shmAioBuf, &shmAioRes, shmFd};
+    std::int32_t shmAioId = 0;
+    Require(sceKernelAioSubmitWriteCommands(&shmAioReq, 1, 1, &shmAioId) == 0);
+    Require(shmAioRes.state == 3 && shmAioRes.return_value == 4);
+    DeleteAioRequest(shmAioId);
+    Require(sceKernelLseek(shmFd, 0, SEEK_END) == 8);
+    Require(sceKernelPread(shmFd, shmOut, 8, 4) == 4);
+    Require(std::memcmp(shmOut, "abcd", 4) == 0);
     Require(sceKernelClose(shmFd) == 0);
+
+    const std::string namedShmName = "/anyps5-pos-ovl-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const int namedShmFd = shm_open_nid_postfix(namedShmName.c_str(), SCE_KERNEL_O_RDWR | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, 0600);
+    Require(namedShmFd >= 0);
+    Require(ftruncate_nid_postfix(namedShmFd, 8) == 0);
+    Require(sceKernelLseek(namedShmFd, 2, SEEK_SET) == 2);
+    Require(sceKernelPread(namedShmFd, shmOut, 4, 0) == 4);
+    Require(sceKernelPwrite(namedShmFd, shmData, 10, 4) == 4);
+    Require(sceKernelPwrite(namedShmFd, shmData, 4, 8) == 0);
+    Require(sceKernelLseek(namedShmFd, 0, SEEK_CUR) == 2);
+    Require(sceKernelLseek(namedShmFd, 0, SEEK_END) == 8);
+    Require(sceKernelPread(namedShmFd, shmOut, 8, 4) == 4);
+    Require(std::memcmp(shmOut, "0123", 4) == 0);
+    Require(sceKernelClose(namedShmFd) == 0);
+    Require(shm_unlink_nid_postfix(namedShmName.c_str()) == 0);
 }
 
 void CheckDupAndConcurrentClose(const std::filesystem::path& root) {
