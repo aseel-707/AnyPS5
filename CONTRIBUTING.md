@@ -45,7 +45,7 @@ gh workflow run build.yml --repo boykopovar/AnyPS5 --ref main --field pr=1234
 
 When a selected pull request changes a file the relinker-only build uses, the manual run also tests the relinker on macOS arm64 and x86_64 and runs the Linux address-sanitizer tests labeled `tls_function_coverage`, regardless of the author's previous contributions. The full Linux and Windows jobs run the relinker tests registered in their builds. The separate relinker-only matrix adds Linux or Windows when the corresponding full build is disabled.
 
-When a pull request targeting `main` is opened, updated or reopened, a change to relinker inputs runs the relinker-only matrix on Linux and Windows and the Linux address-sanitizer tests if the author already has a commit or a merged pull request in `main`. Changes to `core/libs/` or other inputs to the Windows build can also trigger the Windows job. On pull requests it links selected host-only test executables and builds and runs selected `core/libs` tests, regardless of the author's previous contributions. A change under `core/libs/prx/` also runs the module guard tests, such as `prx_thread_local_destructors`. Its full build and test steps run on pushes and manual runs. The same changes run the `linux-clang` job, which builds `libs` with Clang on Linux.
+When a pull request targeting `main` is opened, updated or reopened, a change to relinker inputs runs the relinker-only matrix on Linux, Windows and macOS arm64 and the Linux address-sanitizer tests if the author already has a commit or a merged pull request in `main`. Changes to `core/libs/` or other inputs to the Windows build can also trigger the Windows job. On pull requests it links selected host-only test executables, builds and runs selected `core/libs` tests and checks the libraries it built with `tools/check_emutls_imports.py`, regardless of the author's previous contributions. A change under `core/libs/prx/` also runs the module guard tests, such as `prx_thread_local_destructors`. Its full build and test steps run on pushes and manual runs. The same changes run the `linux-clang` job, which builds `libs` with Clang on Linux.
 
 Pull requests and pushes to `main` run no macOS jobs; the register context tests run on Linux only there. Every macOS job (the relinker on arm64 and x86_64, register context, write watch, pipe write and edge watch) runs on `main` every week, on Thursday at 23:00 UTC, and on manual runs, where the file-gated ones run when selected.
 
@@ -93,7 +93,7 @@ A change to a library below also replays the results measured on a PS5 for it. [
 | libc | `libc` |
 | libkernel | `kernel kernelx posix` |
 | libSceRtc | `rtc` |
-| libSceAgc packet builders | `agc agcbuild` |
+| libSceAgc packet builders | `agc agcargs agcbuild` |
 | libSceNet, libSceHttp, libSceSystemService | `nethttp` |
 | libSceUserService | `userservice` |
 

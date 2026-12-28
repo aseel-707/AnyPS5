@@ -672,7 +672,7 @@ int KernelEqueuePrivate::EditEvent(uintptr_t ident, int16_t filter, const std::f
     return EQUEUE_OK;
 }
 
-int KernelEqueuePrivate::DeleteEvent(uintptr_t ident, int16_t filter) {
+int KernelEqueuePrivate::DeleteEvent(uintptr_t ident, int16_t filter, const std::function<bool(const KernelEqueueEvent&)>& matches) {
     std::unique_lock lock(m_mutex);
     if (m_closed) {
         return SCE_KERNEL_ERROR_EBADF;
@@ -682,7 +682,7 @@ int KernelEqueuePrivate::DeleteEvent(uintptr_t ident, int16_t filter) {
             return e.event.ident == ident && e.event.filter == filter;
         }
     );
-    if (it == m_events.end()) {
+    if (it == m_events.end() || (matches && !matches(*it))) {
         return SCE_KERNEL_ERROR_ENOENT;
     }
     if (it->filter.deleteEventFunc != nullptr) {

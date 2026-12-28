@@ -44,6 +44,7 @@
 #include "CodePointTrie.hpp"
 #include "UTrie2.hpp"
 #include "UCharsTrieBuilderObject.hpp"
+#include "EditsObject.hpp"
 #include "StringEnumerationObject.hpp"
 #include "Script.hpp"
 #include "SupplementalRegion.hpp"
@@ -88,4 +89,5 @@
 #include "UtfConversions.hpp"
 #include "ConverterFileSeparator.hpp"
 #include "Trace.hpp"
+#include "NormalizationObjects.hpp"
 #include "CanonicalIteratorObject.hpp"

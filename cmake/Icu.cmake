@@ -36,15 +36,13 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/filterednormalizer2.cpp
     ${ICU_SOURCE_DIR}/common/loadednormalizer2impl.cpp
     ${ICU_SOURCE_DIR}/common/errorcode.cpp
-        ${ICU_SOURCE_DIR}/common/locavailable.cpp
-    ${ICU_SOURCE_DIR}/common/locresdata.cpp
-        ${ICU_SOURCE_DIR}/common/locmap.cpp
+    ${ICU_SOURCE_DIR}/common/locavailable.cpp
+    ${ICU_SOURCE_DIR}/common/locmap.cpp
     ${ICU_SOURCE_DIR}/common/normalizer2.cpp
     ${ICU_SOURCE_DIR}/common/normalizer2impl.cpp
     ${ICU_SOURCE_DIR}/common/parsepos.cpp
     ${ICU_SOURCE_DIR}/common/patternprops.cpp
     ${ICU_SOURCE_DIR}/common/propname.cpp
-    ${ICU_SOURCE_DIR}/common/punycode.cpp
     ${ICU_SOURCE_DIR}/common/putil.cpp
     ${ICU_SOURCE_DIR}/common/rbbidata.cpp
     ${ICU_SOURCE_DIR}/common/ruleiter.cpp
@@ -91,7 +89,6 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/udataswp.cpp
     ${ICU_SOURCE_DIR}/common/uhash.cpp
     ${ICU_SOURCE_DIR}/common/uinvchar.cpp
-    ${ICU_SOURCE_DIR}/common/uiter.cpp
     ${ICU_SOURCE_DIR}/common/umapfile.cpp
     ${ICU_SOURCE_DIR}/common/umath.cpp
     ${ICU_SOURCE_DIR}/common/umutablecptrie.cpp
@@ -119,9 +116,12 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/utrace.cpp
     ${ICU_SOURCE_DIR}/common/utrie2.cpp
     ${ICU_SOURCE_DIR}/common/utrie_swap.cpp
-    ${ICU_SOURCE_DIR}/common/uts46.cpp
     ${ICU_SOURCE_DIR}/common/uvector.cpp
     ${ICU_SOURCE_DIR}/common/uvectr32.cpp
+    ${ICU_SOURCE_DIR}/common/punycode.cpp
+    ${ICU_SOURCE_DIR}/common/ubrk.cpp
+    ${ICU_SOURCE_DIR}/common/uiter.cpp
+    ${ICU_SOURCE_DIR}/common/uts46.cpp
     ${ICU_NORMALIZATION_SOURCE})
 target_sources(icu_common PRIVATE
     ${ICU_SOURCE_DIR}/common/fixedstring.cpp
@@ -193,7 +193,6 @@ target_sources(icu_common PRIVATE
     ${ICU_SOURCE_DIR}/common/sharedobject.cpp
     ${ICU_SOURCE_DIR}/common/stringtriebuilder.cpp
     ${ICU_SOURCE_DIR}/common/ucharstriebuilder.cpp
-    ${ICU_SOURCE_DIR}/common/ubrk.cpp
     ${ICU_SOURCE_DIR}/common/uchriter.cpp
     ${ICU_SOURCE_DIR}/common/ucurr.cpp
     ${ICU_SOURCE_DIR}/common/uhash_us.cpp
@@ -213,226 +212,16 @@ if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(icu_common INTERFACE LINKER:--exclude-libs,libicu_common.a)
 endif()
 
-add_library(icu_i18n STATIC EXCLUDE_FROM_ALL
-    ${ICU_SOURCE_DIR}/i18n/csdetect.cpp
-    ${ICU_SOURCE_DIR}/i18n/csmatch.cpp
-    ${ICU_SOURCE_DIR}/i18n/csr2022.cpp
-    ${ICU_SOURCE_DIR}/i18n/csrecog.cpp
-    ${ICU_SOURCE_DIR}/i18n/csrmbcs.cpp
-    ${ICU_SOURCE_DIR}/i18n/csrsbcs.cpp
-    ${ICU_SOURCE_DIR}/i18n/csrucode.cpp
-    ${ICU_SOURCE_DIR}/i18n/csrutf8.cpp
-    ${ICU_SOURCE_DIR}/i18n/inputext.cpp
-    ${ICU_SOURCE_DIR}/i18n/ucln_in.cpp
-    ${ICU_SOURCE_DIR}/i18n/ucsdet.cpp)
+file(STRINGS ${ICU_SOURCE_DIR}/i18n/sources.txt icu_i18n_sources)
+list(TRANSFORM icu_i18n_sources PREPEND ${ICU_SOURCE_DIR}/i18n/)
+list(REMOVE_DUPLICATES icu_i18n_sources)
+add_library(icu_i18n STATIC EXCLUDE_FROM_ALL ${icu_i18n_sources})
 target_include_directories(icu_i18n SYSTEM PUBLIC ${ICU_SOURCE_DIR}/i18n)
 target_compile_definitions(icu_i18n PRIVATE U_I18N_IMPLEMENTATION UCONFIG_NO_FILE_IO=1)
 target_link_libraries(icu_i18n PUBLIC icu_common)
 set_target_properties(icu_i18n PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(icu_i18n INTERFACE LINKER:--exclude-libs,libicu_i18n.a)
-endif()
-
-target_sources(icu_i18n PRIVATE
-    ${ICU_SOURCE_DIR}/i18n/astro.cpp
-    ${ICU_SOURCE_DIR}/i18n/basictz.cpp
-    ${ICU_SOURCE_DIR}/i18n/bocsu.cpp
-    ${ICU_SOURCE_DIR}/i18n/buddhcal.cpp
-    ${ICU_SOURCE_DIR}/i18n/calendar.cpp
-    ${ICU_SOURCE_DIR}/i18n/cecal.cpp
-    ${ICU_SOURCE_DIR}/i18n/chnsecal.cpp
-    ${ICU_SOURCE_DIR}/i18n/coleitr.cpp
-    ${ICU_SOURCE_DIR}/i18n/coll.cpp
-    ${ICU_SOURCE_DIR}/i18n/collation.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationbuilder.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationcompare.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationdata.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationdatabuilder.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationdatareader.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationdatawriter.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationfastlatin.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationfastlatinbuilder.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationfcd.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationiterator.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationkeys.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationroot.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationrootelements.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationruleparser.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationsets.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationsettings.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationtailoring.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationweights.cpp
-    ${ICU_SOURCE_DIR}/i18n/compactdecimalformat.cpp
-    ${ICU_SOURCE_DIR}/i18n/coptccal.cpp
-    ${ICU_SOURCE_DIR}/i18n/curramt.cpp
-    ${ICU_SOURCE_DIR}/i18n/currfmt.cpp
-    ${ICU_SOURCE_DIR}/i18n/currpinf.cpp
-    ${ICU_SOURCE_DIR}/i18n/currunit.cpp
-    ${ICU_SOURCE_DIR}/i18n/dangical.cpp
-    ${ICU_SOURCE_DIR}/i18n/dayperiodrules.cpp
-    ${ICU_SOURCE_DIR}/i18n/dcfmtsym.cpp
-    ${ICU_SOURCE_DIR}/i18n/decContext.cpp
-    ${ICU_SOURCE_DIR}/i18n/decimfmt.cpp
-    ${ICU_SOURCE_DIR}/i18n/decNumber.cpp
-    ${ICU_SOURCE_DIR}/i18n/displayoptions.cpp
-    ${ICU_SOURCE_DIR}/i18n/double-conversion-bignum-dtoa.cpp
-    ${ICU_SOURCE_DIR}/i18n/double-conversion-bignum.cpp
-    ${ICU_SOURCE_DIR}/i18n/double-conversion-cached-powers.cpp
-    ${ICU_SOURCE_DIR}/i18n/double-conversion-double-to-string.cpp
-    ${ICU_SOURCE_DIR}/i18n/double-conversion-fast-dtoa.cpp
-    ${ICU_SOURCE_DIR}/i18n/double-conversion-string-to-double.cpp
-    ${ICU_SOURCE_DIR}/i18n/double-conversion-strtod.cpp
-    ${ICU_SOURCE_DIR}/i18n/dtfmtsym.cpp
-    ${ICU_SOURCE_DIR}/i18n/dtrule.cpp
-    ${ICU_SOURCE_DIR}/i18n/erarules.cpp
-    ${ICU_SOURCE_DIR}/i18n/ethpccal.cpp
-    ${ICU_SOURCE_DIR}/i18n/fmtable.cpp
-    ${ICU_SOURCE_DIR}/i18n/format.cpp
-    ${ICU_SOURCE_DIR}/i18n/formatted_string_builder.cpp
-    ${ICU_SOURCE_DIR}/i18n/formattedval_iterimpl.cpp
-    ${ICU_SOURCE_DIR}/i18n/formattedval_sbimpl.cpp
-    ${ICU_SOURCE_DIR}/i18n/formattedvalue.cpp
-    ${ICU_SOURCE_DIR}/i18n/gregocal.cpp
-    ${ICU_SOURCE_DIR}/i18n/gregoimp.cpp
-    ${ICU_SOURCE_DIR}/i18n/hebrwcal.cpp
-    ${ICU_SOURCE_DIR}/i18n/indiancal.cpp
-    ${ICU_SOURCE_DIR}/i18n/islamcal.cpp
-    ${ICU_SOURCE_DIR}/i18n/iso8601cal.cpp
-    ${ICU_SOURCE_DIR}/i18n/japancal.cpp
-    ${ICU_SOURCE_DIR}/i18n/listformatter.cpp
-    ${ICU_SOURCE_DIR}/i18n/measfmt.cpp
-    ${ICU_SOURCE_DIR}/i18n/measunit.cpp
-    ${ICU_SOURCE_DIR}/i18n/measunit_extra.cpp
-    ${ICU_SOURCE_DIR}/i18n/measure.cpp
-    ${ICU_SOURCE_DIR}/i18n/nfrule.cpp
-    ${ICU_SOURCE_DIR}/i18n/nfsubs.cpp
-    ${ICU_SOURCE_DIR}/i18n/nfrs.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_affixutils.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_asformat.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_capi.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_compact.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_currencysymbols.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_decimalquantity.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_decimfmtprops.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_fluent.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_formatimpl.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_grouping.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_integerwidth.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_longnames.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_mapper.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_modifiers.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_multiplier.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_notation.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_output.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_padding.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_patternmodifier.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_patternstring.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_rounding.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_scientific.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_simple.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_skeletons.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_symbolswrapper.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_usageprefs.cpp
-    ${ICU_SOURCE_DIR}/i18n/number_utils.cpp
-    ${ICU_SOURCE_DIR}/i18n/numfmt.cpp
-    ${ICU_SOURCE_DIR}/i18n/numparse_affixes.cpp
-    ${ICU_SOURCE_DIR}/i18n/numparse_compositions.cpp
-    ${ICU_SOURCE_DIR}/i18n/numparse_currency.cpp
-    ${ICU_SOURCE_DIR}/i18n/numparse_decimal.cpp
-    ${ICU_SOURCE_DIR}/i18n/numparse_impl.cpp
-    ${ICU_SOURCE_DIR}/i18n/numparse_parsednumber.cpp
-    ${ICU_SOURCE_DIR}/i18n/numparse_scientific.cpp
-    ${ICU_SOURCE_DIR}/i18n/numparse_symbols.cpp
-    ${ICU_SOURCE_DIR}/i18n/numparse_validators.cpp
-    ${ICU_SOURCE_DIR}/i18n/numrange_fluent.cpp
-    ${ICU_SOURCE_DIR}/i18n/numsys.cpp
-    ${ICU_SOURCE_DIR}/i18n/olsontz.cpp
-    ${ICU_SOURCE_DIR}/i18n/persncal.cpp
-    ${ICU_SOURCE_DIR}/i18n/pluralranges.cpp
-    ${ICU_SOURCE_DIR}/i18n/plurfmt.cpp
-    ${ICU_SOURCE_DIR}/i18n/plurrule.cpp
-    ${ICU_SOURCE_DIR}/i18n/quantityformatter.cpp
-    ${ICU_SOURCE_DIR}/i18n/rbnf.cpp
-    ${ICU_SOURCE_DIR}/i18n/rbtz.cpp
-    ${ICU_SOURCE_DIR}/i18n/region.cpp
-    ${ICU_SOURCE_DIR}/i18n/reldatefmt.cpp
-    ${ICU_SOURCE_DIR}/i18n/rulebasedcollator.cpp
-    ${ICU_SOURCE_DIR}/i18n/scientificnumberformatter.cpp
-    ${ICU_SOURCE_DIR}/i18n/sharedbreakiterator.cpp
-    ${ICU_SOURCE_DIR}/i18n/simpletz.cpp
-    ${ICU_SOURCE_DIR}/i18n/sortkey.cpp
-    ${ICU_SOURCE_DIR}/i18n/standardplural.cpp
-    ${ICU_SOURCE_DIR}/i18n/string_segment.cpp
-    ${ICU_SOURCE_DIR}/i18n/taiwncal.cpp
-    ${ICU_SOURCE_DIR}/i18n/timezone.cpp
-    ${ICU_SOURCE_DIR}/i18n/tzfmt.cpp
-    ${ICU_SOURCE_DIR}/i18n/tzgnames.cpp
-    ${ICU_SOURCE_DIR}/i18n/tznames.cpp
-    ${ICU_SOURCE_DIR}/i18n/tznames_impl.cpp
-    ${ICU_SOURCE_DIR}/i18n/tzrule.cpp
-    ${ICU_SOURCE_DIR}/i18n/tztrans.cpp
-    ${ICU_SOURCE_DIR}/i18n/ucal.cpp
-    ${ICU_SOURCE_DIR}/i18n/ucol.cpp
-    ${ICU_SOURCE_DIR}/i18n/ucol_res.cpp
-    ${ICU_SOURCE_DIR}/i18n/ucol_sit.cpp
-    ${ICU_SOURCE_DIR}/i18n/uitercollationiterator.cpp
-    ${ICU_SOURCE_DIR}/i18n/ulistformatter.cpp
-    ${ICU_SOURCE_DIR}/i18n/ufieldpositer.cpp
-    ${ICU_SOURCE_DIR}/i18n/units_complexconverter.cpp
-    ${ICU_SOURCE_DIR}/i18n/units_converter.cpp
-    ${ICU_SOURCE_DIR}/i18n/units_data.cpp
-    ${ICU_SOURCE_DIR}/i18n/units_router.cpp
-    ${ICU_SOURCE_DIR}/i18n/unum.cpp
-    ${ICU_SOURCE_DIR}/i18n/unumsys.cpp
-    ${ICU_SOURCE_DIR}/i18n/utf16collationiterator.cpp
-    ${ICU_SOURCE_DIR}/i18n/utf8collationiterator.cpp
-    ${ICU_SOURCE_DIR}/i18n/vtzone.cpp
-    ${ICU_SOURCE_DIR}/i18n/zonemeta.cpp
-    ${ICU_SOURCE_DIR}/i18n/fpositer.cpp
-    ${CMAKE_SOURCE_DIR}/core/libs/prx/libSceIcu/FieldPositionBackend.cpp
-    ${ICU_SOURCE_DIR}/i18n/fphdlimp.cpp
-    ${ICU_SOURCE_DIR}/i18n/bocsu.cpp
-    ${ICU_SOURCE_DIR}/i18n/coleitr.cpp
-    ${ICU_SOURCE_DIR}/i18n/coll.cpp
-    ${ICU_SOURCE_DIR}/i18n/collation.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationbuilder.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationcompare.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationdata.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationdatabuilder.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationdatareader.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationdatawriter.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationfastlatin.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationfastlatinbuilder.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationfcd.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationiterator.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationkeys.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationroot.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationrootelements.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationruleparser.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationsets.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationsettings.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationtailoring.cpp
-    ${ICU_SOURCE_DIR}/i18n/collationweights.cpp
-    ${ICU_SOURCE_DIR}/i18n/rulebasedcollator.cpp
-    ${ICU_SOURCE_DIR}/i18n/search.cpp
-    ${ICU_SOURCE_DIR}/i18n/sortkey.cpp
-    ${ICU_SOURCE_DIR}/i18n/stsearch.cpp
-    ${ICU_SOURCE_DIR}/i18n/ucol.cpp
-    ${ICU_SOURCE_DIR}/i18n/ucol_res.cpp
-    ${ICU_SOURCE_DIR}/i18n/ucol_sit.cpp
-    ${ICU_SOURCE_DIR}/i18n/ucoleitr.cpp
-    ${ICU_SOURCE_DIR}/i18n/uitercollationiterator.cpp
-    ${ICU_SOURCE_DIR}/i18n/usearch.cpp
-    ${ICU_SOURCE_DIR}/i18n/utf16collationiterator.cpp
-    ${ICU_SOURCE_DIR}/i18n/utf8collationiterator.cpp)
-set_source_files_properties(
-    ${ICU_SOURCE_DIR}/i18n/nfrule.cpp
-    ${ICU_SOURCE_DIR}/i18n/nfsubs.cpp
-    ${ICU_SOURCE_DIR}/i18n/nfrs.cpp
-    ${ICU_SOURCE_DIR}/i18n/rbnf.cpp
-    PROPERTIES COMPILE_DEFINITIONS UCONFIG_NO_COLLATION=1)
-if(WIN32)
-    target_sources(icu_i18n PRIVATE ${ICU_SOURCE_DIR}/i18n/winnmfmt.cpp ${ICU_SOURCE_DIR}/i18n/wintzimpl.cpp)
 endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/IcuData.cmake)

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
 #include <thread>
 #ifdef _WIN32
 #include <windows.h>
@@ -27,6 +28,17 @@ void RequireAt(bool value, int line) {
 }
 
 #define Require(value) RequireAt((value), __LINE__)
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 
 void TestPreInit() {
     const PadVibrationParam vib{80, 40};
@@ -51,7 +63,7 @@ void TestVibrationForce(int handle0, int special, int remote) {
     }
 
     errno = 71;
-    Require(scePadSetVibrationForce(handle0, reinterpret_cast<const PadVibrationParam*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetVibrationForce(handle0, reinterpret_cast<const PadVibrationParam*>(0x10)); }, "scePadSetVibrationForce"));
     Require(errno == 71);
 
 #ifdef _WIN32
@@ -66,7 +78,7 @@ void TestVibrationForce(int handle0, int special, int remote) {
     Require(guardPage != MAP_FAILED);
 #endif
     errno = 73;
-    Require(scePadSetVibrationForce(handle0, static_cast<const PadVibrationParam*>(guardPage)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetVibrationForce(handle0, static_cast<const PadVibrationParam*>(guardPage)); }, "scePadSetVibrationForce"));
     Require(errno == 73);
 #ifdef _WIN32
     Require(VirtualFree(guardPage, 0, MEM_RELEASE) != 0);
