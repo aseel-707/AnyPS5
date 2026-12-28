@@ -4,6 +4,13 @@ The main benchmark is God of War Ragnarök (`PPSA08330`) on Windows, from start 
 
 ## Open
 
+### 2026-12-28: the image table memo compares inputs of entries for other tables
+- Problem: `ResourceMaterializer::ResolveImageTablesShared` compared the image inputs of every held entry before its table columns. `ImageResource::operator==` and the lookup itself were 478 of 10238 samples (4.7%) of queue worker 0x0. Found by Gemini, recounted by Opus.
+- Fix: `APS5_TABLE_COLUMNS_FIRST=1` compares the columns first. An entry is still reused only when both are equal. Off by default.
+- Numbers (Opus, 8192 MiB import limit, 4608 MiB device-local budget, warm cache, one in-run A/B with 15 s phases, flips 185 to 780): 496.8 ms per flip off, 472.2 ms on. On against the neighbouring off phases: -26.4 +- 7.4 ms (n 9), or -15.3 +- 4.0 ms without the first and the slowest off phase. On was faster than both neighbours in 8 of 9 phases.
+- Picture: coloured streaks appear with the switch off and on. The two strongest of 20 shots were with it on, so more shots are needed. A run to flip 300 with `APS5_VERIFY_TABLE_RESOLUTION_REUSE=1` reported no differing resolution.
+- Status: draft, needs a game test.
+
 ### 2026-12-26: menu frames 180 to 240 take 2 to 3 s on main after the Dec 25 sync
 - Problem: on `main` (`f4c4aef40f4`) plus draft #341, frames 180 to 240 take 1.9 to 3.9 s, then settle near 1.1 to 1.2 s from frame 240.
 - Cause: the heap-mirror working set grows to about 800 MiB. Each 16 MiB slab the device refuses makes `shrinkHeapMirrorBudget()` cut `heapMirrorMemoryLimit` by 256 MiB, which brings evict and rebuild bursts and copies over 64 MiB. This code came from upstream with the Dec 25 sync (#336); Sonnet checked that commits `1743177ae4a` and `89e32920720` are on `main` and not in `1d4bc90530c` (comment 8093707739). Not caused by shader compilation: three of the runs had no shader misses.
