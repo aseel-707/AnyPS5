@@ -245,8 +245,6 @@ void CleanupOneInternal(std::int32_t type, bool runDeferredGlobal, const char* c
                     slot.func = nullptr;
                     slot.pendingGeneration = 0;
                 } else {
-                    // ICU's ucln_cleanupOne clears the slot after its callback, so a callback that registers
-                    // its own slot again does not survive; a registration from another thread still does.
                     if (slot.selfRegisteredGeneration != 0 && slot.selfRegisteredGeneration == slot.generation) slot.func = nullptr;
                     slot.selfRegisteredGeneration = 0;
                     --slot.activeCount;

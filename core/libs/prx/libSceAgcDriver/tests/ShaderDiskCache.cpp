@@ -2195,8 +2195,6 @@ void verifyMaterializeDoesNotDecompress() {
     plain.request.shader.codeAddress = 0x28000u;
     plain.request.layout.pushConstantSizeBytes = 0u;
     const auto plainHandle = PrepareShader(plain.request);
-    // A fresh compile keeps heap SPIR-V while the disk cache writes it in the background, so the
-    // prepared artifact is not checked for compression here; only that materializing never decompresses.
     const auto& plainArtifact = GetPreparedArtifact(*plainHandle);
     ShaderDiskCache::SetMaterializedSpirvBudget(std::uint64_t{16} << 20u);
     RequestMemoryView plainMemory(plain.request.context.memory);

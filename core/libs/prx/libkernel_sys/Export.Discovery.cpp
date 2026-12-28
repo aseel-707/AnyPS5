@@ -104,7 +104,6 @@ int APS5_VABI get_module_info_list_nid_postfix(KernelModule* handles, std::size_
 }
 
 int APS5_VABI get_page_table_stats_nid_postfix(int* cpuTotal, int* cpuAvailable, int* gpuTotal, int* gpuAvailable) {
-    // The syscall reports a bad output pointer as EFAULT; sceKernelGetPageTableStats faults like the console module.
     int values[4]{};
     const int result = sceKernelGetPageTableStats(&values[0], &values[1], &values[2], &values[3]);
     if (result != 0) return SyscallFromSce(result);
