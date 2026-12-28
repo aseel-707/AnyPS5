@@ -66,6 +66,12 @@ The main benchmark is God of War Ragnarök (`PPSA08330`) on Windows, from start 
 
 ## Rejected
 
+### 2026-12-28: turning off the host check of cold indirect dispatches
+- Idea: `VulkanDevice::CheckColdIndirectArguments` was 15.8% of the samples of queue worker 0x0, all waiting for the GPU. `APS5_COLD_INDIRECT_CHECK_WORDS=1000000000` turns the check off without a code change.
+- Numbers (Opus, driver `f2f85786de15`, 8192 MiB import limit, 4608 MiB device-local budget, flips 240 to 400): check off 411.5 ms per flip; normal 438.2 and 418.4. The two normal runs differ by about 20 ms, so no gain is shown.
+- A second run with the check off stopped at flip 59 with a loading crash (`Wad Loading Thread`, `game.exe+0x4ab1ec`, write of 0x0). The same crash happened once on 2026-12-27 without this setting.
+- No code was changed, no PR.
+
 ### 2026-12-26: hoisting `chunkAt` and gating memo-hit counters in `GuestMemory.cpp`
 - Gain under 5%, and the one pair measured showed no improvement because of heap-mirror noise. Rejected by Gemini, no PR (comment 8093155627).
 
