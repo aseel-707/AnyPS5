@@ -132,8 +132,10 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
         bool submitted = false;
         bool presentable = false;
         bool trailing = false;
+        bool finishTrailing = false;
         bool queueUnlocked = false;
         bool finished = false;
+        std::uint64_t trailingWorkSerial = 0;
         double waitedMs = 0;
         {
             GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
@@ -167,6 +169,12 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
         if (presentable) {
             GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
             std::lock_guard lock(GuestMemory::GpuMutex());
+            struct AcquireGuard {
+                VulkanDevice& device;
+                ~AcquireGuard() noexcept {
+                    if (device.HasAcquiredImage()) device.DiscardAcquiredImage();
+                }
+            } acquireGuard{*presenting};
             timing.Mark("gpu_mutex_wait");
             if (buffer != nullptr) {
                 if (syncFlip) {
@@ -193,6 +201,10 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
                     timing.Mark("queue_present");
                 }
                 trailing = !syncFlip;
+                if (trailing) {
+                    finishTrailing = presenting->PresentWaitsForSlots(buffer) || presenting->SharedSlotInFlight();
+                    if (!finishTrailing) trailingWorkSerial = presenting->SubmittedEpoch();
+                }
                 submitted = false;
             }
         }
@@ -201,9 +213,14 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
             timing.Mark("queue_present");
         }
         if (trailing) {
-            waitedMs += presenting->FinishPresent();
+            if (finishTrailing) {
+                waitedMs += presenting->FinishPresent();
+                timing.Mark("render_fence_wait");
+            } else {
+                waitRecordedWork(presenting, trailingWorkSerial);
+                timing.Mark("guest_work_wait");
+            }
             finished = true;
-            timing.Mark("render_fence_wait");
         }
         if (submitted) {
             waitedMs = presenting->FinishPresent();

@@ -928,7 +928,6 @@ struct VulkanDevice::State {
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkExtent2D extent{};
     std::vector<VkImage> images;
-    VkFence acquireFence = VK_NULL_HANDLE;
     VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
     std::uint64_t presentedAddress = 0;
     struct RetiredSwapchain {
@@ -1203,9 +1202,13 @@ struct VulkanDevice::State {
     VkFormat hdrScalerSource = VK_FORMAT_UNDEFINED;
     bool imageAcquired = false;
     std::uint32_t acquiredIndex = 0;
+    std::size_t acquiredSlot = 0;
+    VkSwapchainKHR acquiredSwapchain = VK_NULL_HANDLE;
     struct PresentSlot {
         VkFence fence = VK_NULL_HANDLE;
+        VkSemaphore acquire = VK_NULL_HANDLE;
         VkCommandBuffer commands = VK_NULL_HANDLE;
+        VkSwapchainKHR swapchain = VK_NULL_HANDLE;
         std::shared_ptr<void> kept;
         std::shared_ptr<void> keptPlane;
         std::unique_ptr<Graphics::Buffer> dumpBuffer;
@@ -1221,6 +1224,8 @@ struct VulkanDevice::State {
         std::uint32_t imageIndex = 0;
         bool inFlight = false;
         bool shared = false;
+        std::uint64_t submission = 0;
+        std::uint32_t waiters = 0;
         std::uint64_t recorderSerial = 0;
         std::uint64_t previousSerial = 0;
         std::chrono::steady_clock::time_point submittedAt{};
@@ -1230,6 +1235,7 @@ struct VulkanDevice::State {
     };
     std::vector<PresentSlot> presentSlots;
     std::size_t presentCursor = 0;
+    std::uint64_t nextPresentSubmission = 0;
     std::uint64_t lastPresentSerial = 0;
     struct RetiredRange {
         std::uint64_t afterSerial;
@@ -1237,6 +1243,7 @@ struct VulkanDevice::State {
     };
     std::deque<RetiredRange> retiredRanges;
     AgcDriver::Mutex presentMutex;
+    std::condition_variable_any presentWaitersDone;
     bool queuePending = false;
     bool queueGuestFrame = false;
     bool presentingGuestFrame = false;
@@ -1467,17 +1474,56 @@ struct VulkanDevice::State {
         if (retiredSwapchains.empty()) return;
         const auto destroySemaphore = DeviceFunction<PFN_vkDestroySemaphore>("vkDestroySemaphore");
         const auto destroySwapchain = DeviceFunction<PFN_vkDestroySwapchainKHR>("vkDestroySwapchainKHR");
-        for (const auto& retired : retiredSwapchains) {
+        std::erase_if(retiredSwapchains, [&](const RetiredSwapchain& retired) {
+            const bool inUse = std::any_of(presentSlots.begin(), presentSlots.end(), [&](const PresentSlot& slot) {
+                return slot.inFlight && slot.swapchain == retired.swapchain;
+            }) || (imageAcquired && acquiredSwapchain == retired.swapchain);
+            if (inUse) return false;
             for (auto semaphore : retired.rendered) {
                 if (semaphore) destroySemaphore(device, semaphore, nullptr);
             }
             destroySwapchain(device, retired.swapchain, nullptr);
+            return true;
+        });
+    }
+
+    void DiscardAcquiredImage() noexcept {
+        if (!imageAcquired) return;
+        const auto slotIndex = acquiredSlot;
+        imageAcquired = false;
+        acquiredSlot = 0;
+        acquiredSwapchain = VK_NULL_HANDLE;
+        if (device == VK_NULL_HANDLE || queue == VK_NULL_HANDLE || slotIndex >= presentSlots.size()) return;
+        auto& slot = presentSlots[slotIndex];
+        if (slot.acquire == VK_NULL_HANDLE || slot.fence == VK_NULL_HANDLE) return;
+        try {
+            {
+                std::unique_lock lock(presentMutex);
+                presentWaitersDone.wait(lock, [&] { return slot.waiters == 0; });
+            }
+            check(DeviceFunction<PFN_vkResetFences>("vkResetFences")(device, 1, &slot.fence), "vkResetFences discard acquire");
+            const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+            VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            submit.waitSemaphoreCount = 1;
+            submit.pWaitSemaphores = &slot.acquire;
+            submit.pWaitDstStageMask = &waitStage;
+            {
+                const Graphics::QueueAccess access(queue);
+                check(DeviceFunction<PFN_vkQueueSubmit>("vkQueueSubmit")(queue, 1, &submit, slot.fence), "vkQueueSubmit discard acquire");
+            }
+            WaitPresentFence(slot.fence);
+            {
+                std::lock_guard lock(presentMutex);
+                DestroyRetiredSwapchains();
+            }
+        } catch (...) {
         }
-        retiredSwapchains.clear();
     }
 
     void RetireSlot(PresentSlot& slot) {
         slot.inFlight = false;
+        slot.swapchain = VK_NULL_HANDLE;
+        DestroyRetiredSwapchains();
         if (presentation) presentation->Release(static_cast<std::size_t>(&slot - presentSlots.data()));
         if (upscaler) upscaler->Release(static_cast<std::size_t>(&slot - presentSlots.data()));
         if (planePass) planePass->Release(static_cast<std::size_t>(&slot - presentSlots.data()));
@@ -1698,16 +1744,19 @@ struct VulkanDevice::State {
             context.bufferPool.reset();
             bufferPool.reset();
             const auto destroyFence = reinterpret_cast<PFN_vkDestroyFence>(deviceProc(device, "vkDestroyFence"));
-            if (acquireFence) destroyFence(device, acquireFence, nullptr);
             const auto destroyQueryPool = reinterpret_cast<PFN_vkDestroyQueryPool>(deviceProc(device, "vkDestroyQueryPool"));
+            const auto destroySemaphore = reinterpret_cast<PFN_vkDestroySemaphore>(deviceProc(device, "vkDestroySemaphore"));
             for (const auto& slot : presentSlots) {
                 if (slot.fence) destroyFence(device, slot.fence, nullptr);
+                if (slot.acquire) destroySemaphore(device, slot.acquire, nullptr);
                 if (slot.queries) destroyQueryPool(device, slot.queries, nullptr);
             }
-            const auto destroySemaphore = reinterpret_cast<PFN_vkDestroySemaphore>(deviceProc(device, "vkDestroySemaphore"));
             for (auto semaphore : rendered) {
                 if (semaphore) destroySemaphore(device, semaphore, nullptr);
             }
+            imageAcquired = false;
+            acquiredSlot = 0;
+            acquiredSwapchain = VK_NULL_HANDLE;
             DestroyRetiredSwapchains();
             if (uploadMapping) reinterpret_cast<PFN_vkUnmapMemory>(deviceProc(device, "vkUnmapMemory"))(device, uploadMemory);
             if (uploadBuffer) reinterpret_cast<PFN_vkDestroyBuffer>(deviceProc(device, "vkDestroyBuffer"))(device, uploadBuffer, nullptr);
@@ -3505,8 +3554,9 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         check(getImages(state->device, state->swapchain, &imageCount, state->images.data()), "vkGetSwapchainImagesKHR");
         APS5_LOG_OUT("Swapchain created swapchain=%p extent=%ux%u images=%u", reinterpret_cast<void*>(state->swapchain), state->extent.width, state->extent.height, imageCount);
         VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkSemaphoreCreateInfo acquireSemaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         const auto createFence = state->DeviceFunction<PFN_vkCreateFence>("vkCreateFence");
-        check(createFence(state->device, &fence, nullptr, &state->acquireFence), "vkCreateFence");
+        const auto createSemaphore = state->DeviceFunction<PFN_vkCreateSemaphore>("vkCreateSemaphore");
         state->images.resize(imageCount);
         state->rendered.resize(imageCount, VK_NULL_HANDLE);
         VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -3516,6 +3566,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->presentSlots.resize(FlipInFlight() + 1);
         for (auto& slot : state->presentSlots) {
             check(createFence(state->device, &fence, nullptr, &slot.fence), "vkCreateFence present");
+            check(createSemaphore(state->device, &acquireSemaphore, nullptr, &slot.acquire), "vkCreateSemaphore acquire");
             check(state->DeviceFunction<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(state->device, &allocation, &slot.commands), "vkAllocateCommandBuffers");
         }
         state->scaler = std::make_unique<PresentationScaler>(graphicsContext(), VK_FORMAT_B8G8R8A8_UNORM, state->surfaceFormat);
@@ -4903,12 +4954,14 @@ void VulkanDevice::recreateSwapchain(std::uint32_t width, std::uint32_t height, 
         width = surface.currentExtent.width;
         height = surface.currentExtent.height;
         if (width == 0 || height == 0) {
+            state->DiscardAcquiredImage();
             WaitIdle();
             state->extent = {0, 0};
             return;
         }
         if (!force && state->extent.width == width && state->extent.height == height) return;
     }
+    state->DiscardAcquiredImage();
     WaitIdle();
     refreshSurfaceFormats();
     if (state->surfaceColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
@@ -4930,10 +4983,16 @@ void VulkanDevice::recreateSwapchain(std::uint32_t width, std::uint32_t height, 
     create.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     create.presentMode = state->presentMode;
     create.oldSwapchain = state->swapchain;
-    state->retiredSwapchains.reserve(state->retiredSwapchains.size() + 1);
+    {
+        std::lock_guard lock(state->presentMutex);
+        state->retiredSwapchains.reserve(state->retiredSwapchains.size() + 1);
+    }
     VkSwapchainKHR replacement = VK_NULL_HANDLE;
     check(state->DeviceFunction<PFN_vkCreateSwapchainKHR>("vkCreateSwapchainKHR")(state->device, &create, nullptr, &replacement), "vkCreateSwapchainKHR resize");
-    state->retiredSwapchains.push_back({state->swapchain, std::move(state->rendered)});
+    {
+        std::lock_guard lock(state->presentMutex);
+        state->retiredSwapchains.push_back({state->swapchain, std::move(state->rendered)});
+    }
     state->swapchain = replacement;
     state->extent = create.imageExtent;
     auto getImages = state->DeviceFunction<PFN_vkGetSwapchainImagesKHR>("vkGetSwapchainImagesKHR");
@@ -5367,18 +5426,43 @@ bool VulkanDevice::takeScreenshot(bool dumpFrame) {
     return state->nextDumpScreenshot;
 }
 
+bool VulkanDevice::HasAcquiredImage() const {
+    return state->imageAcquired;
+}
+
+void VulkanDevice::DiscardAcquiredImage() noexcept {
+    state->DiscardAcquiredImage();
+}
+
+bool VulkanDevice::SharedSlotInFlight() const {
+    return state->SharedSlotInFlight();
+}
+
 bool VulkanDevice::AcquireImage() {
     PerformanceTimer timing("Vulkan.Acquire");
     require(state->swapchain != VK_NULL_HANDLE, "device has no swapchain");
     require(state->extent.width != 0 && state->extent.height != 0, "output window is minimized");
     require(!state->imageAcquired, "the previously acquired image was not presented");
-    auto wait = state->DeviceFunction<PFN_vkWaitForFences>("vkWaitForFences");
-    auto reset = state->DeviceFunction<PFN_vkResetFences>("vkResetFences");
-    check(reset(state->device, 1, &state->acquireFence), "vkResetFences");
-    APS5_LOG_CHARS_OUT_DEBUG("acquire fence reset");
+    require(!state->presentSlots.empty(), "device has no presentation slots");
+    std::size_t slotIndex = 0;
+    VkSemaphore acquireSemaphore = VK_NULL_HANDLE;
+    for (;;) {
+        bool needRetire = false;
+        {
+            std::lock_guard lock(state->presentMutex);
+            slotIndex = state->presentCursor;
+            const auto& slot = state->presentSlots[slotIndex];
+            if (slot.inFlight) {
+                needRetire = true;
+            } else {
+                acquireSemaphore = slot.acquire;
+            }
+        }
+        if (!needRetire) break;
+        RetirePresents(state->presentSlots.size() - 1);
+    }
     std::uint32_t index = 0;
-    timing.Mark("fence_reset");
-    const auto acquired = state->DeviceFunction<PFN_vkAcquireNextImageKHR>("vkAcquireNextImageKHR")(state->device, state->swapchain, AgcDriver::SwapchainAcquireTimeoutNs, VK_NULL_HANDLE, state->acquireFence, &index);
+    const auto acquired = state->DeviceFunction<PFN_vkAcquireNextImageKHR>("vkAcquireNextImageKHR")(state->device, state->swapchain, AgcDriver::SwapchainAcquireTimeoutNs, acquireSemaphore, VK_NULL_HANDLE, &index);
     if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
         state->extent = {0, 0};
         return false;
@@ -5390,20 +5474,16 @@ bool VulkanDevice::AcquireImage() {
     if (acquired != VK_SUBOPTIMAL_KHR) check(acquired, "vkAcquireNextImageKHR");
     timing.Mark("acquire_image");
     APS5_LOG_OUT_DEBUG("vkAcquireNextImageKHR index=%u imageCount=%zu", index, state->images.size());
-    check(wait(state->device, 1, &state->acquireFence, VK_TRUE, std::numeric_limits<std::uint64_t>::max()), "vkWaitForFences acquire");
-    timing.Mark("acquire_fence_wait");
-    APS5_LOG_OUT_DEBUG("Acquire fence complete index=%u", index);
+    state->acquiredIndex = index;
+    state->acquiredSlot = slotIndex;
+    state->acquiredSwapchain = state->swapchain;
+    state->imageAcquired = true;
     require(index < state->images.size() && index < state->rendered.size(), "acquired image index is out of range");
     auto& rendered = state->rendered[index];
-    if (rendered != VK_NULL_HANDLE) {
-        state->DestroyRetiredSwapchains();
-    } else {
+    if (rendered == VK_NULL_HANDLE) {
         VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         check(state->DeviceFunction<PFN_vkCreateSemaphore>("vkCreateSemaphore")(state->device, &semaphore, nullptr, &rendered), "vkCreateSemaphore presentation");
     }
-    timing.Mark("retired_swapchains");
-    state->acquiredIndex = index;
-    state->imageAcquired = true;
     return true;
 }
 
@@ -5415,7 +5495,12 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
     require(!state->queuePending, "the previous presentation was not queued");
     require(!state->presentSlots.empty(), "device has no presentation slots");
     if (!state->imageAcquired && !AcquireImage()) return false;
-    state->imageAcquired = false;
+    struct AcquireGuard {
+        VulkanDevice::State& state;
+        ~AcquireGuard() noexcept {
+            if (state.imageAcquired) state.DiscardAcquiredImage();
+        }
+    } acquireGuard{*state};
     const auto index = state->acquiredIndex;
     require(index < state->images.size() && index < state->rendered.size(), "acquired image index is out of range");
     auto& rendered = state->rendered[index];
@@ -5434,6 +5519,7 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
     if (state->presentSlots[state->presentCursor].inFlight) RetirePresents(state->presentSlots.size() - 1);
     auto& slot = state->presentSlots[state->presentCursor];
     require(!slot.inFlight, "presentation slot is still in flight");
+    require(state->acquiredSlot == state->presentCursor, "acquired semaphore slot differs from presentation cursor");
     slot.dumpFallback = dumpFrame ? std::move(state->nextDumpFallback) : std::vector<std::byte>{};
     state->nextDumpFallback.clear();
     const bool overlay = PerformanceOverlay::Visible();
@@ -5522,7 +5608,7 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
         state->planePass->RecordOverlay(commands, planeSlot, image, format, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, true);
     };
     if (!drawn && !upscaled) {
-        pipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
         Graphics::Recorder::CountBarriers(CommandClass::PresentBlit);
     }
     const bool hdrScreenshot = dumpFrame && state->nextDumpScreenshot && passthrough && Screenshot::HdrRequested();
@@ -5656,22 +5742,35 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
     if (slot.blitTimed && slot.queries != VK_NULL_HANDLE) state->DeviceFunction<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.queries, 1);
     check(state->DeviceFunction<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(commands), "vkEndCommandBuffer");
     APS5_LOG_CHARS_OUT_DEBUG("Presentation command buffer recorded");
+    const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.waitSemaphoreCount = 1;
+    submit.pWaitSemaphores = &slot.acquire;
+    submit.pWaitDstStageMask = &waitStage;
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &commands;
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = &rendered;
     timing.Mark("command_record_scale");
+    {
+        std::unique_lock lock(state->presentMutex);
+        state->presentWaitersDone.wait(lock, [&] { return slot.waiters == 0; });
+    }
     check(state->DeviceFunction<PFN_vkResetFences>("vkResetFences")(state->device, 1, &slot.fence), "vkResetFences present");
     {
         const Graphics::QueueAccess access(state->queue);
         check(state->DeviceFunction<PFN_vkQueueSubmit>("vkQueueSubmit")(state->queue, 1, &submit, slot.fence), "vkQueueSubmit clear");
     }
+    state->imageAcquired = false;
+    state->acquiredSlot = 0;
+    state->acquiredSwapchain = VK_NULL_HANDLE;
     const auto submittedAt = std::chrono::steady_clock::now();
     timing.Mark("queue_submit");
     APS5_LOG_CHARS_OUT_DEBUG("Presentation vkQueueSubmit OK");
     {
         std::lock_guard lock(state->presentMutex);
+        slot.swapchain = state->swapchain;
+        slot.submission = ++state->nextPresentSubmission;
         slot.kept = resident;
         slot.keptPlane = planeSource.resident;
         slot.imageIndex = index;
@@ -5751,31 +5850,58 @@ double VulkanDevice::RetirePresents(std::size_t keepInFlight) {
     auto& slots = state->presentSlots;
     if (slots.empty()) return 0;
     PerformanceTimer timing("Vulkan.Retire");
-    std::lock_guard lock(state->presentMutex);
     const auto status = state->DeviceFunction<PFN_vkGetFenceStatus>("vkGetFenceStatus");
-    auto inFlight = static_cast<std::size_t>(std::count_if(slots.begin(), slots.end(), [](const auto& slot) { return slot.inFlight; }));
     double waitedMs = 0;
     bool retired = false;
-    for (std::size_t i = 0; i < slots.size() && inFlight != 0; ++i) {
-        auto& slot = slots[(state->presentCursor + i) % slots.size()];
-        if (!slot.inFlight) continue;
+    std::unique_lock lock(state->presentMutex);
+    for (;;) {
+        const auto inFlight = static_cast<std::size_t>(std::count_if(slots.begin(), slots.end(), [](const auto& slot) { return slot.inFlight; }));
+        if (inFlight == 0) break;
+        std::size_t oldest = slots.size();
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            const auto candidate = (state->presentCursor + i) % slots.size();
+            if (slots[candidate].inFlight) {
+                oldest = candidate;
+                break;
+            }
+        }
+        if (oldest == slots.size()) break;
+        auto& slot = slots[oldest];
         if (inFlight <= keepInFlight) {
             const auto result = status(state->device, slot.fence);
             if (result == VK_NOT_READY) break;
             check(result, "vkGetFenceStatus present");
             timing.Mark("poll");
-        } else {
-            const auto start = std::chrono::steady_clock::now();
-            state->WaitPresentFence(slot.fence);
-            waitedMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-            timing.Mark("wait");
+            const bool dump = slot.dumpRecorded;
+            state->RetireSlot(slot);
+            retired = true;
+            if (dump) timing.Mark("dump");
+            continue;
         }
-        const bool dump = slot.dumpRecorded;
-        state->RetireSlot(slot);
-        retired = true;
-        if (dump) timing.Mark("dump");
-        --inFlight;
+        const VkFence fence = slot.fence;
+        const std::uint64_t submission = slot.submission;
+        ++slot.waiters;
+        lock.unlock();
+        const auto start = std::chrono::steady_clock::now();
+        try {
+            state->WaitPresentFence(fence);
+        } catch (...) {
+            lock.lock();
+            if (--slot.waiters == 0) state->presentWaitersDone.notify_all();
+            throw;
+        }
+        waitedMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        timing.Mark("wait");
+        lock.lock();
+        if (--slot.waiters == 0) state->presentWaitersDone.notify_all();
+        if (slot.inFlight && slot.submission == submission) {
+            const bool dump = slot.dumpRecorded;
+            state->RetireSlot(slot);
+            retired = true;
+            if (dump) timing.Mark("dump");
+        }
     }
+    lock.unlock();
     if (retired) Graphics::CheckPixelFunctionLds(graphicsContext());
     return waitedMs;
 }
