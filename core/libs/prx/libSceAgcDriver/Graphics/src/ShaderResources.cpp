@@ -3980,26 +3980,65 @@ void logTableLookups(const ReusedTable& table, const std::vector<std::shared_ptr
 }
 
 void SkipComparedLookups(const ReusedTable& table, std::vector<std::shared_ptr<Texture>>& proved) {
-    std::uint64_t skipped = 0;
+    struct Candidate {
+        std::size_t element;
+        std::uint64_t serial;
+        std::uint64_t address;
+        std::size_t bytes;
+        std::shared_ptr<Texture> texture;
+        bool flushed = false;
+        bool verified = false;
+    };
+    const auto isIntact = [](const TextureCache& cache, std::list<CachedTexture>::const_iterator it, const std::shared_ptr<Texture>& texture, const ReusedTableElement& entry) {
+        return it != cache.entries.end() && it->texture == texture && it->source == nullptr && (it->snapshot == nullptr || !it->snapshot->slabs.has_value()) && !it->committed.has_value() && it->generation == 0 && it->keys == DccKeys::Uncompressed && it->surfaceBytes == entry.guestBytes && it->serial != 0;
+    };
+    auto& cache = Textures();
+    std::vector<Candidate> candidates;
     {
-        auto& cache = Textures();
         std::lock_guard lock(cache.mutex);
+        const CacheHold held(sampledCacheHeld);
         for (std::size_t element = 0; element < table.elements.size() && element < proved.size(); ++element) {
             const auto& entry = table.elements[element];
             if (!entry.compared) continue;
             auto texture = entry.texture.lock();
             const auto it = texture == nullptr ? cache.entries.end() : findTexture(cache, entry.key);
-            const bool intact = it != cache.entries.end() && it->texture == texture && it->source == nullptr && (it->snapshot == nullptr || !it->snapshot->slabs.has_value()) && !it->committed.has_value() && it->generation == 0 && it->keys == DccKeys::Uncompressed && it->surfaceBytes == entry.guestBytes && it->serial != 0;
+            const bool intact = isIntact(cache, it, texture, entry);
             const auto known = intact ? PeekPrecompared(it->serial) : std::nullopt;
             const auto address = entry.resource.baseAddress;
             const auto bytes = static_cast<std::size_t>(entry.guestBytes);
             if (!known.has_value() || !*known || Recorder::SnapshotWriteOverlaps(address, bytes) || GuestWritesQueuedIn(address, bytes)) continue;
-            GuestMemory::FlushGpuWrites(address, bytes);
-            touchTexture(cache, it);
-            logLookup({texture.get(), entry.resource, entry.guestBytes, DccKeys::Uncompressed, 0, nullptr});
-            proved[element] = std::move(texture);
-            ++skipped;
+            candidates.push_back({element, it->serial, address, bytes, std::move(texture)});
         }
+    }
+    if (candidates.empty()) return;
+    bool anyFlushed = false;
+    for (auto& candidate : candidates) {
+        const auto known = PeekPrecompared(candidate.serial);
+        if (!known.has_value() || !*known || Recorder::SnapshotWriteOverlaps(candidate.address, candidate.bytes) || GuestWritesQueuedIn(candidate.address, candidate.bytes)) continue;
+        GuestMemory::FlushGpuWrites(candidate.address, candidate.bytes);
+        candidate.flushed = true;
+        anyFlushed = true;
+    }
+    if (!anyFlushed) return;
+    {
+        std::lock_guard lock(cache.mutex);
+        const CacheHold held(sampledCacheHeld);
+        for (auto& candidate : candidates) {
+            if (!candidate.flushed) continue;
+            const auto& entry = table.elements[candidate.element];
+            const auto it = findTexture(cache, entry.key);
+            if (!isIntact(cache, it, candidate.texture, entry) || it->serial != candidate.serial) continue;
+            touchTexture(cache, it);
+            candidate.verified = true;
+        }
+    }
+    std::uint64_t skipped = 0;
+    for (auto& candidate : candidates) {
+        if (!candidate.verified) continue;
+        const auto& entry = table.elements[candidate.element];
+        logLookup({candidate.texture.get(), entry.resource, entry.guestBytes, DccKeys::Uncompressed, 0, nullptr});
+        proved[candidate.element] = std::move(candidate.texture);
+        ++skipped;
     }
     if (skipped == 0) return;
     if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->BoundKeptBytes();

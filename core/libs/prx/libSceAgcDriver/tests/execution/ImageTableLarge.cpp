@@ -20,12 +20,14 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <mutex>
 #include <span>
 #include <string>
 #include <thread>
@@ -346,6 +348,143 @@ void RunMixed(AgcDriver::VulkanDevice& device, bool skip) {
     Require(remapped.skipped == 0u, "image table large: a lookup was skipped after a mapping change over its entry");
 }
 
+struct FlushContentionState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    void (*previousHook)(std::uint64_t, std::size_t) = nullptr;
+    std::uint64_t targetAddress = 0;
+    bool arm = false;
+    bool entered = false;
+    bool release = false;
+    bool done = false;
+    bool timedOut = false;
+};
+
+FlushContentionState& FlushContention() {
+    static FlushContentionState state;
+    return state;
+}
+
+void FlushContentionHook(std::uint64_t address, std::size_t bytes) {
+    auto& state = FlushContention();
+    void (*previous)(std::uint64_t, std::size_t) = nullptr;
+    {
+        std::unique_lock lock(state.mutex);
+        previous = state.previousHook;
+        if (state.arm && state.targetAddress != 0 && address == state.targetAddress) {
+            state.arm = false;
+            state.entered = true;
+            state.cv.notify_all();
+            if (!state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.release; })) state.timedOut = true;
+        }
+    }
+    if (previous != nullptr) previous(address, bytes);
+}
+
+class FlushContentionScope {
+public:
+    explicit FlushContentionScope(std::uint64_t targetAddress) {
+        auto& state = FlushContention();
+        std::lock_guard lock(state.mutex);
+        state.previousHook = AgcDriver::GuestMemory::CurrentFlushHook();
+        state.targetAddress = targetAddress;
+        state.arm = true;
+        state.entered = false;
+        state.release = false;
+        state.done = false;
+        state.timedOut = false;
+        AgcDriver::GuestMemory::SetFlushHook(&FlushContentionHook);
+    }
+
+    ~FlushContentionScope() {
+        auto& state = FlushContention();
+        void (*previous)(std::uint64_t, std::size_t) = nullptr;
+        {
+            std::lock_guard lock(state.mutex);
+            state.arm = false;
+            state.release = true;
+            state.done = true;
+            state.cv.notify_all();
+            previous = state.previousHook;
+            state.previousHook = nullptr;
+            state.targetAddress = 0;
+        }
+        AgcDriver::GuestMemory::SetFlushHook(previous);
+    }
+
+    FlushContentionScope(const FlushContentionScope&) = delete;
+    FlushContentionScope& operator=(const FlushContentionScope&) = delete;
+};
+
+void RunFlushContention(AgcDriver::VulkanDevice& device) {
+    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, false);
+    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, false);
+    std::printf("image table large: concurrent texture cache contention and eviction during FlushGpuWrites\n");
+    GuestBlock block(true);
+    const auto result = SetUpTable(device, block);
+
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Sample(device, result, 5, block.Texels(5), "the first dispatch over the contention table");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Sample(device, result, 9, block.Texels(9), "the contention table in the next epoch");
+    const auto baseline = Sample(device, result, 11, block.Texels(11), "the contention table baseline skip");
+    Require(baseline.compared != 0u && baseline.skipped >= baseline.compared / 2u && baseline.used == 0u, "image table large: the contention baseline did not skip compared lookups");
+
+    Step contended{};
+    bool clearedDuringFlush = false;
+    std::exception_ptr helperFailure;
+    {
+        FlushContentionScope scope(AddressOf(block.Texels(11)));
+        std::thread helper([&] {
+            try {
+                bool entered = false;
+                {
+                    auto& state = FlushContention();
+                    std::unique_lock lock(state.mutex);
+                    state.cv.wait_for(lock, std::chrono::seconds(5), [&] { return state.entered || state.done; });
+                    entered = state.entered;
+                }
+                if (entered) {
+                    const auto beforeClear = AgcDriver::Graphics::TextureCacheUsage();
+                    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+                    const auto afterClear = AgcDriver::Graphics::TextureCacheUsage();
+                    clearedDuringFlush = beforeClear.sampledEntries > 0u && afterClear.sampledEntries == 0u;
+                }
+            } catch (...) {
+                helperFailure = std::current_exception();
+            }
+            auto& state = FlushContention();
+            std::lock_guard lock(state.mutex);
+            state.release = true;
+            state.cv.notify_all();
+        });
+        struct JoinGuard {
+            std::thread& thread;
+            ~JoinGuard() {
+                {
+                    auto& state = FlushContention();
+                    std::lock_guard lock(state.mutex);
+                    state.done = true;
+                    state.release = true;
+                    state.cv.notify_all();
+                }
+                if (thread.joinable()) thread.join();
+            }
+        } joinGuard{helper};
+        contended = Sample(device, result, 11, block.Texels(11), "the reused table with cache eviction during FlushGpuWrites");
+    }
+    if (helperFailure) std::rethrow_exception(helperFailure);
+    {
+        auto& state = FlushContention();
+        std::lock_guard lock(state.mutex);
+        Require(state.entered, "image table large: SkipComparedLookups did not invoke FlushGpuWrites for the target entry");
+        Require(!state.timedOut, "image table large: texture cache access stalled while SkipComparedLookups was inside FlushGpuWrites");
+    }
+    Require(clearedDuringFlush, "image table large: concurrent thread could not inspect and clear the texture cache during FlushGpuWrites");
+    Require(contended.skipped == 0u, "image table large: SkipComparedLookups did not drop entries evicted while unlocked to resolveLive");
+    Sample(device, result, 12, block.Texels(12), "the contention table after recovery");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -365,6 +504,7 @@ int main(int argc, char** argv) {
         }
         RunMixed(*device, true);
         RunMixed(*device, false);
+        RunFlushContention(*device);
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, false);
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, false);
         std::puts("image table large tests passed");
