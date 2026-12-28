@@ -11,6 +11,8 @@ The main benchmark is God of War Ragnarök (`PPSA08330`) on Windows, from start 
 - Numbers (one run, switch turned on and off every 15 s from flip 185 to 480): mean 1687 ms per flip off, 1433 ms on. On was faster than the neighbouring off phases in 14 of 14 phases, by 252 ms on average (standard error 32 ms). A second run with 60 s phases and a screenshot every 4 flips had only 3 comparisons: 122 ms faster (standard error 53 ms).
 - Trace of flips 250 to 255, one separate run each: buffer allocations 3456.0 MiB on `main`, 42.7 MiB with the switch on; `GuestBuffer.UploadGpuWait` 157 ms per flip and 27 ms. The frame p50 was still 1148 ms on `main` and 1261 ms with the switch on, so separate runs do not show the gain.
 - Picture: 73 shots rated without knowing the switch state. Heavy corruption in 5 of 38 with it off and 5 of 34 with it on (one shot at a phase change left out). The corruption is also on plain `main`.
+- With an 8 GB host-import limit the gain is gone (2026-12-28, one run, 15 s phases, flips 185 to 780): 510.7 ms per flip off, 517.3 ms on; on was 10.9 ms slower than its neighbouring off phases (standard error 9.0 ms, 9 phases). The numbers above were measured with 5120 MiB, where refused imports crowd the video memory.
+- Status: draft, off by default. No measured speed reason to turn it on at 8 GB.
 - Do not change: every stored range must still reach the observer; only the buffer's layout changes.
 - Do not set `APS5_TRACE_HOST_MEMORY` in timed runs: a run with it took 5.6 to 6.1 s per flip.
 
