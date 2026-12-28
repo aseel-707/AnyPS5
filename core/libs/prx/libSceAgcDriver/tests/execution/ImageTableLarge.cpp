@@ -18,6 +18,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdint>
@@ -346,6 +347,74 @@ void RunMixed(AgcDriver::VulkanDevice& device, bool skip) {
     Require(remapped.skipped == 0u, "image table large: a lookup was skipped after a mapping change over its entry");
 }
 
+void RunConcurrent(AgcDriver::VulkanDevice& device) {
+    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, false);
+    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, false);
+    std::printf("image table large: concurrent texture cache contention and eviction during skipped lookups\n");
+    GuestBlock block(true);
+    const auto result = SetUpTable(device, block);
+
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Sample(device, result, 5, block.Texels(5), "concurrent setup first dispatch");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Sample(device, result, 9, block.Texels(9), "concurrent setup next epoch");
+    const auto warm = Sample(device, result, 11, block.Texels(11), "concurrent setup skipped dispatch");
+    Require(warm.compared != 0u && warm.skipped >= warm.compared / 2u && warm.used == 0u, "image table large: concurrent test did not enter the skip path");
+
+    struct ThreadStopGuard {
+        std::atomic<bool>& stop;
+        std::thread& worker;
+        ~ThreadStopGuard() {
+            stop.store(true, std::memory_order_relaxed);
+            if (worker.joinable()) worker.join();
+        }
+    };
+
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> probes{0};
+    {
+        std::thread reader([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                const auto usage = AgcDriver::Graphics::TextureCacheUsage();
+                static_cast<void>(usage);
+                probes.fetch_add(1u, std::memory_order_relaxed);
+                std::this_thread::yield();
+            }
+        });
+        ThreadStopGuard guard{stop, reader};
+        for (std::uint32_t iteration = 0; iteration < 6u; ++iteration) {
+            const std::uint32_t record = 12u + iteration;
+            const auto step = Sample(device, result, record, block.Texels(record), "reused table under concurrent cache reads");
+            Require(step.skipped >= warm.compared / 2u, "image table large: concurrent cache reads stopped skipping");
+        }
+    }
+    Require(probes.load(std::memory_order_relaxed) != 0u, "image table large: concurrent cache reader did not run");
+
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+    const auto evicted = Sample(device, result, 25, block.Texels(25), "same-epoch dispatch after cache eviction");
+    Require(evicted.skipped == 0u, "image table large: evicted entries were not left to resolveLive");
+    const auto restored = Sample(device, result, 26, block.Texels(26), "same-epoch dispatch after resolveLive restored evicted entries");
+    Require(restored.compared != 0u && restored.skipped >= restored.compared / 2u, "image table large: restored entries did not skip lookups again");
+
+    stop.store(false, std::memory_order_relaxed);
+    std::atomic<std::uint64_t> evictions{0};
+    {
+        std::thread evictor([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                AgcDriver::Graphics::ClearCachedTextures(device.Device());
+                evictions.fetch_add(1u, std::memory_order_relaxed);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+        ThreadStopGuard guard{stop, evictor};
+        for (std::uint32_t iteration = 0; iteration < 6u; ++iteration) {
+            const std::uint32_t record = 30u + iteration;
+            Sample(device, result, record, block.Texels(record), "reused table under concurrent cache eviction");
+        }
+    }
+    Require(evictions.load(std::memory_order_relaxed) != 0u, "image table large: concurrent cache evictor did not run");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -365,6 +434,7 @@ int main(int argc, char** argv) {
         }
         RunMixed(*device, true);
         RunMixed(*device, false);
+        RunConcurrent(*device);
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, false);
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, false);
         std::puts("image table large tests passed");
