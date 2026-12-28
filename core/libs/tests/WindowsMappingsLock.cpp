@@ -328,11 +328,294 @@ static void CheckStoreBeforeChainedImports() {
     CloseHandle(section);
 }
 
+static void CheckDemoteMixedProtectionsAndPartialReset() {
+    constexpr std::size_t pageBytes = 0x4000;
+    constexpr std::size_t pages = 16;
+    constexpr std::size_t bytes = pages * pageBytes;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    auto* reserved = static_cast<unsigned char*>(mappings.Reserve(nullptr, 2 * bytes));
+    Require(reserved != nullptr);
+    const auto start = (reinterpret_cast<std::uintptr_t>(reserved) + bytes - 1) & ~static_cast<std::uintptr_t>(bytes - 1);
+    auto* base = reinterpret_cast<unsigned char*>(start);
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    mappings.Map(base, bytes, section, 0, PAGE_READWRITE, true, true);
+    for (std::size_t p = 0; p < pages; ++p) base[p * pageBytes] = static_cast<unsigned char>(p + 1);
+
+    DWORD previous = 0;
+    Require(VirtualProtect(base + 4 * pageBytes, 4 * pageBytes, PAGE_EXECUTE_READWRITE, &previous));
+    mappings.SetProtection(start + 4 * pageBytes, 4 * pageBytes, PAGE_EXECUTE_READWRITE);
+    Require(VirtualProtect(base + 8 * pageBytes, 4 * pageBytes, PAGE_READONLY, &previous));
+    mappings.SetProtection(start + 8 * pageBytes, 4 * pageBytes, PAGE_READONLY);
+
+    const auto expectedProtection = [](std::size_t p) -> DWORD {
+        if (p >= 4 && p < 8) return PAGE_EXECUTE_READWRITE;
+        if (p >= 8 && p < 12) return PAGE_READONLY;
+        return PAGE_READWRITE;
+    };
+
+    {
+        SharedView alias(mappings, section, bytes, false);
+        std::uintptr_t first = 0;
+        std::uintptr_t last = 0;
+        Require(!mappings.ResidentSpan(start, bytes, &first, &last));
+        for (std::size_t p = 0; p < pages; ++p) {
+            MEMORY_BASIC_INFORMATION info{};
+            Require(VirtualQuery(base + p * pageBytes, &info, sizeof(info)) == sizeof(info));
+            Require(info.State == MEM_COMMIT);
+            Require(info.Type == MEM_MAPPED);
+            Require(info.AllocationBase == base);
+            Require((info.Protect & 0xffu) == expectedProtection(p));
+            std::uint32_t tracked = 0;
+            Require(mappings.Protection(start + p * pageBytes, &tracked) && tracked == expectedProtection(p));
+            Require(base[p * pageBytes] == static_cast<unsigned char>(p + 1));
+        }
+
+        Collected(mappings, start, bytes);
+        Require(Collected(mappings, start, bytes).empty());
+
+        mappings.Reset(base + 6 * pageBytes, 4 * pageBytes);
+        for (std::size_t p = 0; p < pages; ++p) {
+            MEMORY_BASIC_INFORMATION info{};
+            Require(VirtualQuery(base + p * pageBytes, &info, sizeof(info)) == sizeof(info));
+            if (p >= 6 && p < 10) {
+                Require(info.State == MEM_RESERVE);
+                std::uint32_t tracked = 0;
+                Require(!mappings.Protection(start + p * pageBytes, &tracked));
+                continue;
+            }
+            Require(info.State == MEM_COMMIT);
+            Require(info.Type == MEM_MAPPED);
+            Require(info.AllocationBase == (p < 6 ? base : base + 10 * pageBytes));
+            std::uint32_t tracked = 0;
+            Require(mappings.Protection(start + p * pageBytes, &tracked) && tracked == expectedProtection(p));
+            Require(base[p * pageBytes] == static_cast<unsigned char>(p + 1));
+        }
+
+        Require(mappings.BeginHostWrite(start, 6 * pageBytes));
+        base[0] = 91;
+        base[4 * pageBytes] = 92;
+        mappings.EndHostWrite(start, 6 * pageBytes);
+        Require(mappings.BeginHostWrite(start + 12 * pageBytes, 4 * pageBytes));
+        base[12 * pageBytes] = 93;
+        mappings.EndHostWrite(start + 12 * pageBytes, 4 * pageBytes);
+        const auto dirtyFirst = Collected(mappings, start, 6 * pageBytes);
+        Require(dirtyFirst.contains(start) && dirtyFirst.contains(start + 4 * pageBytes));
+        const auto dirtySecond = Collected(mappings, start + 10 * pageBytes, 6 * pageBytes);
+        Require(dirtySecond.contains(start + 12 * pageBytes));
+    }
+
+    mappings.Reset(base, bytes);
+    Require(VirtualFree(reserved, 2 * bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS));
+    Require(VirtualFree(reserved, 0, MEM_RELEASE));
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+}
+
+static void CheckCoalescedCollectArming() {
+    constexpr std::size_t pageBytes = 0x4000;
+    constexpr std::size_t pages = 16;
+    constexpr std::size_t bytes = pages * pageBytes;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    {
+        SharedView first(mappings, section, bytes, false);
+        SharedView second(mappings, section, bytes, false);
+        auto* base = reinterpret_cast<unsigned char*>(first.start);
+        DWORD previous = 0;
+        Require(VirtualProtect(base + 8 * pageBytes, 8 * pageBytes, PAGE_EXECUTE_READWRITE, &previous));
+        mappings.SetProtection(first.start + 8 * pageBytes, 8 * pageBytes, PAGE_EXECUTE_READWRITE);
+
+        mappings.Reset(base + 6 * pageBytes, 2 * pageBytes);
+        mappings.Map(base + 6 * pageBytes, 2 * pageBytes, section, 6 * pageBytes, PAGE_READWRITE, true, false);
+
+        Collected(mappings, first.start, bytes);
+        Require(Collected(mappings, first.start, bytes).empty());
+
+        for (std::size_t p = 0; p < pages; ++p) {
+            MEMORY_BASIC_INFORMATION info{};
+            Require(VirtualQuery(base + p * pageBytes, &info, sizeof(info)) == sizeof(info));
+            const DWORD expectedArmed = p >= 8 ? PAGE_EXECUTE_READ : PAGE_READONLY;
+            Require((info.Protect & 0xffu) == expectedArmed);
+        }
+
+        Require(mappings.HandleWrite(first.start + pageBytes));
+        base[pageBytes] = 17;
+        Require(mappings.HandleWrite(first.start + 10 * pageBytes + 4096));
+        base[10 * pageBytes + 4096] = 29;
+        const auto dirty = Collected(mappings, first.start, bytes);
+        Require(dirty.size() == 2 && dirty.contains(first.start + pageBytes) && dirty.contains(first.start + 10 * pageBytes + 4096));
+        Require(Collected(mappings, first.start, bytes).empty());
+
+        mappings.Pin(first.start, bytes);
+        for (std::size_t p = 0; p < pages; ++p) {
+            MEMORY_BASIC_INFORMATION info{};
+            Require(VirtualQuery(base + p * pageBytes, &info, sizeof(info)) == sizeof(info));
+            const DWORD expectedWritable = p >= 8 ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+            Require((info.Protect & 0xffu) == expectedWritable);
+        }
+        mappings.Unpin(first.start, bytes);
+        Collected(mappings, first.start, bytes);
+        Require(Collected(mappings, first.start, bytes).empty());
+
+        mappings.CompareWhenShared(first.start, bytes);
+        for (std::size_t p = 0; p < pages; ++p) {
+            MEMORY_BASIC_INFORMATION info{};
+            Require(VirtualQuery(base + p * pageBytes, &info, sizeof(info)) == sizeof(info));
+            const DWORD expectedWritable = p >= 8 ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+            Require((info.Protect & 0xffu) == expectedWritable);
+        }
+    }
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+}
+
+static void CheckBatchedStillZeroWithNoAccessHoles() {
+    constexpr std::size_t pageBytes = 4096;
+    constexpr std::size_t pages = 64;
+    constexpr std::size_t bytes = pages * pageBytes;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    auto* reserved = static_cast<unsigned char*>(mappings.Reserve(nullptr, 2 * bytes));
+    Require(reserved != nullptr);
+    const auto start = (reinterpret_cast<std::uintptr_t>(reserved) + bytes - 1) & ~static_cast<std::uintptr_t>(bytes - 1);
+    auto* base = reinterpret_cast<unsigned char*>(start);
+    mappings.Commit(base, bytes, PAGE_READWRITE, bytes, true);
+
+    for (std::size_t p = 0; p < 20; ++p) base[p * pageBytes] = 0;
+    base[5 * pageBytes] = 42;
+    base[15 * pageBytes] = 99;
+    DWORD previous = 0;
+    Require(VirtualProtect(base + 8 * pageBytes, pageBytes, PAGE_NOACCESS, &previous));
+    mappings.SetProtection(start + 8 * pageBytes, pageBytes, PAGE_NOACCESS);
+
+    std::set<std::uintptr_t> zeroSet;
+    mappings.KnownZero(start, bytes, [](void* context, std::uintptr_t begin, std::uintptr_t end) {
+        auto* out = static_cast<std::set<std::uintptr_t>*>(context);
+        for (auto at = begin; at < end; at += 4096) out->insert(at);
+    }, &zeroSet);
+
+    for (std::size_t p = 0; p < 20; ++p) {
+        const bool expectedZero = p != 5 && p != 8 && p != 15;
+        Require(zeroSet.contains(start + p * pageBytes) == expectedZero);
+    }
+
+    Require(VirtualProtect(base + 8 * pageBytes, pageBytes, PAGE_READWRITE, &previous));
+    mappings.SetProtection(start + 8 * pageBytes, pageBytes, PAGE_READWRITE);
+    mappings.Reset(base, bytes);
+    Require(VirtualFree(reserved, 2 * bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS));
+    Require(VirtualFree(reserved, 0, MEM_RELEASE));
+}
+
+static void CheckBatchedArmOwnedAndOwnedUnchanged() {
+    constexpr std::size_t blockBytes = GuestArena::WindowsMappings::ownedBlockBytes;
+    constexpr std::size_t blocks = 8;
+    constexpr std::size_t bytes = blocks * blockBytes;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+
+    {
+        const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, bytes, nullptr);
+        Require(section != nullptr);
+        {
+            SharedView view(mappings, section, bytes, true);
+            std::vector<std::uint64_t> words(blocks);
+            Require(mappings.ArmOwned(view.start, bytes, words.data(), words.size(), 0));
+            Require(mappings.OwnedUnchanged(view.start, bytes, words.data(), words.size()));
+            reinterpret_cast<unsigned char*>(view.start + 5 * blockBytes)[123] = 7;
+            Require(!mappings.OwnedUnchanged(view.start, bytes, words.data(), words.size()));
+            Require(mappings.ArmOwned(view.start, bytes, words.data(), words.size(), 0));
+            Require(mappings.OwnedUnchanged(view.start, bytes, words.data(), words.size()));
+            const auto dirty = Collected(mappings, view.start, bytes);
+            Require(dirty.contains(view.start + 5 * blockBytes));
+        }
+        mappings.ForgetSection(section);
+        CloseHandle(section);
+    }
+
+    {
+        auto* reserved = static_cast<unsigned char*>(mappings.Reserve(nullptr, 2 * bytes));
+        Require(reserved != nullptr);
+        const auto start = (reinterpret_cast<std::uintptr_t>(reserved) + bytes - 1) & ~static_cast<std::uintptr_t>(bytes - 1);
+        auto* base = reinterpret_cast<unsigned char*>(start);
+        mappings.Commit(base, bytes, PAGE_READWRITE, bytes / 2, true);
+        std::vector<std::uint64_t> words(blocks);
+        Require(mappings.ArmOwned(start, bytes, words.data(), words.size(), GuestArena::WindowsMappings::OwnedPrivate));
+        Require(mappings.OwnedUnchanged(start, bytes, words.data(), words.size()));
+        base[5 * blockBytes + 64] = 11;
+        Require(!mappings.OwnedUnchanged(start, bytes, words.data(), words.size()));
+        Require(mappings.ArmOwned(start, bytes, words.data(), words.size(), GuestArena::WindowsMappings::OwnedPrivate));
+        Require(mappings.OwnedUnchanged(start, bytes, words.data(), words.size()));
+        const auto dirty = Collected(mappings, start, bytes);
+        Require(dirty.contains(start + 5 * blockBytes));
+        mappings.Reset(base, bytes);
+        Require(VirtualFree(reserved, 2 * bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS));
+        Require(VirtualFree(reserved, 0, MEM_RELEASE));
+    }
+}
+
+static void CheckConcurrentHandleReadSharedLock() {
+    constexpr std::size_t bytes = 256 * 1024;
+    constexpr std::size_t readers = 6;
+    constexpr std::size_t rounds = 500;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    {
+        SharedView view(mappings, section, bytes, false);
+        const auto start = view.start;
+        std::atomic<bool> stop{false};
+        std::atomic<std::size_t> failures{0};
+        std::thread writer([&] {
+            std::size_t iter = 0;
+            while (!stop.load(std::memory_order_acquire)) {
+                const auto at = start + (iter++ % (bytes / 4096)) * 4096;
+                if (!mappings.BeginHostWrite(at, 64)) ++failures;
+                reinterpret_cast<unsigned char*>(at)[0] = static_cast<unsigned char>(iter);
+                mappings.EndHostWrite(at, 64);
+                Collected(mappings, start, bytes);
+            }
+        });
+        std::vector<std::thread> threads;
+        for (std::size_t r = 0; r < readers; ++r) {
+            threads.emplace_back([&, r] {
+                for (std::size_t round = 0; round < rounds; ++round) {
+                    const auto addr = start + ((r + round) % (bytes / 0x4000)) * 0x4000;
+                    if (!mappings.HandleRead(addr)) ++failures;
+                    if (mappings.HandleRead(0x1000)) ++failures;
+                    std::uint32_t prot = 0;
+                    if (!mappings.Protection(addr, &prot) || prot != PAGE_READWRITE) ++failures;
+                    if (!mappings.ProtectsItself(addr, 0x4000)) ++failures;
+                    std::uintptr_t spanStart = 0;
+                    std::uintptr_t spanEnd = 0;
+                    if (mappings.ResidentSpan(addr, 0x4000, &spanStart, &spanEnd)) ++failures;
+                    if (!mappings.ResidentRunsOfSection(section, 0, bytes).empty()) ++failures;
+                    std::uintptr_t ranges[8]{};
+                    std::size_t count = 0;
+                    if (!mappings.AliasRanges(addr, 0x4000, ranges, 4, &count) || count == 0) ++failures;
+                    (void)mappings.HostStoresOverlap(addr, 0x4000);
+                    (void)mappings.ReplacedSince(0);
+                }
+            });
+        }
+        for (auto& thread : threads) thread.join();
+        stop.store(true, std::memory_order_release);
+        writer.join();
+        Require(failures.load() == 0);
+    }
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+}
+
 int main() {
     try {
         CheckConcurrentCollect();
         CheckPointerImportsAgainstStores();
         CheckStoreBeforeChainedImports();
+        CheckDemoteMixedProtectionsAndPartialReset();
+        CheckCoalescedCollectArming();
+        CheckBatchedStillZeroWithNoAccessHoles();
+        CheckBatchedArmOwnedAndOwnedUnchanged();
+        CheckConcurrentHandleReadSharedLock();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
