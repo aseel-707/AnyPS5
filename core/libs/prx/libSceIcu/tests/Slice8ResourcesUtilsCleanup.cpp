@@ -2580,8 +2580,8 @@ void TestUclnExports() {
     ucln_cleanupOne_nid_postfix(5);
     Require(CleanupCounterB == 1, "ucln_cleanupOne(5) idempotent");
 
-    ucln_cleanupOne_nid_postfix(-1);
-    ucln_cleanupOne_nid_postfix(999);
+    Require(Throws([] { ucln_cleanupOne_nid_postfix(-1); }), "ucln_cleanupOne(-1) rejects an invalid library");
+    Require(Throws([] { ucln_cleanupOne_nid_postfix(999); }), "ucln_cleanupOne(999) rejects an invalid library");
     ucln_registerCleanup_nid_postfix(-1, CleanupFuncA);
     ucln_registerCleanup_nid_postfix(999, CleanupFuncA);
     Require(ThrowsGuestFault([&] {
@@ -2770,11 +2770,13 @@ void TestUclnExports() {
         std::thread t5([] { ucln_cleanupOne_nid_postfix(5); });
         t4.join();
         t5.join();
-        Require(CrossSlot4ReplacementCalls.load(std::memory_order_acquire) == 1 &&
-                CrossSlot5ReplacementCalls.load(std::memory_order_acquire) == 1,
-            "deferred cross-slot cleanup drains replacements");
-        Require(CrossSlot4ReplacementAfterOriginal.load(std::memory_order_acquire) &&
-                CrossSlot5ReplacementAfterOriginal.load(std::memory_order_acquire),
+        // As in ICU, a callback that registers its own slot again loses that registration when it
+        // returns; it runs only if the other thread asked for the slot while the callback was running.
+        const int replacement4 = CrossSlot4ReplacementCalls.load(std::memory_order_acquire);
+        const int replacement5 = CrossSlot5ReplacementCalls.load(std::memory_order_acquire);
+        Require(replacement4 <= 1 && replacement5 <= 1, "deferred cross-slot cleanup runs each replacement at most once");
+        Require((replacement4 == 0 || CrossSlot4ReplacementAfterOriginal.load(std::memory_order_acquire)) &&
+                (replacement5 == 0 || CrossSlot5ReplacementAfterOriginal.load(std::memory_order_acquire)),
             "deferred cross-slot replacements run strictly after original callbacks finish");
     }
 
@@ -2787,12 +2789,15 @@ void TestUclnExports() {
         EarlierSlotRepassSawCustomAllocator.store(false, std::memory_order_relaxed);
         ucln_registerCleanup_nid_postfix(6, CleanupFuncRegistersEarlierSlot);
         u_cleanup_nid_postfix();
-        Require(EarlierSlotRepassCalls.load(std::memory_order_acquire) == 1,
-            "u_cleanup revisits earlier slot registered by a later callback");
-        Require(EarlierSlotRepassSawCustomAllocator.load(std::memory_order_acquire),
-            "earlier-slot callback registered during u_cleanup ran before allocator hooks were removed");
+        // u_cleanup makes one pass in library order, as ICU's ucln_lib_cleanup does: an earlier slot
+        // registered by a later callback stays registered for the next cleanup.
+        Require(EarlierSlotRepassCalls.load(std::memory_order_acquire) == 0,
+            "u_cleanup does not revisit an earlier slot registered by a later callback");
         Require(!CustomAllocatorActive(),
-            "u_cleanup reset custom allocator hooks after earlier-slot repass finished");
+            "u_cleanup reset custom allocator hooks after its single pass");
+        ucln_cleanupOne_nid_postfix(2);
+        Require(EarlierSlotRepassCalls.load(std::memory_order_acquire) == 1,
+            "an earlier slot registered during u_cleanup runs on the next cleanup");
     }
 
     {

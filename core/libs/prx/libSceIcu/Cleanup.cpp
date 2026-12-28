@@ -42,6 +42,7 @@ struct CleanupSlot {
     std::size_t activeCount = 0;
     std::uint64_t generation = 0;
     std::uint64_t pendingGeneration = 0;
+    std::uint64_t selfRegisteredGeneration = 0;
 };
 
 std::mutex CleanupMutex;
@@ -244,6 +245,10 @@ void CleanupOneInternal(std::int32_t type, bool runDeferredGlobal, const char* c
                     slot.func = nullptr;
                     slot.pendingGeneration = 0;
                 } else {
+                    // ICU's ucln_cleanupOne clears the slot after its callback, so a callback that registers
+                    // its own slot again does not survive; a registration from another thread still does.
+                    if (slot.selfRegisteredGeneration != 0 && slot.selfRegisteredGeneration == slot.generation) slot.func = nullptr;
+                    slot.selfRegisteredGeneration = 0;
                     --slot.activeCount;
                     --TotalActiveCleanups;
                     if (slot.activeCount == 0) {
@@ -330,19 +335,10 @@ void RunGlobalCleanup(void (*resetConfiguration)()) {
         CleanupCv.wait(lock, [] {
             return !GlobalResetInProgress && TotalActiveCleanups == 0;
         });
-        bool hasPendingWork = false;
-        for (std::int32_t type = UCLN_START + 1; type < UCLN_COMMON; ++type) {
-            if (RegisteredCleanups[static_cast<std::size_t>(type)].func != nullptr) {
-                hasPendingWork = true;
-                break;
-            }
-        }
-        if (!hasPendingWork) {
-            GlobalResetInProgress = true;
-            PendingConfigurationReset = false;
-            PendingResetCallback = nullptr;
-            break;
-        }
+        GlobalResetInProgress = true;
+        PendingConfigurationReset = false;
+        PendingResetCallback = nullptr;
+        break;
     }
     struct ResetGuard {
         ~ResetGuard() {
@@ -371,9 +367,11 @@ void APS5_VABI ucln_registerCleanup_nid_postfix(std::int32_t type, std::int8_t (
     slot.func = func;
     ++slot.generation;
     slot.pendingGeneration = 0;
+    slot.selfRegisteredGeneration = ThreadSlotActive[static_cast<std::size_t>(type)] > 0 ? slot.generation : 0;
 }
 
 void APS5_VABI ucln_cleanupOne_nid_postfix(std::int32_t type) {
+    if (!ValidLibraryType(type)) APS5_INVALID_ARG_EX;
     CleanupOneInternal(type, true, __func__);
 }
 
