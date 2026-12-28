@@ -6,7 +6,7 @@ Keep game images, captures, logs and the JSONL log on the PC. Never commit them.
 
 ## experiment_runner.py: fair A/B runs and import-limit sweeps
 
-Builds through `agent_build.ps1`, warms the shader cache, then alternates arm A and arm B. It stops at the memory guard (`--guard-mib`, default 24576 MiB, the owner's choice for the 32 GB PC) or when `COMMIT_HEAD` falls below 1024 MiB. Mode `import-sweep` tries several host-import limits (`--import-limits-gb`, default `5,6,8`). It takes the same one-agent lock as the other tools.
+Builds through `agent_build.ps1`, warms the shader cache, then alternates arm A and arm B. It stops at the memory guard (`--guard-mib`, default 24576 MiB, the owner's choice for the 32 GB PC) or when `COMMIT_HEAD` falls below 1024 MiB. Mode `import-sweep` tries several host-import limits (`--import-limits-gb`, default `5,6,8`); other runs use 8192 MiB (5120 before 2026-12-28), so do not compare across that change. It takes the same one-agent lock as the other tools.
 
 ```text
 python tools/experiment_runner.py --name pr-341-ab --game-dir <game> --libs-backup <backup> --base-libs <libs> --driver-a <main build> --driver-b <pr build> --cache-dir-a <cache a> --cache-dir-b <cache b> --out-root <runs> --log <experiments.jsonl> --prs 341 --repeats 2
