@@ -14,6 +14,7 @@ It holds what stays true across sessions: what was tried, what it measured, what
 | [ci-and-build.md](ci-and-build.md) | Known CI failures and their fixes, build and test timing |
 | [decisions.md](decisions.md) | The owner's standing rules, and what agents must not touch |
 | [tools.md](tools.md) | The diagnosis tools for game tests, with one example each |
+| [audio.md](audio.md) | Sound output, decoders and audio timing, their faults and fixes |
 
 ## The rule
 
