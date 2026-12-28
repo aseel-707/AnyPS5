@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -5961,6 +5962,63 @@ void verifySharedImageTableResolutionInputs() {
         require(resolve(other, stableSnapshots[index], resolutions) == stable[index] && resolutions == 0u, "equal-input table snapshots evicted each other during round-robin reuse");
     }
     std::cout << "shared image table inputs passed\n";
+}
+
+void verifyTableColumnsFirst() {
+    using namespace ShaderRecompiler;
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
+    constexpr std::uint32_t Snapshots = 32u;
+    ImageResource image;
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2D;
+    image.numericClass = IrTextureNumericClass::Uint;
+    image.read = true;
+    image.tableOperation = TableOperation::Supported;
+    ShaderInfo info;
+    info.images.assign(1u, image);
+    info.images[0].table = 0u;
+    info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(info.images[0]));
+    info.samplers.resize(1u);
+    info.sampledPairs.push_back({0u, 0u});
+    std::vector<ResourceSnapshot> snapshots(Snapshots);
+    std::vector<std::shared_ptr<const ResolvedImageTables>> held;
+    std::uint64_t memoKey = 0x636f6c756d6e0000ull;
+    const auto resolve = [&](const ShaderInfo& program, const ResourceSnapshot& snapshot, bool columnsFirst) {
+        RuntimeSwitches::Assign(RuntimeSwitch::TableColumnsFirst, columnsFirst);
+        const auto before = ResourceMaterializer::TableReuse();
+        auto resolved = ResourceMaterializer::ResolveImageTablesShared(program, snapshot, ++memoKey);
+        const auto after = ResourceMaterializer::TableReuse();
+        return std::tuple{std::move(resolved), after.resolutions - before.resolutions, after.resolutionInputsCompared - before.resolutionInputsCompared};
+    };
+    for (std::uint32_t index = 0; index < Snapshots; ++index) {
+        auto& snapshot = snapshots[index];
+        snapshot.samplers.push_back({{0x600u, 0x00fff000u, 0x06f03fa0u, 0u}, 4u});
+        auto& table = snapshot.tables.tables.emplace_back();
+        table.base = 0x400000u;
+        table.size = 32u;
+        table.records = 1u;
+        table.keys = 1u;
+        table.codes = SharedValues<std::uint32_t>({0u});
+        table.words = SharedValues<DescriptorValue>({{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x100000000ull + index * 256ull}), TableFormat32UInt, TableType2D), 8u, 0xffu}});
+        const auto [resolved, resolutions, compared] = resolve(info, snapshot, index % 2u != 0u);
+        require(resolutions == 1u && (index % 2u == 0u || compared == 0u), "table columns first: a new snapshot was not resolved once, or compared inputs of other snapshots");
+        held.push_back(resolved);
+    }
+    for (std::uint32_t index = 0; index < Snapshots; ++index) {
+        const auto [resolved, resolutions, compared] = resolve(info, snapshots[index], false);
+        require(resolved == held[index] && resolutions == 0u && compared == Snapshots, "table columns first: the default order did not compare the inputs of every snapshot before the oldest one");
+    }
+    for (std::uint32_t index = 0; index < Snapshots; ++index) {
+        const auto [resolved, resolutions, compared] = resolve(info, snapshots[index], true);
+        require(resolved == held[index] && resolutions == 0u && compared == 1u, "table columns first: finding the oldest snapshot compared the inputs of another one");
+    }
+    auto srgb = info;
+    srgb.images[0].srgbDecodeFormats = 1u;
+    const auto [other, resolutions, compared] = resolve(srgb, snapshots[0], true);
+    static_cast<void>(compared);
+    require(other != held[0] && resolutions == 1u, "table columns first: equal columns shared a resolution of other inputs");
+    std::cout << "table columns first passed\n";
 }
 
 void verifyTableResolutionVerifySwitchKeepsCacheKey() {
@@ -17584,6 +17642,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-bda-abi") {
             verifySpecializedBufferAtomicBindings(true);
             std::cout << "Specialized programs retain the BDA ABI only while a fault buffer remains\n";
+            return 0;
+        }
+        ResourceMaterializer::SetTableColumnsFirst([] { return AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::TableColumnsFirst); });
+        if (argc == 2 && std::string_view(argv[1]) == "--table-columns-first") {
+            verifyTableColumnsFirst();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-table-resolution") {

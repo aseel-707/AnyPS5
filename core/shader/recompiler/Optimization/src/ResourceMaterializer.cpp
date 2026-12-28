@@ -557,6 +557,7 @@ struct TableReuseTotals {
     std::atomic<std::uint64_t> decodesShared{0};
     std::atomic<std::uint64_t> columnHits{0};
     std::atomic<std::uint64_t> columnInsertions{0};
+    std::atomic<std::uint64_t> resolutionInputsCompared{0};
 };
 
 TableReuseTotals& tableReuseTotals() {
@@ -2550,6 +2551,13 @@ bool TableResolutionReuse() {
     return enabled;
 }
 
+std::atomic<bool (*)()> tableColumnsFirstGate{nullptr};
+
+bool TableColumnsFirst() {
+    const auto gate = tableColumnsFirstGate.load(std::memory_order_acquire);
+    return gate != nullptr && gate();
+}
+
 bool VerifyTableResolutionReuse() {
     static const bool verify = std::getenv("APS5_VERIFY_TABLE_RESOLUTION_REUSE") != nullptr;
     return verify;
@@ -2729,6 +2737,21 @@ bool sameColumns(const std::vector<ImageTableColumnSnapshot>& left, const std::v
         if (a.base != b.base || a.size != b.size || a.records != b.records || a.keys != b.keys || a.fault != b.fault || a.outside != b.outside || a.nested != b.nested || a.pointerKeyed != b.pointerKeyed || !a.pointers.Shares(b.pointers) || !a.codes.Shares(b.codes) || !a.words.Shares(b.words) || a.resourceViews != b.resourceViews) return false;
     }
     return true;
+}
+
+template <typename SameInputs>
+std::vector<ResolutionMemoEntry>::iterator findResolution(ResolutionMemo& memo, std::uint64_t hash, bool gcn, const std::vector<ImageTableColumnSnapshot>& tables, const std::vector<ImageTableColumnSnapshot>& nested, SameInputs&& same) {
+    const bool columnsFirst = TableColumnsFirst();
+    std::uint64_t compared = 0;
+    const auto found = std::find_if(memo.entries.begin(), memo.entries.end(), [&](const ResolutionMemoEntry& entry) {
+        if (entry.inputs.hash != hash || entry.inputs.gcn != gcn) return false;
+        const auto columns = [&] { return sameColumns(entry.tables, tables) && sameColumns(entry.nested, nested); };
+        if (columnsFirst && !columns()) return false;
+        ++compared;
+        return same(entry.inputs) && (columnsFirst || columns());
+    });
+    tableReuseTotals().resolutionInputsCompared.fetch_add(compared, std::memory_order_relaxed);
+    return found;
 }
 
 std::size_t resolutionFootprint(const ResolvedImageTables& resolved, const std::vector<ImageTableColumnSnapshot>& tables) {
@@ -3144,7 +3167,7 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTab
     std::shared_ptr<const ResolvedImageTables> shared;
     {
         std::lock_guard lock(memo.mutex);
-        const auto found = std::find_if(memo.entries.begin(), memo.entries.end(), [&](const ResolutionMemoEntry& entry) { return sameInputs(entry.inputs, hash, gcn, info, reducing) && sameColumns(entry.tables, snapshot.tables.tables) && sameColumns(entry.nested, snapshot.tables.nested); });
+        const auto found = findResolution(memo, hash, gcn, snapshot.tables.tables, snapshot.tables.nested, [&](const ResolutionInputs& held) { return sameInputs(held, hash, gcn, info, reducing); });
         if (found != memo.entries.end()) {
             std::rotate(memo.entries.begin(), found, found + 1);
             shared = memo.entries.front().resolved;
@@ -3161,7 +3184,7 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTab
     added.footprint = resolutionFootprint(*resolved, added.tables) + resolutionFootprint({}, added.nested) + inputsFootprint(added.inputs);
     if (added.footprint > ResolutionMemoWords) return resolved;
     std::unique_lock lock(memo.mutex);
-    const auto raced = std::find_if(memo.entries.begin(), memo.entries.end(), [&](const ResolutionMemoEntry& entry) { return entry.inputs == added.inputs && sameColumns(entry.tables, added.tables) && sameColumns(entry.nested, added.nested); });
+    const auto raced = findResolution(memo, hash, gcn, added.tables, added.nested, [&](const ResolutionInputs& held) { return held == added.inputs; });
     if (raced != memo.entries.end()) {
         std::rotate(memo.entries.begin(), raced, raced + 1);
         shared = memo.entries.front().resolved;
@@ -4433,7 +4456,11 @@ std::uint64_t ResourceMaterializer::SpecializationNanoseconds() {
 
 ImageTableReuseCounts ResourceMaterializer::TableReuse() {
     auto& totals = tableReuseTotals();
-    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.resolutionCalls.load(std::memory_order_relaxed), totals.layoutShared.load(std::memory_order_relaxed), totals.decodes.load(std::memory_order_relaxed), totals.decodesShared.load(std::memory_order_relaxed), totals.columnHits.load(std::memory_order_relaxed), totals.columnInsertions.load(std::memory_order_relaxed)};
+    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.resolutionCalls.load(std::memory_order_relaxed), totals.layoutShared.load(std::memory_order_relaxed), totals.decodes.load(std::memory_order_relaxed), totals.decodesShared.load(std::memory_order_relaxed), totals.columnHits.load(std::memory_order_relaxed), totals.columnInsertions.load(std::memory_order_relaxed), totals.resolutionInputsCompared.load(std::memory_order_relaxed)};
+}
+
+void ResourceMaterializer::SetTableColumnsFirst(bool (*gate)()) {
+    tableColumnsFirstGate.store(gate, std::memory_order_release);
 }
 
 std::uint64_t ResourceMaterializer::EvaluateNanoseconds() {

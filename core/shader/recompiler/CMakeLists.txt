@@ -343,6 +343,7 @@ function(add_shader_recompiler target runtimeTarget)
             ResourceMaterializer::EvaluateNanoseconds
             ResourceMaterializer::FindBindlessInterface
             ResourceMaterializer::MaterializeNanoseconds
+            ResourceMaterializer::SetTableColumnsFirst
             ReleaseUndrawnResourcePlan
             ResourceMaterializer::SpecializationNanoseconds
             RuntimeAbi::RequireVersion

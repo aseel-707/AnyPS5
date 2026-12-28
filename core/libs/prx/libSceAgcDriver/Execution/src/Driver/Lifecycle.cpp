@@ -22,6 +22,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestArenaDriverMemory.hpp"
 #include "ShaderDiskCache.hpp"
+#include "Optimization/ResourceMaterializer.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <algorithm>
@@ -310,6 +311,7 @@ Driver::Driver() {
     }
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&GuestMemory::PrepareHostWrite);
     GuestArena::GuestArenaSetArmGate_nid_no_patch([] { return Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::ArmBlocks); });
+    ShaderRecompiler::ResourceMaterializer::SetTableColumnsFirst([] { return Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::TableColumnsFirst); });
     GuestAllocations::GuestAllocationsSetGpuMapObserver_nid_postfix([](const GuestAllocations::Mapped& ranges, std::uint64_t generation) {
         auto* const driver = activeDriver.load(std::memory_order_acquire);
         if (driver == nullptr) return;
