@@ -13,6 +13,7 @@ It holds what stays true across sessions: what was tried, what it measured, what
 | [memory.md](memory.md) | RAM and VRAM use, the memory guard, caches, budgets and host imports |
 | [ci-and-build.md](ci-and-build.md) | Known CI failures and their fixes, build and test timing |
 | [decisions.md](decisions.md) | The owner's standing rules, and what agents must not touch |
+| [tools.md](tools.md) | The diagnosis tools for game tests, with one example each |
 
 ## The rule
 
@@ -21,8 +22,10 @@ Whoever fixes, measures or rejects something updates the matching file **in the 
 - Add new entries at the top of their section, newest first.
 - Never delete an entry. If it is no longer true, set its status to `superseded` and say by what.
 - Copy numbers from a log, a trace digest or a comment. Never estimate one. Anything not checked at its source is marked **unverified**.
-- Name the source of every claim: a PR number, an issue 176 comment id, a workflow run id or a commit.
+- Name the source of every claim: a PR number, an issue comment id, a workflow run id or a commit.
 - Keep personal data, paths on the owner's PC, tokens and game files out of this folder.
+
+Reports go in the topic issue for their area, not in this folder: see "one topic issue per area" in [decisions.md](decisions.md).
 
 ## Entry format
 

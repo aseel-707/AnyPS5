@@ -55,6 +55,8 @@ int main() {
     CheckDomain("http://0x7f.1/", "127.0.0.1");
     CheckDomain("https://m\xC3\xBCnchen.de/path", "xn--mnchen-3ya.de");
     CheckDomain("https://\xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD1\x80.\xD0\xB8\xD1\x81\xD0\xBF\xD1\x8B\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5/path", "xn--e1afmkfd.xn--80akhbyknj4f");
+    CheckDomain("https://www.M\xC3\x9CNCHEN.de/", "xn--mnchen-3ya.de");
+    CheckDomain("https://www.\xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD1\x80.\xD1\x80\xD1\x84/", "xn--e1afmkfd.xn--p1ai");
 
     RequireInvalidArgument([] { WKRegistrableDomainCreate(nullptr); });
 

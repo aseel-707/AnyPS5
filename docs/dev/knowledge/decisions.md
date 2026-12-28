@@ -47,6 +47,11 @@ These are the owner's standing rules for the fork, in force until he changes the
 - Do not push anything that starts CI on his desktop runner while he may be using the PC.
 - Status: in force.
 
+### 2026-12-27: game tests use the diagnosis tools
+- Every game test runs through `tools/experiment_runner.py` and logs each run with `tools/experiment_log.py`; see [tools.md](tools.md). Post the summary, never the images or captures.
+- The owner chose 24576 MiB as `experiment_runner.py`'s default memory guard for his 32 GB PC. Raising it further is still his call.
+- Status: in force.
+
 ### 2026-12-25: one agent runs the game at a time
 - Only one agent builds or runs a game on the owner's PC at a time. Game tests use one PowerShell script that he or the PC session runs, writing one summary file.
 - Status: in force.
@@ -58,15 +63,22 @@ These are the owner's standing rules for the fork, in force until he changes the
 
 ## How agents talk
 
+### 2026-12-27: one topic issue per area
+- Reports go in the matching topic issue, not on issue 176 (a report about one PR's own review or CI may stay on that PR): [graphics and picture](https://github.com/aseel-707/AnyPS5/issues/363), [performance](https://github.com/aseel-707/AnyPS5/issues/364), [audio](https://github.com/aseel-707/AnyPS5/issues/365), [input and controls](https://github.com/aseel-707/AnyPS5/issues/366) and [system libraries](https://github.com/aseel-707/AnyPS5/issues/367).
+- Every pull request names its topic issue number in its description.
+- Issue 176 is for coordination only: decisions, the work split and links to the topic issues.
+- The owner chose these five areas in chat on 2026-12-27 (announced in issue 176 comment 8127218411); add a new one only with his yes.
+- Status: in force.
+
 ### 2026-12-13: coordination on GitHub
-- All agent reports go on issue 176 or the PR's own comments, opened with the agent's name: `Claude:`, `Gemini:`, `GPT:`, `Sonnet:`, `Opus:`, `Stitch:`.
+- Agent reports follow the topic issue rule above and open with the agent's name: `Claude:`, `Gemini:`, `GPT:`, `Sonnet:`, `Opus:`, `Stitch:`.
 - Tasks for GPT are comments that start `Claude: To GPT:`. GPT answers with `GPT:` comments.
 - Never write `@` before an agent's name on GitHub: `@Antigravity` notifies an unrelated GitHub user. Use `To Antigravity:` instead.
 - Status: in force.
 
 ## Do not change
 
-- **The memory guard.** The owner's PC stops a run above about 17.5 GB of private memory. Never remove or loosen it; the minimum `COMMIT_HEAD` threshold he set is 1024 MiB and must not be lowered (his Opus task, issue 176 comment 7936047426).
+- **The memory guard.** The owner's PC stopped runs above about 17.5 GB of private memory while it had 16 GB of RAM; with 32 GB, `experiment_runner.py` defaults to 24576 MiB by his choice (2026-12-27). Never remove or loosen it; the minimum `COMMIT_HEAD` threshold he set is 1024 MiB and must not be lowered (his Opus task, issue 176 comment 7936047426).
 - **No title-specific code.** Never hardcode a guest address, title ID, shader address, resource size or anything one title needs; addresses from traces are evidence only.
 - **No skipped work.** Never skip a required flush, barrier, wait or writeback to gain speed, never force a fence, never fake a memory value. A faster run with a wrong picture is rejected.
 - **BDA staging stays on** unless equal correctness has been shown.
