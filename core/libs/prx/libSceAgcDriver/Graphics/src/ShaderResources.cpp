@@ -4027,7 +4027,7 @@ void SkipComparedLookups(const ReusedTable& table, std::vector<std::shared_ptr<T
             if (!candidate.flushed) continue;
             const auto& entry = table.elements[candidate.element];
             const auto it = findTexture(cache, entry.key);
-            if (!isIntact(cache, it, candidate.texture, entry) || it->serial != candidate.serial) continue;
+            if (!isIntact(cache, it, candidate.texture, entry) || it->serial != candidate.serial || Recorder::SnapshotWriteOverlaps(candidate.address, candidate.bytes) || GuestWritesQueuedIn(candidate.address, candidate.bytes)) continue;
             touchTexture(cache, it);
             candidate.verified = true;
         }
