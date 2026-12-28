@@ -500,9 +500,23 @@ static const float* prepareVibration(const Port& port, const void* data, std::ve
     return padData;
 }
 
-static void sleepUs(std::unique_lock<std::mutex>& lock, std::uint64_t us) {
+static void sleepUs(std::unique_lock<std::mutex>& lock, std::uint64_t us, bool timerOnly = false) {
+    if (us == 0) {
+        return;
+    }
     lock.unlock();
-    PreciseSleepUs(us);
+#ifdef _WIN32
+    if (timerOnly) {
+        constexpr unsigned long long kMaxUll = (std::numeric_limits<unsigned long long>::max)();
+        const unsigned long long hundredNanos = us > kMaxUll / 10ULL ? kMaxUll : static_cast<unsigned long long>(us) * 10ULL;
+        PreciseSleepWaitableTimerWithHandle(PreciseWaitThreadTimer(), hundredNanos);
+    } else
+#else
+    (void)timerOnly;
+#endif
+    {
+        PreciseSleepUs(us);
+    }
     lock.lock();
 }
 
@@ -525,7 +539,7 @@ static void queueAudio(Port& port, const void* data, std::unique_lock<std::mutex
                 clearStalledQueue(port);
                 break;
             }
-            sleepUs(lock, DRAIN_SLEEP_US);
+            sleepUs(lock, DRAIN_SLEEP_US, true);
         }
         return;
     }
@@ -561,7 +575,7 @@ static void queueAudio(Port& port, const void* data, std::unique_lock<std::mutex
             clearStalledQueue(port);
             break;
         }
-        sleepUs(lock, DRAIN_SLEEP_US);
+        sleepUs(lock, DRAIN_SLEEP_US, true);
     }
 
     std::vector<std::uint8_t> silence;
