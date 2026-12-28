@@ -328,11 +328,149 @@ static void CheckStoreBeforeChainedImports() {
     CloseHandle(section);
 }
 
+namespace GuestArena {
+
+struct WindowsMappingsLockTestAccess {
+    static std::unique_ptr<WindowsMappings> Create() {
+        return std::unique_ptr<WindowsMappings>(new WindowsMappings());
+    }
+
+    static auto& Mutex(WindowsMappings& mappings) {
+        return mappings.mutex;
+    }
+};
+
+}
+
+static void CheckPerInstanceHeldByThisThread() {
+    auto first = GuestArena::WindowsMappingsLockTestAccess::Create();
+    auto second = GuestArena::WindowsMappingsLockTestAccess::Create();
+    auto& lockA = GuestArena::WindowsMappingsLockTestAccess::Mutex(*first);
+    auto& lockB = GuestArena::WindowsMappingsLockTestAccess::Mutex(*second);
+
+    Require(!lockA.HeldByThisThread());
+    Require(!lockB.HeldByThisThread());
+
+    lockA.lock();
+    Require(lockA.HeldByThisThread());
+    Require(!lockB.HeldByThisThread());
+    {
+        std::atomic<bool> otherOk{false};
+        std::thread other([&] {
+            otherOk.store(!lockA.HeldByThisThread() && !lockB.HeldByThisThread() && !lockA.try_lock_shared(), std::memory_order_release);
+        });
+        other.join();
+        Require(otherOk.load(std::memory_order_acquire));
+    }
+    lockA.unlock();
+    Require(!lockA.HeldByThisThread());
+    Require(!lockB.HeldByThisThread());
+
+    Require(lockB.try_lock());
+    Require(!lockA.HeldByThisThread());
+    Require(lockB.HeldByThisThread());
+    lockB.unlock();
+    Require(!lockA.HeldByThisThread());
+    Require(!lockB.HeldByThisThread());
+
+    lockA.lock_shared();
+    Require(lockA.HeldByThisThread());
+    Require(!lockB.HeldByThisThread());
+    {
+        std::atomic<bool> otherOk{false};
+        std::thread other([&] {
+            const bool before = !lockA.HeldByThisThread() && !lockB.HeldByThisThread();
+            const bool acquired = lockA.try_lock_shared();
+            const bool during = acquired && lockA.HeldByThisThread() && !lockB.HeldByThisThread();
+            if (acquired) lockA.unlock_shared();
+            const bool after = !lockA.HeldByThisThread() && !lockB.HeldByThisThread();
+            otherOk.store(before && during && after, std::memory_order_release);
+        });
+        other.join();
+        Require(otherOk.load(std::memory_order_acquire));
+    }
+    Require(lockB.try_lock_shared());
+    Require(lockA.HeldByThisThread());
+    Require(lockB.HeldByThisThread());
+    lockA.unlock_shared();
+    Require(!lockA.HeldByThisThread());
+    Require(lockB.HeldByThisThread());
+    lockB.unlock_shared();
+    Require(!lockA.HeldByThisThread());
+    Require(!lockB.HeldByThisThread());
+
+    lockA.lock_shared();
+    lockB.lock();
+    Require(lockA.HeldByThisThread());
+    Require(lockB.HeldByThisThread());
+    lockA.unlock_shared();
+    Require(!lockA.HeldByThisThread());
+    Require(lockB.HeldByThisThread());
+    lockB.unlock();
+    Require(!lockA.HeldByThisThread());
+    Require(!lockB.HeldByThisThread());
+}
+
+static void CheckConcurrentHandleReadSharedLock() {
+    constexpr std::size_t bytes = 256 * 1024;
+    constexpr std::size_t readers = 6;
+    constexpr std::size_t rounds = 500;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    {
+        SharedView view(mappings, section, bytes, false);
+        const auto start = view.start;
+        std::atomic<bool> stop{false};
+        std::atomic<std::size_t> failures{0};
+        std::thread writer([&] {
+            std::size_t iter = 0;
+            while (!stop.load(std::memory_order_acquire)) {
+                const auto at = start + (iter++ % (bytes / 4096)) * 4096;
+                if (!mappings.BeginHostWrite(at, 64)) ++failures;
+                reinterpret_cast<unsigned char*>(at)[0] = static_cast<unsigned char>(iter);
+                mappings.EndHostWrite(at, 64);
+                Collected(mappings, start, bytes);
+            }
+        });
+        std::vector<std::thread> threads;
+        for (std::size_t r = 0; r < readers; ++r) {
+            threads.emplace_back([&, r] {
+                for (std::size_t round = 0; round < rounds; ++round) {
+                    const auto addr = start + ((r + round) % (bytes / 0x4000)) * 0x4000;
+                    if (!mappings.HandleRead(addr)) ++failures;
+                    if (mappings.HandleRead(0x1000)) ++failures;
+                    std::uint32_t prot = 0;
+                    if (!mappings.Protection(addr, &prot) || prot != PAGE_READWRITE) ++failures;
+                    if (!mappings.ProtectsItself(addr, 0x4000)) ++failures;
+                    std::uintptr_t spanStart = 0;
+                    std::uintptr_t spanEnd = 0;
+                    if (mappings.ResidentSpan(addr, 0x4000, &spanStart, &spanEnd)) ++failures;
+                    if (!mappings.ResidentRunsOfSection(section, 0, bytes).empty()) ++failures;
+                    std::uintptr_t ranges[8]{};
+                    std::size_t count = 0;
+                    if (!mappings.AliasRanges(addr, 0x4000, ranges, 4, &count) || count == 0) ++failures;
+                    (void)mappings.HostStoresOverlap(addr, 0x4000);
+                    (void)mappings.ReplacedSince(0);
+                }
+            });
+        }
+        for (auto& thread : threads) thread.join();
+        stop.store(true, std::memory_order_release);
+        writer.join();
+        Require(failures.load() == 0);
+    }
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+}
+
 int main() {
     try {
+        CheckPerInstanceHeldByThisThread();
         CheckConcurrentCollect();
         CheckPointerImportsAgainstStores();
         CheckStoreBeforeChainedImports();
+        CheckConcurrentHandleReadSharedLock();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

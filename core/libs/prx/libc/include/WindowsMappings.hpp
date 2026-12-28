@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <shared_mutex>
 #include <map>
 #include <memory>
 #include <unordered_map>
@@ -26,6 +27,7 @@
 namespace GuestArena {
 
 class WindowsMappings {
+    friend struct WindowsMappingsLockTestAccess;
 public:
     enum class Collection { All, Armed, Fresh };
 
@@ -400,14 +402,14 @@ public:
 
     bool HandleRead(std::uintptr_t address) {
         if (mutex.HeldByThisThread()) return false;
-        std::lock_guard lock(mutex);
+        std::shared_lock lock(mutex);
         if (!views.contains(address & ~(pageBytes - 1))) return false;
         const auto memory = query(address);
         return memory.State == MEM_COMMIT && (memory.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
     }
 
     bool ResidentSpan(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end) {
-        std::lock_guard lock(mutex);
+        std::shared_lock lock(mutex);
         auto run = residentRuns.upper_bound(address);
         if (run != residentRuns.begin() && std::prev(run)->second.end > address) --run;
         if (run == residentRuns.end() || run->first >= address + bytes) return false;
@@ -417,7 +419,7 @@ public:
     }
 
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ResidentRunsOfSection(HANDLE section, std::uint64_t offset, std::size_t bytes) {
-        std::lock_guard lock(mutex);
+        std::shared_lock lock(mutex);
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
         const auto key = reinterpret_cast<std::uintptr_t>(section);
         for (std::size_t done = 0; done < bytes;) {
@@ -446,7 +448,7 @@ public:
     std::uint64_t Replacements() const noexcept { return mutex.Replacements(); }
 
     bool ReplacedSince(std::uint64_t replacements) {
-        std::lock_guard lock(mutex);
+        std::shared_lock lock(mutex);
         return mutex.Replacements() != replacements;
     }
 
@@ -505,7 +507,7 @@ public:
     }
 
     bool HostStoresOverlap(std::uintptr_t address, std::size_t bytes) {
-        std::lock_guard lock(mutex);
+        std::shared_lock lock(mutex);
         if (ownedHostStores.empty() && waitingHostStores.empty()) return false;
         return hostStoresOverlap(pointerImportSpans(address, address + bytes));
     }
@@ -612,7 +614,7 @@ public:
     }
 
     bool ProtectsItself(std::uintptr_t address, std::size_t bytes) {
-        std::lock_guard lock(mutex);
+        std::shared_lock lock(mutex);
         for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < address + bytes; ++it) {
             if (!it->second.resident || it->second.aliasDemoted) return true;
         }
@@ -620,7 +622,7 @@ public:
     }
 
     bool Protection(std::uintptr_t address, std::uint32_t* protection) {
-        std::lock_guard lock(mutex);
+        std::shared_lock lock(mutex);
         const auto found = views.find(address & ~(pageBytes - 1));
         if (found == views.end()) return false;
         *protection = found->second.protection;
@@ -775,7 +777,7 @@ public:
     std::uint64_t AliasSerial() const { return aliasSerial.load(std::memory_order_acquire); }
 
     bool AliasRanges(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp = nullptr) {
-        std::lock_guard lock(mutex);
+        std::shared_lock lock(mutex);
         *count = 0;
         if (stamp != nullptr) *stamp = 0;
         const auto end = address + bytes;
@@ -1231,13 +1233,81 @@ private:
             if (pthread) fallback.unlock();
             else ReleaseSRWLockExclusive(&native);
         }
+        void lock_shared() {
+            if (pthread) fallback.lock_shared();
+            else AcquireSRWLockShared(&native);
+            enterShared();
+        }
+        bool try_lock_shared() {
+            if (!(pthread ? fallback.try_lock_shared() : TryAcquireSRWLockShared(&native) != 0)) return false;
+            enterShared();
+            return true;
+        }
+        void unlock_shared() {
+            leaveShared();
+            if (pthread) fallback.unlock_shared();
+            else ReleaseSRWLockShared(&native);
+        }
         void Replace() noexcept { replaced = true; }
         std::uint64_t Replacements() const noexcept { return replacements.load(std::memory_order_acquire); }
-        bool HeldByThisThread() const noexcept { return owner.load(std::memory_order_relaxed) == GetCurrentThreadId(); }
+        bool HeldByThisThread() const noexcept { return owner.load(std::memory_order_relaxed) == GetCurrentThreadId() || heldSharedByThisThread(); }
 
     private:
+        struct SharedHold {
+            const Lock* lock = nullptr;
+            std::uint32_t count = 0;
+        };
+        static constexpr std::size_t maxTrackedSharedLocks = 16;
+        struct SharedHoldTable {
+            std::array<SharedHold, maxTrackedSharedLocks> entries{};
+            std::size_t used = 0;
+        };
+        static_assert(std::is_trivially_destructible_v<SharedHoldTable>, "SharedHoldTable must be trivially destructible for VEH safety");
+
+        static SharedHoldTable& sharedHolds() noexcept {
+            thread_local SharedHoldTable table{};
+            return table;
+        }
+
+        void enterShared() const noexcept {
+            auto& table = sharedHolds();
+            for (std::size_t i = 0; i < table.used; ++i) {
+                if (table.entries[i].lock == this) {
+                    ++table.entries[i].count;
+                    return;
+                }
+            }
+            if (table.used < maxTrackedSharedLocks) {
+                table.entries[table.used++] = {this, 1};
+                return;
+            }
+            std::fprintf(stderr, "WindowsMappings::Lock: exceeded %zu distinct shared locks on one thread\n", maxTrackedSharedLocks);
+            std::abort();
+        }
+
+        void leaveShared() const noexcept {
+            auto& table = sharedHolds();
+            for (std::size_t i = 0; i < table.used; ++i) {
+                if (table.entries[i].lock != this) continue;
+                if (--table.entries[i].count == 0) {
+                    --table.used;
+                    table.entries[i] = table.entries[table.used];
+                    table.entries[table.used] = {};
+                }
+                return;
+            }
+        }
+
+        bool heldSharedByThisThread() const noexcept {
+            const auto& table = sharedHolds();
+            for (std::size_t i = 0; i < table.used; ++i) {
+                if (table.entries[i].lock == this) return table.entries[i].count != 0;
+            }
+            return false;
+        }
+
         SRWLOCK native = SRWLOCK_INIT;
-        std::mutex fallback;
+        std::shared_mutex fallback;
         std::atomic<std::uint64_t> replacements{0};
         std::atomic<DWORD> owner{0};
         bool replaced = false;
