@@ -72,11 +72,12 @@ int HostStandardError();
 void ForgetClosedDescriptor(int descriptor);
 class PositionedTransferLock {
 public:
+    PositionedTransferLock() = default;
     explicit PositionedTransferLock(std::shared_ptr<std::mutex> mutex) : _mutex(std::move(mutex)), _lock(*_mutex) {}
     PositionedTransferLock(PositionedTransferLock&&) = default;
     PositionedTransferLock& operator=(PositionedTransferLock&&) = delete;
-    void lock() { _lock.lock(); }
-    void unlock() { _lock.unlock(); }
+    void lock() { if (_mutex) _lock.lock(); }
+    void unlock() { if (_mutex) _lock.unlock(); }
 
 private:
     std::shared_ptr<std::mutex> _mutex;
@@ -85,6 +86,15 @@ private:
 [[nodiscard]] PositionedTransferLock LockPositionedTransfer(int descriptor);
 void SharePositionedTransfer(int from, int to);
 #ifdef _WIN32
+enum class WindowsFileKind : std::uint8_t {
+    Unknown = 0,
+    Disk = 1,
+    Pipe = 2,
+    Other = 3,
+};
+void ResetPositionedTransfer(int descriptor);
+void ForgetPositionedTransfer(int descriptor);
+WindowsFileKind ClassifyWindowsFile(int descriptor, void* handle);
 std::int64_t WriteAtEnd(int descriptor, const void* buf, std::size_t nbytes);
 bool IsDiskHandle(void* handle);
 template <typename TTransfer>

@@ -726,6 +726,7 @@ void RememberDescriptor(int fd, int openFlags, bool fixedSizeWrites) {
     std::lock_guard lock(g_mutex);
     g_entries[fd] = Entry{.closeOnExec = (openFlags & OpenCloseOnExec) != 0, .status = std::make_shared<int>(openFlags & OpenStatusFlags), .fixedSizeWrites = fixedSizeWrites};
 #ifdef _WIN32
+    File::ResetPositionedTransfer(fd);
     GuestFileLockForget_nid_no_patch(fd);
 #endif
 }
@@ -771,6 +772,9 @@ void ShareDescriptor(int from, int to) {
 
 void ForgetDescriptor(int fd) {
     File::ForgetArchivedFile(fd);
+#ifdef _WIN32
+    File::ForgetPositionedTransfer(fd);
+#endif
     std::lock_guard lock(g_mutex);
     g_entries.erase(fd);
 }
