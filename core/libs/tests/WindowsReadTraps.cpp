@@ -464,11 +464,98 @@ void CheckThreads() {
     Require(resolved.load() == Rounds, "concurrent reads did not resolve each trap exactly once");
 }
 
+void CheckWriteWatchAfterRelease() {
+    Region trapRegion(Block);
+    Require(GuestWriteWatchTrapReads_nid_postfix(trapRegion.Address(), Page), "a read-write page was not trapped");
+    GuestWriteWatchReleaseReads_nid_postfix(trapRegion.Address(), Page);
+    Require(Protection(trapRegion.base) == PAGE_READWRITE, "a released trap kept its page");
+
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, static_cast<DWORD>(Block), nullptr);
+    Require(section != nullptr, "cannot create the write-watch section");
+    auto* mapped = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Block, Block));
+    Require(mapped != nullptr, "cannot reserve guest memory for write-watch mapping");
+    GuestArena::GuestArenaMap_nid_postfix(mapped, Block, section, 0, PAGE_READWRITE);
+    const auto mappedAddress = reinterpret_cast<std::uintptr_t>(mapped);
+    const auto collect = [&](bool clear) {
+        std::array<void*, Block / Page> pages{};
+        std::size_t count = pages.size();
+        Require(GuestArena::GuestArenaCollectWrites_nid_postfix(mappedAddress, Block, pages.data(), &count, clear), "cannot collect write-watched pages");
+        return count;
+    };
+    collect(true);
+    Require(Protection(mapped) == PAGE_READONLY, "clearing writes did not arm write-watch protection");
+    mapped[0] = 0x77;
+    Require(mapped[0] == 0x77, "a write-watched store after trap release did not stick");
+    Require(Protection(mapped) == PAGE_READWRITE, "a write-watched store after trap release did not open its page");
+    Require(resolved.load() == 0, "a write-watched store after trap release ran the read-trap resolver");
+    Require(collect(true) == 1, "a write-watched store after trap release was not recorded");
+    Require(Protection(mapped) == PAGE_READONLY, "re-arming write-watch protection failed");
+
+    Require(GuestWriteWatchTrapReads_nid_postfix(trapRegion.Address(), Page), "a read-write page was not trapped again");
+    mapped[Page] = 0x88;
+    Require(mapped[Page] == 0x88, "a write-watched store with an active read trap did not stick");
+    Require(resolved.load() == 0, "a write-watched store with an active read trap ran the read-trap resolver");
+    Require(collect(true) == 1, "a write-watched store with an active read trap was not recorded");
+    GuestWriteWatchReleaseReads_nid_postfix(trapRegion.Address(), Page);
+
+    GuestArena::GuestArenaReset_nid_postfix(mapped, Block);
+    GuestArena::GuestArenaRelease_nid_postfix(mapped, Block);
+    GuestArena::GuestArenaForgetSection_nid_postfix(section);
+    Require(CloseHandle(section) != 0, "cannot close the write-watch section");
+}
+
+void CheckConcurrentRelease() {
+    constexpr unsigned Rounds = 200;
+    Region region(Block);
+    for (unsigned round = 0; round < Rounds; ++round) {
+        std::memset(region.base, 0x11, Page);
+        Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), Page), "a read-write page was not trapped");
+        std::atomic<bool> start{false};
+        std::uint8_t seen = 0;
+        std::thread reader([&] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            seen = static_cast<volatile std::uint8_t*>(region.base)[0];
+        });
+        std::thread releaser([&] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            GuestWriteWatchReleaseReads_nid_postfix(region.Address(), Page);
+        });
+        start.store(true, std::memory_order_release);
+        reader.join();
+        releaser.join();
+        Require(Protection(region.base) == PAGE_READWRITE, "a concurrently released trap did not restore its page");
+        Require(seen == 0x11 || seen == Stored, "a concurrent read during trap release saw an unexpected byte");
+    }
+}
+
+void CheckGuardedRecovery() {
+    Region region(Block);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), Page), "a read-write page was not trapped");
+    std::array<std::uint8_t, 16> dst{};
+    Require(GuestArena::GuestArenaCopyGuarded_nid_no_patch(region.Address(), dst.data(), dst.size()), "a guarded read did not resolve a trapped page");
+    Require(resolved.load() == 1, "a guarded read did not run the resolver exactly once");
+    Require(dst[0] == Stored && dst[15] == Stored, "a guarded read did not copy the resolver's bytes");
+
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(1), Page), "a second read-write page was not trapped");
+    std::array<std::uint8_t, 16> src{};
+    src.fill(0x5a);
+    Require(GuestArena::GuestArenaStoreGuarded_nid_no_patch(region.Address(1), src.data(), src.size()), "a guarded write did not resolve a trapped page");
+    Require(resolved.load() == 2, "a guarded write did not run the resolver exactly once");
+    Require(region.base[Page] == 0x5a && region.base[Page + 15] == 0x5a, "a guarded write did not store its bytes after resolving the trap");
+
+    Region readOnly(Block, PAGE_READONLY);
+    Require(!GuestArena::GuestArenaStoreGuarded_nid_no_patch(readOnly.Address(), src.data(), src.size()), "a guarded write to a read-only page unexpectedly succeeded");
+    Region noAccess(Block, PAGE_NOACCESS);
+    Require(!GuestArena::GuestArenaCopyGuarded_nid_no_patch(noAccess.Address(), dst.data(), dst.size()), "a guarded read of a no-access page unexpectedly succeeded");
+    Require(!GuestArena::GuestArenaStoreGuarded_nid_no_patch(noAccess.Address(), src.data(), src.size()), "a guarded write to a no-access page unexpectedly succeeded");
+    Require(resolved.load() == 2, "guarded faults on untrapped pages ran the resolver");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, host, arenahost, unknown, reset, alias, trapped, generation, untrapped, holder, unmaplock, threads, store, onepage, bypassonly or releasewatch");
+        Require(argc == 2, "expected trap, release, host, arenahost, unknown, reset, alias, trapped, generation, untrapped, holder, unmaplock, threads, store, onepage, bypassonly, releasewatch, rearm, writewatchafterrelease, concurrentrelease or guardedrecovery");
         const std::string mode = argv[1];
         if (mode == "holder") {
             CheckHolder();
@@ -505,6 +592,9 @@ int main(int argc, char** argv) {
         else if (mode == "bypassonly") CheckBypassOnly();
         else if (mode == "releasewatch") CheckReleaseWatch();
         else if (mode == "rearm") CheckRearm();
+        else if (mode == "writewatchafterrelease") CheckWriteWatchAfterRelease();
+        else if (mode == "concurrentrelease") CheckConcurrentRelease();
+        else if (mode == "guardedrecovery") CheckGuardedRecovery();
         else throw std::runtime_error("unknown mode");
         return 0;
     } catch (const std::exception& error) {
