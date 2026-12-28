@@ -3604,7 +3604,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     if (state->imageViewMinLod && state->shaderResourceMinLod && std::getenv("APS5_NO_IMAGE_VIEW_MIN_LOD_PROBE") == nullptr) {
         const auto probeStart = std::chrono::steady_clock::now();
-        state->probingFloatControls = true;
+        state->startupProbe = true;
         ImageViewMinLodProbeResult probe;
         std::string failure;
         try {
@@ -3612,7 +3612,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         } catch (const std::exception& error) {
             failure = error.what();
         }
-        state->probingFloatControls = false;
+        state->startupProbe = false;
         Graphics::ClearCachedTextures(state->device);
         const bool conclusive = failure.empty() && probe.controlCompared != 0u && probe.controlMismatches == 0u;
         const bool shaderLane = conclusive && probe.mismatches != 0u;
@@ -4043,7 +4043,7 @@ VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecom
         else if (state->computePipelinesFailed.contains(key)) return PipelineAhead::Unavailable;
         else if (state->computePipelinesBuilding.contains(key) || state->computePipelinesQueued.contains(key)) ahead = PipelineAhead::Building;
         else state->computePipelinesQueued.insert(key);
-        if (demand == AheadDemand::Dispatch) firstUse = ComputeFirstUse(state->computeFirstUses, state->probingFloatControls, key, ahead == PipelineAhead::Built ? "hit" : ahead == PipelineAhead::Building ? "wait" : "create");
+        if (demand == AheadDemand::Dispatch) firstUse = ComputeFirstUse(state->computeFirstUses, state->startupProbe, key, ahead == PipelineAhead::Built ? "hit" : ahead == PipelineAhead::Building ? "wait" : "create");
     }
     TraceComputeFirstUse(key, firstUse);
     return ahead;
@@ -7859,7 +7859,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         }
     }
     if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline for %zu SPIR-V words (program 0x%llx)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress));
-    if (shader.preparedConstants != nullptr && programAddress != 0 && !state->probingFloatControls) {
+    if (shader.preparedConstants != nullptr && programAddress != 0 && !state->startupProbe) {
         static const std::size_t minimumWords = [] {
             const char* text = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS_WORDS");
             const auto words = PipelineVariantTrace::MinimumWords(text);
@@ -7881,7 +7881,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         if (buildingAhead) computePipelinesCreatedAhead.fetch_add(1, std::memory_order_relaxed);
     }
     Graphics::LogPipelineStatistics_nid_no_patch(context, objects->pipeline);
-    if (!state->probingFloatControls) TraceComputeCreate(ComputePipelineKey::Of(shader, pushStages != 0), ComputeBuilderName(origin), start, shader.spirv.size(), programAddress);
+    if (!state->startupProbe) TraceComputeCreate(ComputePipelineKey::Of(shader, pushStages != 0), ComputeBuilderName(origin), start, shader.spirv.size(), programAddress);
     if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline for %zu SPIR-V words in %.0f ms (%s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), ComputePipelineBuildDetails(programAddress, origin, DescribeSpirvShape(words)).c_str());
     return objects;
 }
@@ -7940,7 +7940,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
                 state->computePipelinesBuilding.emplace(pipelineKey, State::PendingComputeBuild{building.get_future().share(), buildingAhead, programAddress, shader.spirv.size(), std::chrono::steady_clock::now()});
                 create = true;
             }
-            firstUse = ComputeFirstUse(state->computeFirstUses, state->probingFloatControls, pipelineKey, resident != nullptr ? "hit" : create ? "create" : "wait");
+            firstUse = ComputeFirstUse(state->computeFirstUses, state->startupProbe, pipelineKey, resident != nullptr ? "hit" : create ? "create" : "wait");
         }
         TraceComputeFirstUse(pipelineKey, firstUse);
         if (resident != nullptr) return resident;
@@ -8025,7 +8025,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
             std::lock_guard pipelines(state->computePipelinesMutex);
             if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) {
                 objects = found->second;
-                firstUse = ComputeFirstUse(state->computeFirstUses, state->probingFloatControls, pipelineKey, "hit");
+                firstUse = ComputeFirstUse(state->computeFirstUses, state->startupProbe, pipelineKey, "hit");
             }
         }
         TraceComputeFirstUse(pipelineKey, firstUse);
