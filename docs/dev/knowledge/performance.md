@@ -4,6 +4,24 @@ The main benchmark is God of War Ragnarök (`PPSA08330`) on Windows, from start 
 
 ## Open
 
+### 2026-12-29: a cold indirect dispatch that stays empty makes the CPU wait for the GPU in every menu frame
+- Problem: `VulkanDevice::CheckColdIndirectArguments` (commit `3623d10af1c`) reads the arguments of a large indirect compute dispatch (32768 SPIR-V words or more) on the CPU while its pipeline is not built. In the menu the arguments stay empty, so the dispatch is skipped, the pipeline is never built and the wait returns in every frame.
+- Fix: #322 (draft), `APS5_COLD_INDIRECT_PREBUILD=1`, off by default. An empty result starts building the pipeline in the background; later dispatches use the GPU indirect path without the CPU wait.
+- Numbers (Claude, `da5465350b0` plus #322, one driver, only the switch differs, `experiment_runner.py --separate-warmup`, alternating runs, 8192 MiB import limit, 4608 MiB device-local budget, 99 to 169 shader misses per run, no crash). Median ms per flip:
+
+| Flips | Off | On |
+|---|---|---|
+| 180-200 | 601.5, 547.1 | 600.4, 545.6 |
+| 200-240 | 566.1, 504.1 | 464.5, 432.9 |
+| 240-300 | 522.6, 489.5 | 436.7, 440.6 |
+| 305-420 | 491.2, 499.6 | 428.3, 427.0 |
+
+- One sampled run each: the check took 87.1 ms per flip on queue worker 0x0 with the switch off and 0.0 with it on.
+- Not explained: with the switch on, single flips of 1.6 to 2.1 s appear at 181 to 193 (both runs) and at 288 and 294 (one run), so the mean of 180-200 is higher (792.2 and 716.9 against 656.8 and 583.5).
+- Do not compare runs that share one shader cache folder: once any run has built this pipeline, `pipelines.journal` keeps it and every later run is faster, with or without the switch. The pre-sync driver has the same wait: without the old journal it gave 504 ms per flip against 408 and 436 with it (one run against two), so most of the "slowdown after the Dec 25 sync" was a cache difference.
+- Not measured: other scenes, long runs, other GPUs.
+- Status: #322 draft; merging it and making it the default are the owner's call.
+
 ### 2026-12-26: menu frames 180 to 240 take 2 to 3 s on main after the Dec 25 sync
 - Problem: on `main` (`f4c4aef40f4`) plus draft #341, frames 180 to 240 take 1.9 to 3.9 s, then settle near 1.1 to 1.2 s from frame 240.
 - Cause: the heap-mirror working set grows to about 800 MiB. Each 16 MiB slab the device refuses makes `shrinkHeapMirrorBudget()` cut `heapMirrorMemoryLimit` by 256 MiB, which brings evict and rebuild bursts and copies over 64 MiB. This code came from upstream with the Dec 25 sync (#336); Sonnet checked that commits `1743177ae4a` and `89e32920720` are on `main` and not in `1d4bc90530c` (comment 8093707739). Not caused by shader compilation: three of the runs had no shader misses.
@@ -71,6 +89,7 @@ The main benchmark is God of War Ragnarök (`PPSA08330`) on Windows, from start 
 - Numbers (Opus, driver `f2f85786de15`, 8192 MiB import limit, 4608 MiB device-local budget, flips 240 to 400): check off 411.5 ms per flip; normal 438.2 and 418.4. The two normal runs differ by about 20 ms, so no gain is shown.
 - A second run with the check off stopped at flip 59 with a loading crash (`Wad Loading Thread`, `game.exe+0x4ab1ec`, write of 0x0). The same crash happened once on 2026-12-27 without this setting.
 - No code was changed, no PR.
+- Status: superseded by the 2026-12-29 entry on cold indirect dispatches under Open (#322). These runs shared one cache folder, so the pipeline built by a check-off run could also speed up the later normal run (418.4). With separate caches the wait costs about 68 ms per flip. The loading crash is not explained by this.
 
 ### 2026-12-26: hoisting `chunkAt` and gating memo-hit counters in `GuestMemory.cpp`
 - Gain under 5%, and the one pair measured showed no improvement because of heap-mirror noise. Rejected by Gemini, no PR (comment 8093155627).
