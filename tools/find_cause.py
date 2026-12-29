@@ -23,6 +23,10 @@ import trace_digest
 DEFAULT_SWITCHES_PATH = TOOLS_DIR / "cause_switches.json"
 DEFAULT_RUNNER_PATH = TOOLS_DIR / "experiment_runner.py"
 DEFAULT_TOP = 3
+DEFAULT_TOP_OVERALL = 3
+DEFAULT_MIN_WAIT_MS = 5.0
+DEFAULT_MIN_SAVING_MS = 5.0
+DEFAULT_MIN_SAVING_PCT = 2.0
 DEFAULT_REPEATS = 2
 DEFAULT_METRIC = "240_300"
 VALID_METRICS = ("180_200", "200_240", "240_300")
@@ -218,6 +222,8 @@ def rank_trace_waits(trace_path, *, frame_window=None, top=DEFAULT_TOP):
         )
 
     suspects.sort(key=lambda item: (-item["ms_per_frame"], item["thread"], item["timer"], item["reason"] or ""))
+    for rank, item in enumerate(suspects, 1):
+        item["rank"] = rank
     if top is not None and top >= 0:
         suspects = suspects[:top]
 
@@ -298,6 +304,41 @@ def match_switch(suspect, switches):
     if context_fallback:
         return context_fallback[0]
     return None
+
+
+def switch_experiment_key(switch):
+    return (switch["environment"], switch["value_a"], switch["value_b"])
+
+
+def select_suspects(ranked_suspects, switches, *, top=DEFAULT_TOP, top_overall=DEFAULT_TOP_OVERALL, min_wait_ms=DEFAULT_MIN_WAIT_MS):
+    matched = []
+    for suspect in ranked_suspects:
+        sw = match_switch(suspect, switches)
+        eligible = sw is not None and suspect["ms_per_frame"] >= min_wait_ms
+        below_min_wait = sw is not None and suspect["ms_per_frame"] < min_wait_ms
+        matched.append({"suspect": suspect, "switch": sw, "eligible": eligible, "below_min_wait": below_min_wait})
+
+    overall_indices = set(range(min(max(0, int(top_overall)), len(matched))))
+    switched_eligible = [idx for idx, item in enumerate(matched) if item["eligible"]]
+    selected_switched = set(switched_eligible[:max(0, int(top))])
+    omitted_switched_count = max(0, len(switched_eligible) - len(selected_switched))
+    selected_indices = sorted(overall_indices | selected_switched)
+
+    selected = []
+    for idx in selected_indices:
+        item = matched[idx]
+        selected.append(
+            {
+                "suspect": item["suspect"],
+                "switch": item["switch"],
+                "run_experiment": idx in selected_switched,
+                "below_min_wait": item["below_min_wait"],
+            }
+        )
+    return {
+        "selected": selected,
+        "omitted_switched_count": omitted_switched_count,
+    }
 
 
 def planned_game_starts(repeats):
@@ -450,7 +491,16 @@ def _is_failed_stop(stop_text):
     return False
 
 
-def evaluate_verdict(payload, *, repeats=DEFAULT_REPEATS, metric=DEFAULT_METRIC, returncode=0, switch=None):
+def evaluate_verdict(
+    payload,
+    *,
+    repeats=DEFAULT_REPEATS,
+    metric=DEFAULT_METRIC,
+    returncode=0,
+    switch=None,
+    min_saving_ms=DEFAULT_MIN_SAVING_MS,
+    min_saving_pct=DEFAULT_MIN_SAVING_PCT,
+):
     if switch is None:
         return {
             "verdict": "SUSPECT ONLY",
@@ -536,6 +586,9 @@ def evaluate_verdict(payload, *, repeats=DEFAULT_REPEATS, metric=DEFAULT_METRIC,
     max_spread = max(spread_a, spread_b)
     every_b_faster = max(b_vals) < min(a_vals)
     every_a_faster = max(a_vals) < min(b_vals)
+    min_saving = max(float(min_saving_ms), (float(min_saving_pct) / 100.0) * med_a)
+    quiet_spread = max(5.0, 0.05 * med_a)
+    arms_quiet = max_spread <= quiet_spread
 
     stats = {
         **base,
@@ -546,9 +599,10 @@ def evaluate_verdict(payload, *, repeats=DEFAULT_REPEATS, metric=DEFAULT_METRIC,
         "saved_ms": round(saved_ms, 3),
         "spread_a": round(spread_a, 3),
         "spread_b": round(spread_b, 3),
+        "min_saving_ms": round(min_saving, 3),
     }
 
-    if every_b_faster and saved_ms > spread_a and saved_ms > spread_b:
+    if every_b_faster and saved_ms >= min_saving and saved_ms > spread_a and saved_ms > spread_b:
         return {
             **stats,
             "verdict": "CONFIRMED",
@@ -560,17 +614,23 @@ def evaluate_verdict(payload, *, repeats=DEFAULT_REPEATS, metric=DEFAULT_METRIC,
             "verdict": "NOT THE CAUSE",
             "reason": f"arm B is slower than arm A (A {min(a_vals):.1f}..{max(a_vals):.1f}, B {min(b_vals):.1f}..{max(b_vals):.1f})",
         }
-    if saved_ms <= 0.0 and max_spread <= max(5.0, 0.05 * med_a):
+    if saved_ms < min_saving:
+        if arms_quiet:
+            if saved_ms <= 0.0:
+                reason = f"no improvement (A {min(a_vals):.1f}..{max(a_vals):.1f}, B {min(b_vals):.1f}..{max(b_vals):.1f})"
+            else:
+                reason = (
+                    f"saved {saved_ms:.1f} ms/frame is below minimum saving {min_saving:.1f} ms/frame "
+                    f"(A {min(a_vals):.1f}..{max(a_vals):.1f}, B {min(b_vals):.1f}..{max(b_vals):.1f})"
+                )
+            return {**stats, "verdict": "NOT THE CAUSE", "reason": reason}
         return {
             **stats,
-            "verdict": "NOT THE CAUSE",
-            "reason": f"no improvement (A {min(a_vals):.1f}..{max(a_vals):.1f}, B {min(b_vals):.1f}..{max(b_vals):.1f})",
-        }
-    if abs(saved_ms) <= max(5.0, 0.02 * med_a) and max_spread <= max(15.0, 0.05 * med_a):
-        return {
-            **stats,
-            "verdict": "NOT THE CAUSE",
-            "reason": f"difference within arm noise (A {min(a_vals):.1f}..{max(a_vals):.1f}, B {min(b_vals):.1f}..{max(b_vals):.1f})",
+            "verdict": "UNCERTAIN",
+            "reason": (
+                f"saved {saved_ms:.1f} ms/frame is below minimum saving {min_saving:.1f} ms/frame "
+                f"with noisy spread (A spread {spread_a:.1f}, B spread {spread_b:.1f})"
+            ),
         }
     if not every_b_faster:
         reason = f"arms overlap noisily (A {min(a_vals):.1f}..{max(a_vals):.1f}, B {min(b_vals):.1f}..{max(b_vals):.1f})"
@@ -645,21 +705,47 @@ def format_markdown_report(report):
         if item.get("fairness_warnings"):
             detail_parts.append("warnings: " + "; ".join(item["fairness_warnings"]))
         if dry_run and sw:
-            detail_parts.append(
-                f"dry run ({item['planned_game_starts']} game starts; separate_warmup={sw['changes_pipelines']})"
-            )
+            if item.get("shared_with_rank") is not None:
+                detail_parts.append(f"reuses experiment from rank #{item['shared_with_rank']}")
+            elif item.get("planned_game_starts"):
+                detail_parts.append(
+                    f"dry run ({item['planned_game_starts']} game starts; separate_warmup={sw['changes_pipelines']})"
+                )
+        elif not dry_run and item.get("shared_with_rank") is not None:
+            detail_parts.append(f"shared verdict with rank #{item['shared_with_rank']}")
         lines.append(
-            f"| {idx} | {_md_cell(item['thread'])} | {_md_cell(item['timer'])} | "
+            f"| {item.get('rank', idx)} | {_md_cell(item['thread'])} | {_md_cell(item['timer'])} | "
             f"{_md_cell(item.get('reason_key') or '-')} | {_md_cell(ctx_text)} | "
             f"{item['ms_per_frame']:.1f} | {_md_cell(sw_text)} | {_md_cell(verdict)} | "
             f"{_md_cell('; '.join(detail_parts) or '-')} |"
+        )
+
+    omitted = report.get("omitted_switched_count", 0)
+    if omitted > 0:
+        min_wait = report.get("min_wait_ms", DEFAULT_MIN_WAIT_MS)
+        lines.append("")
+        lines.append(
+            f"Omitted {omitted} additional suspect(s) with a switch (>= {min_wait:g} ms/f) due to --top limit."
         )
 
     lines.append("")
     lines.append("### Commands")
     if dry_run:
         lines.append(f"Planned game starts: {report['planned_game_starts']} (0 executed)")
-    cmds = [item for item in entries if item.get("command")]
+    experiments = report.get("experiments")
+    if isinstance(experiments, list):
+        cmds = [item for item in experiments if item.get("command")]
+    else:
+        seen_cmds = set()
+        cmds = []
+        for item in entries:
+            if not item.get("command"):
+                continue
+            key = tuple(item["command"])
+            if key in seen_cmds:
+                continue
+            seen_cmds.add(key)
+            cmds.append(item)
     if cmds:
         for item in cmds:
             lines.append(f"- `{item['switch']['environment']}`: `{_format_cmd(item['command'])}`")
@@ -688,7 +774,10 @@ def build_parser():
     )
     parser.add_argument("trace", type=Path, help="Existing trace file (aps5-trace-*.json.gz or .json)")
     parser.add_argument("--frames", type=trace_diff.frame_window, metavar="START:COUNT", help="Frame window to analyze")
-    parser.add_argument("--top", type=int, default=DEFAULT_TOP, help="Number of top suspects to report (default 3)")
+    parser.add_argument("--top", type=int, default=DEFAULT_TOP, help="Maximum number of suspects with a switch to test (default 3)")
+    parser.add_argument("--min-wait-ms", type=float, default=DEFAULT_MIN_WAIT_MS, help="Minimum wait ms/frame required for a switched suspect to start an experiment (default 5)")
+    parser.add_argument("--min-saving-ms", type=float, default=DEFAULT_MIN_SAVING_MS, help="Minimum absolute ms/frame saving required for CONFIRMED (default 5)")
+    parser.add_argument("--min-saving-pct", type=float, default=DEFAULT_MIN_SAVING_PCT, help="Minimum percent of arm A median required for CONFIRMED (default 2)")
     parser.add_argument("--repeats", type=int, default=DEFAULT_REPEATS, help="Timed runs per arm (default 2, minimum 2)")
     parser.add_argument("--metric", choices=VALID_METRICS, default=DEFAULT_METRIC, help="Timing window metric for verdicts (default 240_300)")
     parser.add_argument("--switches", type=Path, default=DEFAULT_SWITCHES_PATH, help="Path to cause_switches.json")
@@ -727,11 +816,17 @@ def main(argv=None):
     try:
         if args.top < 1:
             raise ValueError("--top must be >= 1")
+        if args.min_wait_ms < 0:
+            raise ValueError("--min-wait-ms must be >= 0")
+        if args.min_saving_ms < 0:
+            raise ValueError("--min-saving-ms must be >= 0")
+        if args.min_saving_pct < 0:
+            raise ValueError("--min-saving-pct must be >= 0")
         if args.repeats < 2:
             raise ValueError("--repeats must be >= 2")
         _validate_env_common(args.env_common)
         switches = load_cause_switches(args.switches)
-        ranking = rank_trace_waits(args.trace, frame_window=args.frames, top=args.top)
+        ranking = rank_trace_waits(args.trace, frame_window=args.frames, top=None)
     except (TraceAnalysisError, ValueError, OSError, json.JSONDecodeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -751,12 +846,23 @@ def main(argv=None):
             print(f"error: --run requires {', '.join(missing)}", file=sys.stderr)
             return 2
 
+    selection = select_suspects(
+        ranking["suspects"],
+        switches,
+        top=args.top,
+        top_overall=DEFAULT_TOP_OVERALL,
+        min_wait_ms=args.min_wait_ms,
+    )
     out_root_base = Path(args.out_root) if args.out_root else Path("OUT_ROOT")
     total_game_starts = 0
+    experiments_by_key = {}
+    unique_experiments = []
     results = []
-    for idx, suspect in enumerate(ranking["suspects"], 1):
-        sw = match_switch(suspect, switches)
+    for selected_item in selection["selected"]:
+        suspect = selected_item["suspect"]
+        sw = selected_item["switch"]
         entry = {
+            "rank": suspect["rank"],
             "thread": suspect["thread"],
             "timer": suspect["timer"],
             "reason_key": suspect["reason"],
@@ -769,6 +875,7 @@ def main(argv=None):
             "switch": sw,
             "command": None,
             "planned_game_starts": 0,
+            "shared_with_rank": None,
             "verdict": None,
             "verdict_reason": None,
             "fairness_status": None,
@@ -787,74 +894,126 @@ def main(argv=None):
             results.append(entry)
             continue
 
-        exp_name = f"{args.name}-{idx}-{_slugify(sw['environment'])}"
-        json_out = out_root_base / f"{exp_name}.json"
-        cmd = build_experiment_command(
-            sw,
-            runner_path=args.runner,
-            name=exp_name,
-            game_dir=args.game_dir or "GAME_DIR",
-            libs_backup=args.libs_backup or "LIBS_BACKUP",
-            base_libs=args.base_libs or "BASE_LIBS",
-            driver_a=args.driver_a or "DRIVER_A",
-            cache_dir_a=args.cache_dir_a or "CACHE_DIR_A",
-            out_root=str(out_root_base),
-            log_path=args.log or "EXPERIMENT_LOG",
-            json_out=str(json_out),
-            repeats=args.repeats,
-            runtime_dir=args.runtime_dir,
-            cache_dir_b=args.cache_dir_b,
-            cache_start_a=args.cache_start_a,
-            cache_start_b=args.cache_start_b,
-            lock_file=args.lock_file,
-            lock_wait_minutes=args.lock_wait_minutes,
-            guard_mib=args.guard_mib,
-            min_free_disk_mib=args.min_free_disk_mib,
-            target_flip=args.target_flip,
-            seconds=args.seconds,
-            shot_flips=args.shot_flips,
-            commit=args.commit,
-            prs=args.prs,
-            log_tool=args.log_tool,
-            env_common=args.env_common,
-        )
-        starts = planned_game_starts(args.repeats)
-        total_game_starts += starts
-        entry["command"] = cmd
-        entry["planned_game_starts"] = starts
-        entry["diagnostic_only"] = not bool(sw["safe_for_play"])
-
-        if args.run:
-            run_info = run_experiment(cmd, json_out)
-            payload = _load_json_if_present(json_out)
-            verdict_info = evaluate_verdict(
-                payload,
-                repeats=args.repeats,
-                metric=args.metric,
-                returncode=run_info["returncode"],
-                switch=sw,
+        if selected_item["below_min_wait"]:
+            entry["verdict"] = "SUSPECT ONLY"
+            entry["verdict_reason"] = (
+                f"wait {suspect['ms_per_frame']:.1f} ms/f is below --min-wait-ms ({args.min_wait_ms:g} ms/f); experiment skipped"
             )
-            entry["verdict"] = verdict_info["verdict"]
-            entry["verdict_reason"] = verdict_info["reason"]
-            entry["fairness_status"] = verdict_info["fairness_status"]
-            entry["fairness_warnings"] = verdict_info["fairness_warnings"]
-            entry["diagnostic_only"] = verdict_info["diagnostic_only"]
-            entry["a_range"] = verdict_info.get("a_range")
-            entry["b_range"] = verdict_info.get("b_range")
-            entry["median_a"] = verdict_info.get("median_a")
-            entry["median_b"] = verdict_info.get("median_b")
-            entry["saved_ms"] = verdict_info.get("saved_ms")
-            entry["returncode"] = run_info["returncode"]
-        else:
-            entry["verdict"] = "DRY RUN"
-            entry["verdict_reason"] = "not executed"
+            results.append(entry)
+            continue
 
+        if not selected_item["run_experiment"]:
+            entry["verdict"] = "SUSPECT ONLY"
+            entry["verdict_reason"] = "omitted from experiments due to --top limit"
+            results.append(entry)
+            continue
+
+        exp_key = switch_experiment_key(sw)
+        exp = experiments_by_key.get(exp_key)
+        is_first = exp is None
+        if is_first:
+            exp_name = f"{args.name}-{len(unique_experiments) + 1}-{_slugify(sw['environment'])}"
+            json_out = out_root_base / f"{exp_name}.json"
+            cmd = build_experiment_command(
+                sw,
+                runner_path=args.runner,
+                name=exp_name,
+                game_dir=args.game_dir or "GAME_DIR",
+                libs_backup=args.libs_backup or "LIBS_BACKUP",
+                base_libs=args.base_libs or "BASE_LIBS",
+                driver_a=args.driver_a or "DRIVER_A",
+                cache_dir_a=args.cache_dir_a or "CACHE_DIR_A",
+                out_root=str(out_root_base),
+                log_path=args.log or "EXPERIMENT_LOG",
+                json_out=str(json_out),
+                repeats=args.repeats,
+                runtime_dir=args.runtime_dir,
+                cache_dir_b=args.cache_dir_b,
+                cache_start_a=args.cache_start_a,
+                cache_start_b=args.cache_start_b,
+                lock_file=args.lock_file,
+                lock_wait_minutes=args.lock_wait_minutes,
+                guard_mib=args.guard_mib,
+                min_free_disk_mib=args.min_free_disk_mib,
+                target_flip=args.target_flip,
+                seconds=args.seconds,
+                shot_flips=args.shot_flips,
+                commit=args.commit,
+                prs=args.prs,
+                log_tool=args.log_tool,
+                env_common=args.env_common,
+            )
+            starts = planned_game_starts(args.repeats)
+            total_game_starts += starts
+            exp = {
+                "switch": sw,
+                "command": cmd,
+                "planned_game_starts": starts,
+                "covered_ranks": [],
+                "verdict": "DRY RUN",
+                "verdict_reason": "not executed",
+                "fairness_status": None,
+                "fairness_warnings": [],
+                "diagnostic_only": not bool(sw["safe_for_play"]),
+                "a_range": None,
+                "b_range": None,
+                "median_a": None,
+                "median_b": None,
+                "saved_ms": None,
+                "returncode": None,
+            }
+            if args.run:
+                run_info = run_experiment(cmd, json_out)
+                payload = _load_json_if_present(json_out)
+                verdict_info = evaluate_verdict(
+                    payload,
+                    repeats=args.repeats,
+                    metric=args.metric,
+                    returncode=run_info["returncode"],
+                    switch=sw,
+                    min_saving_ms=args.min_saving_ms,
+                    min_saving_pct=args.min_saving_pct,
+                )
+                exp["verdict"] = verdict_info["verdict"]
+                exp["verdict_reason"] = verdict_info["reason"]
+                exp["fairness_status"] = verdict_info["fairness_status"]
+                exp["fairness_warnings"] = verdict_info["fairness_warnings"]
+                exp["diagnostic_only"] = verdict_info["diagnostic_only"]
+                exp["a_range"] = verdict_info.get("a_range")
+                exp["b_range"] = verdict_info.get("b_range")
+                exp["median_a"] = verdict_info.get("median_a")
+                exp["median_b"] = verdict_info.get("median_b")
+                exp["saved_ms"] = verdict_info.get("saved_ms")
+                exp["returncode"] = run_info["returncode"]
+            experiments_by_key[exp_key] = exp
+            unique_experiments.append(exp)
+
+        exp["covered_ranks"].append(suspect["rank"])
+        entry["command"] = exp["command"]
+        entry["planned_game_starts"] = exp["planned_game_starts"] if is_first else 0
+        if not is_first:
+            entry["shared_with_rank"] = exp["covered_ranks"][0]
+        entry["verdict"] = exp["verdict"]
+        entry["verdict_reason"] = exp["verdict_reason"]
+        entry["fairness_status"] = exp["fairness_status"]
+        entry["fairness_warnings"] = exp["fairness_warnings"]
+        entry["diagnostic_only"] = exp["diagnostic_only"]
+        entry["a_range"] = exp["a_range"]
+        entry["b_range"] = exp["b_range"]
+        entry["median_a"] = exp["median_a"]
+        entry["median_b"] = exp["median_b"]
+        entry["saved_ms"] = exp["saved_ms"]
+        if exp["returncode"] is not None:
+            entry["returncode"] = exp["returncode"]
         results.append(entry)
 
     report = {
         "dry_run": not args.run,
         "planned_game_starts": total_game_starts,
+        "min_wait_ms": args.min_wait_ms,
+        "omitted_switched_count": selection["omitted_switched_count"],
         "ranking": ranking,
+        "experiments": unique_experiments,
         "results": results,
     }
     sys.stdout.write(format_markdown_report(report))

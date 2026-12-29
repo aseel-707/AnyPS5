@@ -473,6 +473,188 @@ class FindCauseTests(unittest.TestCase):
         for source_file in find_cause.TIMER_SOURCE_FILES.values():
             self.assertTrue((REPO_ROOT / source_file).is_file(), f"missing timer source file: {source_file}")
 
+    def test_switched_suspect_below_top3_is_included_with_true_rank_and_min_wait_and_omitted_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trace_path = root / "aps5-trace-rank4.json.gz"
+            json_out = root / "rank4.json"
+            write_trace_gz(
+                trace_path,
+                [
+                    {"name": "thread_name", "ph": "M", "tid": 1, "ts": 0, "args": {"name": "t-label"}},
+                    {"name": "thread_name", "ph": "M", "tid": 2, "ts": 0, "args": {"name": "t-mutex"}},
+                    {"name": "thread_name", "ph": "M", "tid": 3, "ts": 0, "args": {"name": "t-bindless"}},
+                    {"name": "thread_name", "ph": "M", "tid": 4, "ts": 0, "args": {"name": "t-indirect"}},
+                    {"name": "thread_name", "ph": "M", "tid": 5, "ts": 0, "args": {"name": "t-tiny"}},
+                    {"name": "present", "ph": "i", "tid": 1, "ts": 0.0, "args": {"present": 1}},
+                    {"name": "Driver.MemoryWait.blocked.label", "ph": "X", "tid": 1, "ts": 1000.0, "dur": 400000.0},
+                    {"name": "GpuMutex.wait.hook", "ph": "X", "tid": 2, "ts": 1000.0, "dur": 200000.0},
+                    {"name": "Vulkan.BindlessPresentWait", "ph": "X", "tid": 3, "ts": 1000.0, "dur": 150000.0},
+                    {"name": "Vulkan.CheckColdIndirectArguments", "ph": "X", "tid": 4, "ts": 1000.0, "dur": 95000.0},
+                    {"name": "Recorder.SyncThrough.wait.indirect-args", "ph": "X", "tid": 4, "ts": 2000.0, "dur": 90000.0},
+                    {"name": "Recorder.SyncThrough.wait.capture", "ph": "X", "tid": 5, "ts": 1000.0, "dur": 3000.0},
+                    {"name": "present window end", "ph": "i", "tid": 1, "ts": 600000.0},
+                ],
+            )
+            stdout = io.StringIO()
+            with mock.patch.object(find_cause.subprocess, "run") as mock_subproc, redirect_stdout(stdout):
+                rc = find_cause.main([str(trace_path), "--json-out", str(json_out)])
+            self.assertEqual(rc, 0)
+            mock_subproc.assert_not_called()
+            saved = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual([row["rank"] for row in saved["results"]], [1, 2, 3, 4])
+            self.assertEqual([row["verdict"] for row in saved["results"][:3]], ["SUSPECT ONLY", "SUSPECT ONLY", "SUSPECT ONLY"])
+            self.assertEqual(saved["results"][3]["switch"]["environment"], "APS5_COLD_INDIRECT_CHECK_WORDS")
+            self.assertAlmostEqual(saved["results"][3]["ms_per_frame"], 90.0, places=1)
+            self.assertEqual(saved["planned_game_starts"], 6)
+            self.assertEqual(saved["omitted_switched_count"], 0)
+            self.assertIn("| 4 | t-indirect | Recorder.SyncThrough.wait | indirect-args |", stdout.getvalue())
+            self.assertIn("Planned game starts: 6 (0 executed)", stdout.getvalue())
+
+            omitted_trace = root / "aps5-trace-omitted.json.gz"
+            omitted_json = root / "omitted.json"
+            write_trace_gz(
+                omitted_trace,
+                [
+                    {"name": "thread_name", "ph": "M", "tid": 1, "ts": 0, "args": {"name": "t-label"}},
+                    {"name": "thread_name", "ph": "M", "tid": 2, "ts": 0, "args": {"name": "t-mutex"}},
+                    {"name": "thread_name", "ph": "M", "tid": 3, "ts": 0, "args": {"name": "t-bindless"}},
+                    {"name": "thread_name", "ph": "M", "tid": 4, "ts": 0, "args": {"name": "t-indirect"}},
+                    {"name": "thread_name", "ph": "M", "tid": 5, "ts": 0, "args": {"name": "t-capture"}},
+                    {"name": "present", "ph": "i", "tid": 1, "ts": 0.0, "args": {"present": 1}},
+                    {"name": "Driver.MemoryWait.blocked.label", "ph": "X", "tid": 1, "ts": 1000.0, "dur": 400000.0},
+                    {"name": "GpuMutex.wait.hook", "ph": "X", "tid": 2, "ts": 1000.0, "dur": 200000.0},
+                    {"name": "Vulkan.BindlessPresentWait", "ph": "X", "tid": 3, "ts": 1000.0, "dur": 150000.0},
+                    {"name": "Vulkan.CheckColdIndirectArguments", "ph": "X", "tid": 4, "ts": 1000.0, "dur": 95000.0},
+                    {"name": "Recorder.SyncThrough.wait.indirect-args", "ph": "X", "tid": 4, "ts": 2000.0, "dur": 90000.0},
+                    {"name": "Recorder.SyncThrough.wait.capture", "ph": "X", "tid": 5, "ts": 1000.0, "dur": 20000.0},
+                    {"name": "present window end", "ph": "i", "tid": 1, "ts": 600000.0},
+                ],
+            )
+            stdout_omitted = io.StringIO()
+            with redirect_stdout(stdout_omitted):
+                rc_omitted = find_cause.main([str(omitted_trace), "--top", "1", "--json-out", str(omitted_json)])
+            self.assertEqual(rc_omitted, 0)
+            saved_omitted = json.loads(omitted_json.read_text(encoding="utf-8"))
+            self.assertEqual(saved_omitted["omitted_switched_count"], 1)
+            self.assertIn("Omitted 1 additional suspect(s) with a switch", stdout_omitted.getvalue())
+
+    def test_duplicate_switch_on_two_threads_runs_once_and_reuses_verdict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trace_path = root / "aps5-trace-dup.json.gz"
+            dry_json = root / "dry.json"
+            write_trace_gz(
+                trace_path,
+                [
+                    {"name": "thread_name", "ph": "M", "tid": 1, "ts": 0, "args": {"name": "queue worker 0x0"}},
+                    {"name": "thread_name", "ph": "M", "tid": 2, "ts": 0, "args": {"name": "queue worker 0x1"}},
+                    {"name": "present", "ph": "i", "tid": 1, "ts": 0.0, "args": {"present": 1}},
+                    {"name": "Vulkan.CheckColdIndirectArguments", "ph": "X", "tid": 1, "ts": 1000.0, "dur": 95000.0},
+                    {"name": "Recorder.SyncThrough.wait.indirect-args", "ph": "X", "tid": 1, "ts": 2000.0, "dur": 90000.0},
+                    {"name": "Vulkan.CheckColdIndirectArguments", "ph": "X", "tid": 2, "ts": 1000.0, "dur": 65000.0},
+                    {"name": "Recorder.SyncThrough.wait.indirect-args", "ph": "X", "tid": 2, "ts": 2000.0, "dur": 60000.0},
+                    {"name": "present window end", "ph": "i", "tid": 1, "ts": 300000.0},
+                ],
+            )
+            stdout_dry = io.StringIO()
+            with redirect_stdout(stdout_dry):
+                rc_dry = find_cause.main([str(trace_path), "--repeats", "2", "--json-out", str(dry_json)])
+            self.assertEqual(rc_dry, 0)
+            dry_payload = json.loads(dry_json.read_text(encoding="utf-8"))
+            self.assertEqual(dry_payload["planned_game_starts"], 6)
+            self.assertEqual(len(dry_payload["experiments"]), 1)
+            self.assertEqual(len(dry_payload["results"]), 2)
+            self.assertIn("Planned game starts: 6 (0 executed)", stdout_dry.getvalue())
+            self.assertEqual(stdout_dry.getvalue().count("- `APS5_COLD_INDIRECT_CHECK_WORDS`:"), 1)
+
+            count_file = root / "invocations.txt"
+            fake_runner = root / "fake_runner.py"
+            fake_payload = make_experiment_payload([522.0, 543.0], [460.0, 429.0])
+            fake_runner.write_text(
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"counter = Path({json.dumps(str(count_file))})\n"
+                "with counter.open('a', encoding='utf-8') as h:\n"
+                "    h.write('run\\n')\n"
+                "idx = sys.argv.index('--json-out')\n"
+                "out = Path(sys.argv[idx + 1])\n"
+                "out.parent.mkdir(parents=True, exist_ok=True)\n"
+                f"out.write_text({json.dumps(json.dumps(fake_payload))}, encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            run_json = root / "run.json"
+            stdout_run = io.StringIO()
+            with redirect_stdout(stdout_run):
+                rc_run = find_cause.main(
+                    [
+                        str(trace_path),
+                        "--run",
+                        "--runner",
+                        str(fake_runner),
+                        "--game-dir",
+                        str(root / "game"),
+                        "--libs-backup",
+                        str(root / "backup"),
+                        "--base-libs",
+                        str(root / "base"),
+                        "--driver-a",
+                        str(root / "driver.prx"),
+                        "--cache-dir-a",
+                        str(root / "cache-a"),
+                        "--out-root",
+                        str(root / "out"),
+                        "--log",
+                        str(root / "exp.jsonl"),
+                        "--json-out",
+                        str(run_json),
+                    ]
+                )
+            self.assertEqual(rc_run, 0)
+            self.assertEqual(len(count_file.read_text(encoding="utf-8").splitlines()), 1)
+            run_payload = json.loads(run_json.read_text(encoding="utf-8"))
+            self.assertEqual([row["verdict"] for row in run_payload["results"]], ["CONFIRMED", "CONFIRMED"])
+            self.assertEqual([row["saved_ms"] for row in run_payload["results"]], [88.0, 88.0])
+            self.assertEqual(run_payload["results"][1]["shared_with_rank"], 1)
+
+    def test_minimum_saving_threshold_rejects_tiny_diff_and_keeps_known_answer_confirmed(self):
+        sw = find_cause.load_cause_switches()[0]
+
+        small_quiet = find_cause.evaluate_verdict(
+            make_experiment_payload([504.0, 506.0], [500.0, 501.0]),
+            repeats=2,
+            switch=sw,
+        )
+        self.assertNotEqual(small_quiet["verdict"], "CONFIRMED")
+        self.assertEqual(small_quiet["verdict"], "NOT THE CAUSE")
+        self.assertAlmostEqual(small_quiet["saved_ms"], 4.5, places=1)
+        self.assertAlmostEqual(small_quiet["min_saving_ms"], 10.1, places=1)
+
+        small_noisy = find_cause.evaluate_verdict(
+            make_experiment_payload([480.0, 530.0], [475.0, 526.0]),
+            repeats=2,
+            switch=sw,
+        )
+        self.assertNotEqual(small_noisy["verdict"], "CONFIRMED")
+        self.assertEqual(small_noisy["verdict"], "UNCERTAIN")
+
+        known_good = find_cause.evaluate_verdict(
+            make_experiment_payload([522.0, 543.0], [460.0, 429.0]),
+            repeats=2,
+            switch=sw,
+        )
+        self.assertEqual(known_good["verdict"], "CONFIRMED")
+        self.assertAlmostEqual(known_good["saved_ms"], 88.0, places=1)
+
+        relaxed = find_cause.evaluate_verdict(
+            make_experiment_payload([504.0, 506.0], [500.0, 501.0]),
+            repeats=2,
+            switch=sw,
+            min_saving_ms=2.0,
+            min_saving_pct=0.5,
+        )
+        self.assertEqual(relaxed["verdict"], "CONFIRMED")
+
 
 if __name__ == "__main__":
     unittest.main()
