@@ -338,6 +338,12 @@ public:
         else append({scope, stage, begin, length, TraceBatchTag});
     }
 
+    void AddBatch(const char* scope, const char* stage, Clock::time_point begin, Clock::time_point end, std::uint64_t batch) {
+        const auto length = end - begin;
+        account(scope, stage, length, 1, 0);
+        if (batch != 0 && buffering.load(std::memory_order_relaxed)) append({scope, stage, begin, length, batch});
+    }
+
     void AddBatchDetail(const char* scope, const char* stage, Clock::time_point begin, Clock::time_point end, std::uint64_t batch) {
         if (batch != 0 && buffering.load(std::memory_order_relaxed)) append({scope, stage, begin, end - begin, batch});
     }
