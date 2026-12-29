@@ -2569,5 +2569,352 @@ class CpuTimeDigestTests(unittest.TestCase):
         self.assertIn("cpu ms  .  0-0.0", text)
 
 
+class GpuIdleBreakdownTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def write_trace(self, events, name="trace.json"):
+        path = self.root / name
+        path.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+        return path
+
+    def assert_sums_match(self, report):
+        self.assertTrue(report["available"])
+        self.assertAlmostEqual(report["gpu_busy_ms_per_frame"] + report["gpu_idle_ms_per_frame"], report["frame_ms_per_frame"], places=9)
+        group_sum = sum(group["ms_per_frame"] for group in report["groups"].values())
+        self.assertAlmostEqual(group_sum, report["gpu_idle_ms_per_frame"], places=9)
+        if report["gpu_idle_ms_per_frame"] > 0:
+            share_sum = sum(group["share_pct"] for group in report["groups"].values())
+            self.assertAlmostEqual(share_sum, 100.0, places=6)
+
+    def assert_honest_wording(self, report, text):
+        self.assertEqual(report["notice"], "Suspects only. Prove with an A/B run.")
+        self.assertIn("Suspects only. Prove with an A/B run.", text)
+        self.assertNotIn("saving", text.lower())
+        self.assertNotIn("ceiling", text.lower())
+        serialized = json.dumps(report).lower()
+        self.assertNotIn("saving", serialized)
+        self.assertNotIn("ceiling", serialized)
+
+    def test_all_four_groups_and_idle_worker_not_counted_as_work(self):
+        events = [
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 1, "args": {"name": "queue worker 0x0"}},
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 2, "args": {"name": "draw committer"}},
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 3, "args": {"name": "gpu"}},
+            {"name": "present", "ph": "i", "ts": 0, "pid": 7, "tid": 1, "args": {"present": 1}},
+            {"name": "present", "ph": "i", "ts": 20000, "pid": 7, "tid": 1, "args": {"present": 2}},
+            complete(3, "batch", 0, 4000),
+            complete(1, "Driver.Packet", 4000, 6000),
+            complete(1, "Driver.Dispatch", 4000, 6000),
+            complete(2, "Driver.WorkerWait", 4000, 3000),
+            complete(2, "Graphics.Draw", 8000, 2000),
+            complete(1, "Driver.Packet", 10000, 4000),
+            complete(1, "Driver.Packet.memory_wait", 10000, 4000),
+            complete(1, "Driver.MemoryWait.blocked.recorder.queue_0x0", 10000, 4000),
+            complete(2, "Driver.WorkerWait", 10000, 2000),
+        ]
+        report = trace_digest.gpu_idle_breakdown(trace_digest.Trace(events), None, top=10)
+        self.assert_sums_match(report)
+        self.assertAlmostEqual(report["frame_ms_per_frame"], 20.0, places=9)
+        self.assertAlmostEqual(report["gpu_busy_ms_per_frame"], 4.0, places=9)
+        self.assertAlmostEqual(report["gpu_idle_ms_per_frame"], 16.0, places=9)
+        groups = report["groups"]
+        self.assertAlmostEqual(groups["strongest_suspect"]["ms_per_frame"], 4.0, places=9)
+        self.assertEqual(groups["strongest_suspect"]["entries"], [
+            {"thread": "queue worker 0x0", "tid": 1, "slice": "Driver.Dispatch",
+             "outer_slices": ["Driver.Packet"], "ms_per_frame": 4.0, "count": 1, "longest_ms": 4.0},
+        ])
+        self.assertAlmostEqual(groups["shared"]["ms_per_frame"], 2.0, places=9)
+        self.assertEqual([(row["thread"], row["slice"], row["ms_per_frame"], row["count"], row["longest_ms"])
+                          for row in groups["shared"]["entries"]], [
+            ("draw committer", "Graphics.Draw", 2.0, 1, 2.0),
+            ("queue worker 0x0", "Driver.Dispatch", 2.0, 1, 2.0),
+        ])
+        self.assertAlmostEqual(groups["only_waits"]["ms_per_frame"], 4.0, places=9)
+        self.assertEqual([(row["thread"], row["wait_name"], row["reason"], row["ms_per_frame"])
+                          for row in groups["only_waits"]["entries"]], [
+            ("queue worker 0x0", "Driver.MemoryWait", "blocked.recorder.queue_0x0", 4.0),
+            ("draw committer", "Driver.WorkerWait", "idle worker", 2.0),
+        ])
+        self.assertAlmostEqual(groups["unexplained"]["ms_per_frame"], 6.0, places=9)
+        self.assertEqual(groups["unexplained"]["count"], 1)
+        self.assertAlmostEqual(groups["unexplained"]["longest_ms"], 6.0, places=9)
+        text = trace_digest.gpu_idle_markdown(report)
+        self.assert_honest_wording(report, text)
+        self.assertIn("Driver.MemoryWait", text)
+        self.assertIn("blocked.recorder.queue_0x0", text)
+        self.assertIn("idle worker", text)
+
+    def test_overlapping_gpu_batches_and_non_batch_gpu_slices(self):
+        events = [
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 1, "args": {"name": "queue worker 0x0"}},
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 9, "args": {"name": "gpu"}},
+            {"name": "present", "ph": "i", "ts": 0, "pid": 7, "tid": 1, "args": {"present": 1}},
+            {"name": "present", "ph": "i", "ts": 10000, "pid": 7, "tid": 1, "args": {"present": 2}},
+            complete(9, "batch", 1000, 4000),
+            complete(9, "batch", 3000, 4000),
+            complete(9, "draw", 7000, 2000),
+            complete(1, "Driver.Packet", 0, 10000),
+        ]
+        report = trace_digest.gpu_idle_breakdown(trace_digest.Trace(events), None, top=10)
+        self.assert_sums_match(report)
+        self.assertAlmostEqual(report["frame_ms_per_frame"], 10.0, places=9)
+        self.assertAlmostEqual(report["gpu_busy_ms_per_frame"], 6.0, places=9)
+        self.assertAlmostEqual(report["gpu_idle_ms_per_frame"], 4.0, places=9)
+        entry = report["groups"]["strongest_suspect"]["entries"][0]
+        self.assertEqual(entry["count"], 2)
+        self.assertAlmostEqual(entry["ms_per_frame"], 4.0, places=9)
+        self.assertAlmostEqual(entry["longest_ms"], 3.0, places=9)
+        self.assert_honest_wording(report, trace_digest.gpu_idle_markdown(report))
+
+    def test_idle_stretch_crossing_frame_border(self):
+        events = [
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 1, "args": {"name": "queue worker 0x0"}},
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 9, "args": {"name": "gpu"}},
+            {"name": "present", "ph": "i", "ts": 0, "pid": 7, "tid": 1, "args": {"present": 10}},
+            {"name": "present", "ph": "i", "ts": 10000, "pid": 7, "tid": 1, "args": {"present": 11}},
+            {"name": "present", "ph": "i", "ts": 20000, "pid": 7, "tid": 1, "args": {"present": 12}},
+            complete(9, "batch", 0, 4000),
+            complete(9, "batch", 14000, 6000),
+            complete(1, "Driver.Packet", 4000, 10000),
+            complete(1, "Driver.Draw", 4000, 10000),
+        ]
+        report = trace_digest.gpu_idle_breakdown(trace_digest.Trace(events), None, top=10)
+        self.assert_sums_match(report)
+        self.assertEqual(report["frames"], 2)
+        self.assertAlmostEqual(report["frame_ms_per_frame"], 10.0, places=9)
+        self.assertAlmostEqual(report["gpu_busy_ms_per_frame"], 5.0, places=9)
+        self.assertAlmostEqual(report["gpu_idle_ms_per_frame"], 5.0, places=9)
+        entry = report["groups"]["strongest_suspect"]["entries"][0]
+        self.assertEqual(entry["slice"], "Driver.Draw")
+        self.assertEqual(entry["outer_slices"], ["Driver.Packet"])
+        self.assertAlmostEqual(entry["ms_per_frame"], 5.0, places=9)
+        self.assertEqual(entry["count"], 1)
+        self.assertAlmostEqual(entry["longest_ms"], 10.0, places=9)
+        self.assert_honest_wording(report, trace_digest.gpu_idle_markdown(report))
+
+    def test_two_threads_working_at_once(self):
+        events = [
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 1, "args": {"name": "queue worker 0x0"}},
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 2, "args": {"name": "draw committer"}},
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 9, "args": {"name": "gpu"}},
+            {"name": "present", "ph": "i", "ts": 0, "pid": 7, "tid": 1, "args": {"present": 1}},
+            {"name": "present", "ph": "i", "ts": 10000, "pid": 7, "tid": 1, "args": {"present": 2}},
+            complete(9, "batch", 0, 2000),
+            complete(1, "Driver.Packet", 2000, 8000),
+            complete(1, "Driver.Dispatch", 2000, 8000),
+            complete(2, "Graphics.Draw", 5000, 5000),
+        ]
+        report = trace_digest.gpu_idle_breakdown(trace_digest.Trace(events), None, top=10)
+        self.assert_sums_match(report)
+        self.assertAlmostEqual(report["gpu_busy_ms_per_frame"], 2.0, places=9)
+        self.assertAlmostEqual(report["gpu_idle_ms_per_frame"], 8.0, places=9)
+        self.assertAlmostEqual(report["groups"]["strongest_suspect"]["ms_per_frame"], 3.0, places=9)
+        self.assertAlmostEqual(report["groups"]["shared"]["ms_per_frame"], 5.0, places=9)
+        self.assertAlmostEqual(report["groups"]["only_waits"]["ms_per_frame"], 0.0, places=9)
+        self.assertAlmostEqual(report["groups"]["unexplained"]["ms_per_frame"], 0.0, places=9)
+        self.assertEqual(len(report["groups"]["shared"]["entries"]), 2)
+        self.assertTrue(all(abs(row["ms_per_frame"] - 5.0) < 1e-9 for row in report["groups"]["shared"]["entries"]))
+        self.assert_honest_wording(report, trace_digest.gpu_idle_markdown(report))
+
+    def test_gpu_mutex_wait_is_wait_and_names_concurrent_working_slice(self):
+        events = [
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 1, "args": {"name": "queue worker 0x0"}},
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 2, "args": {"name": "draw committer"}},
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 9, "args": {"name": "gpu"}},
+            {"name": "present", "ph": "i", "ts": 0, "pid": 7, "tid": 1, "args": {"present": 1}},
+            {"name": "present", "ph": "i", "ts": 10000, "pid": 7, "tid": 1, "args": {"present": 2}},
+            complete(9, "batch", 0, 2000),
+            complete(1, "Driver.Packet", 2000, 5000),
+            complete(1, "Driver.Dispatch", 2000, 5000),
+            complete(2, "Graphics.Draw", 2000, 8000),
+            complete(2, "GpuMutex.wait.draw", 2000, 8000),
+        ]
+        report = trace_digest.gpu_idle_breakdown(trace_digest.Trace(events), None, top=10)
+        self.assert_sums_match(report)
+        self.assertAlmostEqual(report["groups"]["strongest_suspect"]["ms_per_frame"], 5.0, places=9)
+        self.assertAlmostEqual(report["groups"]["shared"]["ms_per_frame"], 0.0, places=9)
+        self.assertAlmostEqual(report["groups"]["only_waits"]["ms_per_frame"], 3.0, places=9)
+        self.assertEqual(len(report["gpu_mutex_waits"]), 2)
+        with_work = report["gpu_mutex_waits"][0]
+        self.assertEqual(with_work["thread"], "draw committer")
+        self.assertEqual(with_work["slice"], "GpuMutex.wait.draw")
+        self.assertEqual(with_work["reason"], "draw")
+        self.assertEqual(with_work["outer_slices"], ["Graphics.Draw"])
+        self.assertEqual(with_work["concurrent_work"], [
+            {"thread": "queue worker 0x0", "tid": 1, "slice": "Driver.Dispatch", "outer_slices": ["Driver.Packet"]},
+        ])
+        self.assertAlmostEqual(with_work["ms_per_frame"], 5.0, places=9)
+        without_work = report["gpu_mutex_waits"][1]
+        self.assertEqual(without_work["concurrent_work"], [])
+        self.assertAlmostEqual(without_work["ms_per_frame"], 3.0, places=9)
+        text = trace_digest.gpu_idle_markdown(report)
+        self.assert_honest_wording(report, text)
+        self.assertIn("queue worker 0x0: Driver.Dispatch (Driver.Packet)", text)
+        self.assertIn("none (no CPU thread working)", text)
+
+    def test_refuses_when_trace_lost_data(self):
+        base = [
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 1, "args": {"name": "queue worker 0x0"}},
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 9, "args": {"name": "gpu"}},
+            {"name": "present", "ph": "i", "ts": 0, "pid": 7, "tid": 1, "args": {"present": 1}},
+            {"name": "present", "ph": "i", "ts": 10000, "pid": 7, "tid": 1, "args": {"present": 2}},
+            complete(9, "batch", 0, 4000),
+            complete(1, "Driver.Packet", 4000, 6000),
+        ]
+        lost_event = base + [{"name": "trace buffer full", "ph": "i", "ts": 5000, "pid": 7, "tid": 1, "args": {"events_lost": 12}}]
+        report_event = trace_digest.gpu_idle_breakdown(trace_digest.Trace(lost_event), None, top=10)
+        self.assertFalse(report_event["available"])
+        self.assertNotIn("groups", report_event)
+        self.assertNotIn("gpu_idle_ms_per_frame", report_event)
+        self.assertIn("lost", report_event["reason"].lower())
+        text_event = trace_digest.gpu_idle_markdown(report_event)
+        self.assert_honest_wording(report_event, text_event)
+        self.assertIn("refused", text_event.lower())
+
+        dropped_summary = dict(SUMMARY, trace_dropped=True, window=dict(SUMMARY["window"], ms=10.0))
+        report_summary = trace_digest.gpu_idle_breakdown(trace_digest.Trace(base), 10000.0, top=10, summary=dropped_summary)
+        self.assertFalse(report_summary["available"])
+        self.assertNotIn("groups", report_summary)
+        self.assertIn("lost", report_summary["reason"].lower())
+
+    def test_refuses_when_no_gpu_thread_or_no_gpu_batches(self):
+        no_gpu = [
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 1, "args": {"name": "queue worker 0x0"}},
+            {"name": "present", "ph": "i", "ts": 0, "pid": 7, "tid": 1, "args": {"present": 1}},
+            {"name": "present", "ph": "i", "ts": 10000, "pid": 7, "tid": 1, "args": {"present": 2}},
+            complete(1, "Driver.Packet", 0, 10000),
+        ]
+        report = trace_digest.gpu_idle_breakdown(trace_digest.Trace(no_gpu), None, top=10)
+        self.assertFalse(report["available"])
+        self.assertNotIn("groups", report)
+        self.assertNotIn("gpu_idle_ms_per_frame", report)
+        self.assertIn("batch", report["reason"])
+        text = trace_digest.gpu_idle_markdown(report)
+        self.assert_honest_wording(report, text)
+        self.assertIn("refused", text.lower())
+
+        gpu_without_batch = no_gpu + [
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 9, "args": {"name": "gpu"}},
+            complete(9, "draw", 0, 3000),
+        ]
+        report_no_batch = trace_digest.gpu_idle_breakdown(trace_digest.Trace(gpu_without_batch), None, top=10)
+        self.assertFalse(report_no_batch["available"])
+        self.assertNotIn("groups", report_no_batch)
+
+    def test_cli_keeps_default_output_unchanged_and_supports_json_and_markdown(self):
+        events = EVENTS + [
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 9, "args": {"name": "gpu"}},
+            complete(9, "batch", 0, 6000),
+            complete(9, "batch", 15000, 5000),
+        ]
+        trace_path = self.write_trace(events)
+        default_md = subprocess.run([sys.executable, trace_digest.__file__, str(trace_path)], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(default_md.returncode, 0, default_md.stderr)
+        self.assertNotIn("## GPU idle breakdown", default_md.stdout)
+        default_json = subprocess.run([sys.executable, trace_digest.__file__, str(trace_path), "--json"], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(default_json.returncode, 0, default_json.stderr)
+        parsed_default = json.loads(default_json.stdout)
+        self.assertNotIn("gpu_idle", parsed_default)
+
+        idle_md = subprocess.run([sys.executable, trace_digest.__file__, str(trace_path), "--gpu-idle"], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(idle_md.returncode, 0, idle_md.stderr)
+        self.assertTrue(idle_md.stdout.startswith(default_md.stdout))
+        self.assertIn("## GPU idle breakdown", idle_md.stdout)
+        self.assertIn("Suspects only. Prove with an A/B run.", idle_md.stdout)
+        self.assertNotIn("saving", idle_md.stdout.lower())
+        self.assertNotIn("ceiling", idle_md.stdout.lower())
+
+        idle_json = subprocess.run([sys.executable, trace_digest.__file__, str(trace_path), "--gpu-idle", "--json"], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(idle_json.returncode, 0, idle_json.stderr)
+        parsed_idle = json.loads(idle_json.stdout)
+        self.assertEqual({k: v for k, v in parsed_idle.items() if k != "gpu_idle"}, parsed_default)
+        self.assert_sums_match(parsed_idle["gpu_idle"])
+
+    def test_cli_rejects_gpu_idle_on_interval_summary(self):
+        intervals = self.root / "aps5-summary.jsonl"
+        intervals.write_text(json.dumps(interval_line(0.0, 30.0, 20.0, 5.0)) + "\n", encoding="utf-8")
+        result = subprocess.run([sys.executable, trace_digest.__file__, str(intervals), "--gpu-idle"], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--gpu-idle requires an event trace", result.stderr)
+
+    def test_top_limit_caps_entries_while_preserving_group_totals(self):
+        events = [
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 1, "args": {"name": "queue worker 0x0"}},
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 9, "args": {"name": "gpu"}},
+            {"name": "present", "ph": "i", "ts": 0, "pid": 7, "tid": 1, "args": {"present": 1}},
+            {"name": "present", "ph": "i", "ts": 20000, "pid": 7, "tid": 1, "args": {"present": 2}},
+            complete(9, "batch", 0, 2000),
+        ]
+        for index in range(12):
+            events.append(complete(1, f"Work.{index:02d}", 2000 + index * 1000, 1000))
+        report = trace_digest.gpu_idle_breakdown(trace_digest.Trace(events), None, top=10)
+        self.assert_sums_match(report)
+        self.assertEqual(len(report["groups"]["strongest_suspect"]["entries"]), 10)
+        self.assertAlmostEqual(report["groups"]["strongest_suspect"]["ms_per_frame"], 12.0, places=9)
+        self.assertAlmostEqual(report["groups"]["unexplained"]["ms_per_frame"], 6.0, places=9)
+
+    def test_refuses_when_gpu_batches_outside_window_or_no_frames(self):
+        outside = [
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 9, "args": {"name": "gpu"}},
+            {"name": "present", "ph": "i", "ts": 10000, "pid": 7, "tid": 1, "args": {"present": 1}},
+            {"name": "present", "ph": "i", "ts": 20000, "pid": 7, "tid": 1, "args": {"present": 2}},
+            complete(9, "batch", 0, 5000),
+        ]
+        report = trace_digest.gpu_idle_breakdown(trace_digest.Trace(outside), None, top=10)
+        self.assertFalse(report["available"])
+        self.assertNotIn("groups", report)
+        self.assertIn("frame window", report["reason"])
+
+        no_frames = [
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 9, "args": {"name": "gpu"}},
+            complete(9, "batch", 0, 5000),
+        ]
+        report_no_frames = trace_digest.gpu_idle_breakdown(trace_digest.Trace(no_frames), None, top=10)
+        self.assertFalse(report_no_frames["available"])
+        self.assertNotIn("groups", report_no_frames)
+
+    def test_zero_gpu_idle_and_nested_wait_child_and_markdown_escaping(self):
+        full_busy = [
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 9, "args": {"name": "gpu"}},
+            {"name": "present", "ph": "i", "ts": 0, "pid": 7, "tid": 1, "args": {"present": 1}},
+            {"name": "present", "ph": "i", "ts": 10000, "pid": 7, "tid": 1, "args": {"present": 2}},
+            complete(9, "batch", 0, 10000),
+        ]
+        busy_report = trace_digest.gpu_idle_breakdown(trace_digest.Trace(full_busy), None, top=10)
+        self.assert_sums_match(busy_report)
+        self.assertAlmostEqual(busy_report["gpu_busy_ms_per_frame"], 10.0, places=9)
+        self.assertAlmostEqual(busy_report["gpu_idle_ms_per_frame"], 0.0, places=9)
+        busy_md = trace_digest.gpu_idle_markdown(busy_report)
+        self.assert_honest_wording(busy_report, busy_md)
+        self.assertIn("| total GPU idle | 0.000 | 0.0 % | - | - |", busy_md)
+
+        nested_and_escaped = [
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 1, "args": {"name": "worker|a"}},
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 2, "args": {"name": "worker|b"}},
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 9, "args": {"name": "gpu"}},
+            {"name": "present", "ph": "i", "ts": 0, "pid": 7, "tid": 1, "args": {"present": 1}},
+            {"name": "present", "ph": "i", "ts": 10000, "pid": 7, "tid": 1, "args": {"present": 2}},
+            complete(9, "batch", 0, 2000),
+            complete(1, "Driver.WorkerWait", 2000, 5000),
+            complete(1, "InnerHelper", 3000, 2000),
+            complete(2, "Outer*Scope", 7000, 3000),
+        ]
+        nested_report = trace_digest.gpu_idle_breakdown(trace_digest.Trace(nested_and_escaped), None, top=10)
+        self.assert_sums_match(nested_report)
+        self.assertAlmostEqual(nested_report["groups"]["only_waits"]["ms_per_frame"], 5.0, places=9)
+        self.assertAlmostEqual(nested_report["groups"]["strongest_suspect"]["ms_per_frame"], 3.0, places=9)
+        self.assertEqual(
+            {(row["wait_name"], row["reason"], row["slice"]) for row in nested_report["groups"]["only_waits"]["entries"]},
+            {("Driver.WorkerWait", "idle worker", "Driver.WorkerWait"), ("Driver.WorkerWait", "idle worker", "InnerHelper")},
+        )
+        nested_md = trace_digest.gpu_idle_markdown(nested_report)
+        self.assert_honest_wording(nested_report, nested_md)
+        self.assertIn("worker&#124;b", nested_md)
+        self.assertIn("Outer&#42;Scope", nested_md)
+
+
 if __name__ == "__main__":
     unittest.main(defaultTest=os.environ.get("TRACE_DIGEST_TEST"))
