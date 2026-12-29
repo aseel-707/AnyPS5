@@ -22,14 +22,20 @@ def write_trace_gz(path, events):
         handle.write(payload)
 
 
-def make_experiment_payload(a_values, b_values, *, fairness_status="VALID", invalid_reasons=(), warnings=(), stop_a="target flip 305", stop_b="target flip 305"):
+def make_experiment_payload(a_values, b_values, *, fairness_status="VALID", invalid_reasons=(), warnings=(), stop_a="target flip 305", stop_b="target flip 305", omit_windows=()):
+    def build_map(val):
+        mapping = {"180_200": val, "200_240": val, "240_300": val, "305_420": val}
+        for key in omit_windows:
+            mapping.pop(key, None)
+        return mapping
+
     runs = []
     for idx, val in enumerate(a_values, 1):
         runs.append(
             {
                 "run": f"exp-a-{idx}",
                 "arm": "A",
-                "ms_per_flip": {"180_200": val, "200_240": val, "240_300": val},
+                "ms_per_flip": build_map(val),
                 "stop": stop_a,
             }
         )
@@ -38,7 +44,7 @@ def make_experiment_payload(a_values, b_values, *, fairness_status="VALID", inva
             {
                 "run": f"exp-b-{idx}",
                 "arm": "B",
-                "ms_per_flip": {"180_200": val, "200_240": val, "240_300": val},
+                "ms_per_flip": build_map(val),
                 "stop": stop_b,
             }
         )
@@ -654,6 +660,111 @@ class FindCauseTests(unittest.TestCase):
             min_saving_pct=0.5,
         )
         self.assertEqual(relaxed["verdict"], "CONFIRMED")
+
+    def test_real_trace_fixture_ranks_finish_up_to_and_matches_cold_indirect(self):
+        fixture = TOOLS_DIR / "tests" / "fixtures" / "find_cause_menu_2frames.json.gz"
+        self.assertTrue(fixture.is_file())
+        self.assertLess(fixture.stat().st_size, 200 * 1024)
+        with gzip.open(fixture, "rt", encoding="utf-8") as handle:
+            raw_text = handle.read().lower()
+        for token in ("users", "talal", "workspace", "claude", "c:\\", "d:\\", "e:\\", "c:/", "d:/", "e:/"):
+            self.assertNotIn(token, raw_text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            json_out = Path(tmp) / "fixture-report.json"
+            stdout = io.StringIO()
+            with mock.patch.object(find_cause.subprocess, "run") as mock_subproc, redirect_stdout(stdout):
+                rc = find_cause.main([str(fixture), "--json-out", str(json_out)])
+            self.assertEqual(rc, 0)
+            mock_subproc.assert_not_called()
+            payload = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(payload["metric_window"], "305:420")
+            self.assertEqual(payload["target_flip"], 425)
+            matches = [
+                row
+                for row in payload["results"]
+                if row["timer"] == "Recorder.FinishUpTo"
+                and "Vulkan.CheckColdIndirectArguments" in row["contexts"]
+            ]
+            self.assertEqual(len(matches), 1)
+            hit = matches[0]
+            self.assertEqual(hit["kind"], "wait or finish work")
+            self.assertEqual(hit["switch"]["environment"], "APS5_COLD_INDIRECT_CHECK_WORDS")
+            self.assertEqual(len(payload["experiments"]), 1)
+            self.assertEqual(payload["planned_game_starts"], 6)
+            cmd = payload["experiments"][0]["command"]
+            self.assertIn("--metric-window", cmd)
+            self.assertIn("305:420", cmd)
+            self.assertIn("--target-flip", cmd)
+            self.assertIn("425", cmd)
+            self.assertIn("wait or finish work", stdout.getvalue())
+            self.assertIn("Timing window: 305:420", stdout.getvalue())
+
+    def test_finish_up_to_outside_cold_indirect_context_is_suspect_only(self):
+        switches = find_cause.load_cause_switches()
+        no_ctx = {
+            "thread": "queue worker 0x0",
+            "timer": "Recorder.FinishUpTo",
+            "reason": None,
+            "contexts": [],
+            "ms_per_frame": 40.0,
+            "source_file": find_cause.TIMER_SOURCE_FILES["Recorder.FinishUpTo"],
+        }
+        other_ctx = {
+            "thread": "queue worker 0x0",
+            "timer": "Recorder.FinishUpTo",
+            "reason": None,
+            "contexts": ["Vulkan.BindlessPresentWait"],
+            "ms_per_frame": 40.0,
+            "source_file": find_cause.TIMER_SOURCE_FILES["Recorder.FinishUpTo"],
+        }
+        self.assertIsNone(find_cause.match_switch(no_ctx, switches))
+        self.assertIsNone(find_cause.match_switch(other_ctx, switches))
+        self.assertEqual(find_cause.evaluate_verdict(None, switch=None)["verdict"], "SUSPECT ONLY")
+
+    def test_nested_waits_inside_finish_up_to_and_sync_counted_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_path = Path(tmp) / "aps5-trace-finish-nested.json.gz"
+            events = [
+                {"name": "thread_name", "ph": "M", "tid": 1, "ts": 0, "args": {"name": "queue worker 0x0"}},
+                {"name": "present", "ph": "i", "tid": 1, "ts": 0.0, "args": {"present": 1}},
+                {"name": "Recorder.FinishUpTo", "ph": "X", "tid": 1, "ts": 10000.0, "dur": 100000.0},
+                {"name": "Recorder.SyncThrough.wait.indirect-args", "ph": "X", "tid": 1, "ts": 20000.0, "dur": 70000.0},
+                {"name": "Recorder.Sync", "ph": "X", "tid": 1, "ts": 120000.0, "dur": 60000.0},
+                {"name": "GpuMutex.wait.hook", "ph": "X", "tid": 1, "ts": 130000.0, "dur": 25000.0},
+                {"name": "present window end", "ph": "i", "tid": 1, "ts": 200000.0},
+            ]
+            write_trace_gz(trace_path, events)
+
+            ranking = find_cause.rank_trace_waits(trace_path, top=None)
+            by_key = {(s["timer"], s["reason"]): s for s in ranking["suspects"]}
+            self.assertAlmostEqual(by_key[("Recorder.SyncThrough.wait", "indirect-args")]["ms_per_frame"], 70.0, places=1)
+            self.assertAlmostEqual(by_key[("Recorder.FinishUpTo", None)]["ms_per_frame"], 30.0, places=1)
+            self.assertEqual(by_key[("Recorder.FinishUpTo", None)]["kind"], "wait or finish work")
+            self.assertAlmostEqual(by_key[("GpuMutex.wait", "hook")]["ms_per_frame"], 25.0, places=1)
+            self.assertAlmostEqual(by_key[("Recorder.Sync", None)]["ms_per_frame"], 35.0, places=1)
+            self.assertEqual(by_key[("Recorder.Sync", None)]["kind"], "wait or finish work")
+            self.assertAlmostEqual(ranking["threads"][0]["wait_ms_per_frame"], 160.0, places=1)
+
+    def test_metric_window_305_420_confirmed_and_missing_window_uncertain(self):
+        sw = find_cause.load_cause_switches()[0]
+        confirmed = find_cause.evaluate_verdict(
+            make_experiment_payload([495.0, 503.0], [430.0, 429.0]),
+            repeats=2,
+            metric="305_420",
+            switch=sw,
+        )
+        self.assertEqual(confirmed["verdict"], "CONFIRMED")
+        self.assertAlmostEqual(confirmed["saved_ms"], 69.5, places=1)
+
+        missing = find_cause.evaluate_verdict(
+            make_experiment_payload([495.0, 503.0], [430.0, 429.0], omit_windows=("305_420",)),
+            repeats=2,
+            metric="305_420",
+            switch=sw,
+        )
+        self.assertEqual(missing["verdict"], "UNCERTAIN")
+        self.assertIn("305_420", missing["reason"])
 
 
 if __name__ == "__main__":
