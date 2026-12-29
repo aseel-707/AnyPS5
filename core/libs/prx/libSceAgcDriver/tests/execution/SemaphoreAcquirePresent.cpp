@@ -10,6 +10,7 @@
 #include <SDL_vulkan.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -101,6 +102,13 @@ struct Completion {
     std::uint32_t expected = 0;
 };
 
+std::atomic<int> FailedDiscardSubmitCalls{0};
+
+VkResult FailDiscardSubmit(VkQueue, std::uint32_t, const VkSubmitInfo*, VkFence) {
+    FailedDiscardSubmitCalls.fetch_add(1, std::memory_order_relaxed);
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
 void NoteCompletion(void* context) {
     auto& completion = *static_cast<Completion*>(context);
     ++completion.calls;
@@ -153,6 +161,33 @@ int Run() {
         device->DiscardAcquiredImage();
     }
     Require(!device->HasAcquiredImage(), "discarding an unpresented acquire did not clear acquired state");
+
+    const VkSemaphore semaphoreBeforeFailure = device->CurrentAcquireSemaphoreForTest();
+    Require(semaphoreBeforeFailure != VK_NULL_HANDLE, "current presentation slot has no acquire semaphore");
+    Require(device->AcquireImage(), "acquire before forced discard submit failure failed");
+    Require(device->HasAcquiredImage(), "device did not record acquired image before forced discard submit failure");
+    FailedDiscardSubmitCalls.store(0, std::memory_order_relaxed);
+    {
+        struct DiscardSubmitHookGuard {
+            DiscardSubmitHookGuard() { AgcDriver::VulkanDevice::SetDiscardAcquireSubmitHookForTest(&FailDiscardSubmit); }
+            ~DiscardSubmitHookGuard() noexcept { AgcDriver::VulkanDevice::SetDiscardAcquireSubmitHookForTest(nullptr); }
+        } hookGuard;
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        device->DiscardAcquiredImage();
+    }
+    Require(FailedDiscardSubmitCalls.load(std::memory_order_relaxed) == 1, "forced discard submit hook was not invoked");
+    Require(!device->HasAcquiredImage(), "failed discard submit did not clear acquired state");
+    const VkSemaphore semaphoreAfterFailure = device->CurrentAcquireSemaphoreForTest();
+    Require(semaphoreAfterFailure != VK_NULL_HANDLE && semaphoreAfterFailure != semaphoreBeforeFailure, "failed discard submit did not recreate the slot acquire semaphore");
+    Require(device->AcquireImage(), "re-acquiring on the same slot after failed discard submit failed");
+    Require(device->HasAcquiredImage(), "device did not record acquired image on recreated semaphore");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(device->PresentClear(reportedWidth, reportedHeight, true), "presenting with recreated acquire semaphore failed");
+        if (!device->PresentsOnOwnQueue()) device->QueuePresent();
+    }
+    if (device->PresentsOnOwnQueue()) device->QueuePresent();
+    device->RetirePresents(0);
 
     Require(device->AcquireImage(), "re-acquiring after discarding an unpresented acquire failed");
     Require(device->HasAcquiredImage(), "device did not record second acquired image");

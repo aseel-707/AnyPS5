@@ -360,6 +360,8 @@ public:
     bool SharedSlotInFlight() const;
     bool HasAcquiredImage() const;
     void DiscardAcquiredImage() noexcept;
+    static void SetDiscardAcquireSubmitHookForTest(VkResult (*hook)(VkQueue, std::uint32_t, const VkSubmitInfo*, VkFence));
+    VkSemaphore CurrentAcquireSemaphoreForTest() const;
     bool AcquireImage();
     bool PresentClear(std::uint32_t width, std::uint32_t height, bool opaque, const DisplayBuffer* plane = nullptr);
     void PresentPixels(std::uint32_t width, std::uint32_t height, std::span<const std::byte> pixels);

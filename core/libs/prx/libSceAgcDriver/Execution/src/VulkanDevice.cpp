@@ -734,6 +734,7 @@ private:
 
 VulkanDevice::PresentStatistics presentCounters{};
 std::atomic<std::uint64_t> upscaledPresents{0};
+std::atomic<VkResult (*)(VkQueue, std::uint32_t, const VkSubmitInfo*, VkFence)> discardAcquireSubmitHookForTest{nullptr};
 
 }
 
@@ -1496,6 +1497,7 @@ struct VulkanDevice::State {
         if (device == VK_NULL_HANDLE || queue == VK_NULL_HANDLE || slotIndex >= presentSlots.size()) return;
         auto& slot = presentSlots[slotIndex];
         if (slot.acquire == VK_NULL_HANDLE || slot.fence == VK_NULL_HANDLE) return;
+        bool unsignalSubmitted = false;
         try {
             {
                 std::unique_lock lock(presentMutex);
@@ -1509,14 +1511,40 @@ struct VulkanDevice::State {
             submit.pWaitDstStageMask = &waitStage;
             {
                 const Graphics::QueueAccess access(queue);
-                check(DeviceFunction<PFN_vkQueueSubmit>("vkQueueSubmit")(queue, 1, &submit, slot.fence), "vkQueueSubmit discard acquire");
+                const auto submitHook = discardAcquireSubmitHookForTest.load(std::memory_order_acquire);
+                const auto result = submitHook != nullptr ? submitHook(queue, 1, &submit, slot.fence) : DeviceFunction<PFN_vkQueueSubmit>("vkQueueSubmit")(queue, 1, &submit, slot.fence);
+                check(result, "vkQueueSubmit discard acquire");
             }
+            unsignalSubmitted = true;
             WaitPresentFence(slot.fence);
             {
                 std::lock_guard lock(presentMutex);
                 DestroyRetiredSwapchains();
             }
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[present] DiscardAcquiredImage failed on slot %zu: %s\n", slotIndex, error.what());
         } catch (...) {
+            std::fprintf(stderr, "[present] DiscardAcquiredImage failed on slot %zu: unknown error\n", slotIndex);
+        }
+        if (!unsignalSubmitted) {
+            try {
+                const VkSemaphore oldSemaphore = slot.acquire;
+                VkSemaphore replacement = VK_NULL_HANDLE;
+                VkSemaphoreCreateInfo semaphoreInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+                check(DeviceFunction<PFN_vkCreateSemaphore>("vkCreateSemaphore")(device, &semaphoreInfo, nullptr, &replacement), "vkCreateSemaphore discard acquire");
+                {
+                    std::lock_guard lock(presentMutex);
+                    slot.acquire = replacement;
+                    DestroyRetiredSwapchains();
+                }
+                if (oldSemaphore != VK_NULL_HANDLE) {
+                    DeviceFunction<PFN_vkDestroySemaphore>("vkDestroySemaphore")(device, oldSemaphore, nullptr);
+                }
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "[present] DiscardAcquiredImage failed to recreate acquire semaphore on slot %zu: %s\n", slotIndex, error.what());
+            } catch (...) {
+                std::fprintf(stderr, "[present] DiscardAcquiredImage failed to recreate acquire semaphore on slot %zu: unknown error\n", slotIndex);
+            }
         }
     }
 
@@ -5432,6 +5460,16 @@ bool VulkanDevice::HasAcquiredImage() const {
 
 void VulkanDevice::DiscardAcquiredImage() noexcept {
     state->DiscardAcquiredImage();
+}
+
+void VulkanDevice::SetDiscardAcquireSubmitHookForTest(VkResult (*hook)(VkQueue, std::uint32_t, const VkSubmitInfo*, VkFence)) {
+    discardAcquireSubmitHookForTest.store(hook, std::memory_order_release);
+}
+
+VkSemaphore VulkanDevice::CurrentAcquireSemaphoreForTest() const {
+    std::lock_guard lock(state->presentMutex);
+    if (state->presentSlots.empty()) return VK_NULL_HANDLE;
+    return state->presentSlots[state->presentCursor].acquire;
 }
 
 bool VulkanDevice::SharedSlotInFlight() const {
