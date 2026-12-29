@@ -28,8 +28,10 @@ DEFAULT_MIN_WAIT_MS = 5.0
 DEFAULT_MIN_SAVING_MS = 5.0
 DEFAULT_MIN_SAVING_PCT = 2.0
 DEFAULT_REPEATS = 2
-DEFAULT_METRIC = "240_300"
+DEFAULT_METRIC_WINDOW = "305:420"
+DEFAULT_METRIC = "305_420"
 VALID_METRICS = ("180_200", "200_240", "240_300")
+WAIT_OR_FINISH_TIMERS = frozenset({"Recorder.FinishUpTo", "Recorder.Sync"})
 FORBIDDEN_TIMED_ENV_PREFIXES = ("APS5_TRACE", "ANYPS5_TRACE", "APS5_CAPTURE_TRACE", "APS5_SAMPLE_")
 WAIT_REASON_PREFIXES = (
     "Recorder.SyncThrough.wait.",
@@ -89,7 +91,9 @@ def split_timer_and_reason(name):
 
 
 def _is_tracked_wait(name):
-    return trace_digest.is_wait(name) and not trace_diff.is_worker_wait(name)
+    if trace_diff.is_worker_wait(name):
+        return False
+    return trace_digest.is_wait(name) or name in WAIT_OR_FINISH_TIMERS
 
 
 def _frames_overlapping(frame_starts, frame_ends, begin, end):
@@ -102,7 +106,19 @@ def _frames_overlapping(frame_starts, frame_ends, begin, end):
     return range(first, last)
 
 
-def rank_trace_waits(trace_path, *, frame_window=None, top=DEFAULT_TOP):
+def _switch_contexts_by_timer(switches):
+    mapping = collections.defaultdict(set)
+    for entry in switches or ():
+        context = entry.get("context")
+        if context:
+            mapping[(entry["timer"], entry.get("reason"))].add(context)
+    return mapping
+
+
+def rank_trace_waits(trace_path, *, frame_window=None, top=DEFAULT_TOP, switches=None):
+    if switches is None:
+        switches = load_cause_switches() if DEFAULT_SWITCHES_PATH.is_file() else ()
+    switch_contexts = _switch_contexts_by_timer(switches)
     path = Path(trace_path)
     try:
         trace = trace_digest.load_trace(path, include_batches=False)
@@ -150,7 +166,16 @@ def rank_trace_waits(trace_path, *, frame_window=None, top=DEFAULT_TOP):
         if self_us <= 0.0:
             return
         timer, reason = split_timer_and_reason(name)
-        key = (thread_name, timer, reason)
+        candidate_contexts = set(switch_contexts.get((timer, reason), ()))
+        if reason is not None:
+            candidate_contexts.update(switch_contexts.get((timer, None), ()))
+        matched_context = None
+        if candidate_contexts:
+            for ctx in reversed(outer_contexts):
+                if ctx in candidate_contexts:
+                    matched_context = ctx
+                    break
+        key = (thread_name, timer, reason, matched_context)
         acc = groups.get(key)
         if acc is None:
             acc = {
@@ -201,7 +226,7 @@ def rank_trace_waits(trace_path, *, frame_window=None, top=DEFAULT_TOP):
         threads_wait[thread_name] = round(wait_ms, 3)
 
     suspects = []
-    for (thread_name, timer, reason), acc in groups.items():
+    for (thread_name, timer, reason, matched_context), acc in groups.items():
         ms_per_frame = acc["total_us"] / 1000.0 / frame_count
         contexts = [
             ctx
@@ -212,16 +237,26 @@ def rank_trace_waits(trace_path, *, frame_window=None, top=DEFAULT_TOP):
                 "thread": thread_name,
                 "timer": timer,
                 "reason": reason,
+                "matched_context": matched_context,
                 "contexts": contexts,
                 "ms_per_frame": round(ms_per_frame, 3),
                 "count": acc["count"],
                 "frames_hit": len(acc["frames"]),
                 "max_single_ms": round(acc["max_single_us"] / 1000.0, 3),
                 "source_file": TIMER_SOURCE_FILES.get(timer, "unknown"),
+                "kind": "wait or finish work" if timer in WAIT_OR_FINISH_TIMERS else "wait",
             }
         )
 
-    suspects.sort(key=lambda item: (-item["ms_per_frame"], item["thread"], item["timer"], item["reason"] or ""))
+    suspects.sort(
+        key=lambda item: (
+            -item["ms_per_frame"],
+            item["thread"],
+            item["timer"],
+            item["reason"] or "",
+            item["matched_context"] or "",
+        )
+    )
     for rank, item in enumerate(suspects, 1):
         item["rank"] = rank
     if top is not None and top >= 0:
@@ -290,9 +325,13 @@ def match_switch(suspect, switches):
         if suspect["timer"] == entry["timer"]:
             if entry_reason is not None and suspect["reason"] != entry_reason:
                 continue
-            if entry_context is not None and contexts and entry_context not in contexts:
-                continue
-            score = (2 if (entry_context is not None and entry_context in contexts) else 1 if entry_context is None else 0)
+            if entry_context is not None:
+                if "matched_context" in suspect:
+                    if suspect["matched_context"] != entry_context:
+                        continue
+                elif entry_context not in contexts:
+                    continue
+            score = 2 if entry_context is not None else 1
             reason_score = 1 if entry_reason is not None else 0
             exact_matches.append((score, reason_score, entry))
         elif entry_context is not None and suspect["timer"] == entry_context:
@@ -376,6 +415,7 @@ def build_experiment_command(
     guard_mib=24576,
     min_free_disk_mib=1024,
     target_flip=305,
+    metric_window=None,
     seconds=600,
     shot_flips="190,210,230,260,290",
     commit=None,
@@ -386,6 +426,10 @@ def build_experiment_command(
     if int(repeats) < 2:
         raise ValueError("--repeats must be >= 2")
     _validate_env_common(env_common)
+    effective_target_flip = int(target_flip)
+    if metric_window is not None:
+        mw_start, mw_end = metric_window
+        effective_target_flip = max(effective_target_flip, mw_end + 5)
     cmd = [
         sys.executable,
         str(runner_path),
@@ -415,7 +459,7 @@ def build_experiment_command(
         "--lock-wait-minutes",
         str(lock_wait_minutes),
         "--target-flip",
-        str(target_flip),
+        str(effective_target_flip),
         "--seconds",
         str(seconds),
         "--shot-flips",
@@ -431,6 +475,9 @@ def build_experiment_command(
     ]
     if switch["changes_pipelines"]:
         cmd.append("--separate-warmup")
+    if metric_window is not None:
+        mw_start, mw_end = metric_window
+        cmd.extend(["--metric-window", f"{mw_start}:{mw_end}"])
     if switch["value_a"] is not None:
         cmd.extend(["--env-a", f"{switch['environment']}={switch['value_a']}"])
     if switch["value_b"] is not None:
@@ -567,7 +614,7 @@ def evaluate_verdict(
             ms_map = run.get("ms_per_flip")
             raw = ms_map.get(metric) if isinstance(ms_map, dict) else None
             if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
-                return None, f"unreadable {metric} timing in run {run.get('run', 'unknown')}"
+                return None, f"missing or unreadable {metric} timing window in run {run.get('run', 'unknown')}"
             values.append(float(raw))
         return values, None
 
@@ -680,6 +727,10 @@ def format_markdown_report(report):
         f"Trace: `{ranking['trace']}` ({ranking['frame_count']} complete frames, "
         f"{ranking['frame_ms']:.1f} ms/frame, unexplained {ranking['unexplained_ms']:.1f} ms/frame)",
     ]
+    if report.get("metric_window"):
+        lines.append(
+            f"Timing window: {report['metric_window']} (target flip >= {report.get('target_flip')})"
+        )
     if ranking["threads"]:
         thread_parts = [f"{item['thread']} {item['wait_ms_per_frame']:.1f} ms/f" for item in ranking["threads"]]
         lines.append(
@@ -696,6 +747,8 @@ def format_markdown_report(report):
         if item.get("fairness_status"):
             verdict = f"{verdict} ({item['fairness_status']})"
         detail_parts = []
+        if item.get("kind") == "wait or finish work":
+            detail_parts.append("wait or finish work")
         if item.get("verdict_reason"):
             detail_parts.append(item["verdict_reason"])
         if item.get("verdict") == "SUSPECT ONLY":
@@ -779,7 +832,8 @@ def build_parser():
     parser.add_argument("--min-saving-ms", type=float, default=DEFAULT_MIN_SAVING_MS, help="Minimum absolute ms/frame saving required for CONFIRMED (default 5)")
     parser.add_argument("--min-saving-pct", type=float, default=DEFAULT_MIN_SAVING_PCT, help="Minimum percent of arm A median required for CONFIRMED (default 2)")
     parser.add_argument("--repeats", type=int, default=DEFAULT_REPEATS, help="Timed runs per arm (default 2, minimum 2)")
-    parser.add_argument("--metric", choices=VALID_METRICS, default=DEFAULT_METRIC, help="Timing window metric for verdicts (default 240_300)")
+    parser.add_argument("--metric-window", default=DEFAULT_METRIC_WINDOW, help="Flip timing window START:END used for verdicts and passed to experiment_runner.py (default 305:420)")
+    parser.add_argument("--metric", choices=VALID_METRICS, default=None, help="Optional legacy timing window key override (180_200, 200_240, 240_300)")
     parser.add_argument("--switches", type=Path, default=DEFAULT_SWITCHES_PATH, help="Path to cause_switches.json")
     parser.add_argument("--runner", type=Path, default=DEFAULT_RUNNER_PATH, help="Path to tools/experiment_runner.py")
     parser.add_argument("--run", action="store_true", help="Execute experiments via experiment_runner.py (default is dry run)")
@@ -824,9 +878,18 @@ def main(argv=None):
             raise ValueError("--min-saving-pct must be >= 0")
         if args.repeats < 2:
             raise ValueError("--repeats must be >= 2")
+        if args.metric is not None:
+            m_start, m_end = (int(part) for part in args.metric.split("_"))
+            metric_window = (m_start, m_end)
+        else:
+            metric_window = experiment_runner.parse_metric_window(args.metric_window)
+        mw_start, mw_end = metric_window
+        metric_key = f"{mw_start}_{mw_end}"
+        metric_window_text = f"{mw_start}:{mw_end}"
+        effective_target_flip = max(int(args.target_flip), mw_end + 5)
         _validate_env_common(args.env_common)
         switches = load_cause_switches(args.switches)
-        ranking = rank_trace_waits(args.trace, frame_window=args.frames, top=None)
+        ranking = rank_trace_waits(args.trace, frame_window=args.frames, top=None, switches=switches)
     except (TraceAnalysisError, ValueError, OSError, json.JSONDecodeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -866,12 +929,14 @@ def main(argv=None):
             "thread": suspect["thread"],
             "timer": suspect["timer"],
             "reason_key": suspect["reason"],
+            "matched_context": suspect.get("matched_context"),
             "contexts": suspect["contexts"],
             "ms_per_frame": suspect["ms_per_frame"],
             "count": suspect["count"],
             "frames_hit": suspect["frames_hit"],
             "max_single_ms": suspect["max_single_ms"],
             "source_file": suspect["source_file"],
+            "kind": suspect.get("kind", "wait"),
             "switch": sw,
             "command": None,
             "planned_game_starts": 0,
@@ -888,7 +953,7 @@ def main(argv=None):
             "saved_ms": None,
         }
         if sw is None:
-            verdict_info = evaluate_verdict(None, repeats=args.repeats, metric=args.metric, switch=None)
+            verdict_info = evaluate_verdict(None, repeats=args.repeats, metric=metric_key, switch=None)
             entry["verdict"] = verdict_info["verdict"]
             entry["verdict_reason"] = verdict_info["reason"]
             results.append(entry)
@@ -935,7 +1000,8 @@ def main(argv=None):
                 lock_wait_minutes=args.lock_wait_minutes,
                 guard_mib=args.guard_mib,
                 min_free_disk_mib=args.min_free_disk_mib,
-                target_flip=args.target_flip,
+                target_flip=effective_target_flip,
+                metric_window=metric_window,
                 seconds=args.seconds,
                 shot_flips=args.shot_flips,
                 commit=args.commit,
@@ -968,7 +1034,7 @@ def main(argv=None):
                 verdict_info = evaluate_verdict(
                     payload,
                     repeats=args.repeats,
-                    metric=args.metric,
+                    metric=metric_key,
                     returncode=run_info["returncode"],
                     switch=sw,
                     min_saving_ms=args.min_saving_ms,
@@ -1010,6 +1076,9 @@ def main(argv=None):
     report = {
         "dry_run": not args.run,
         "planned_game_starts": total_game_starts,
+        "metric_window": metric_window_text,
+        "metric_key": metric_key,
+        "target_flip": effective_target_flip,
         "min_wait_ms": args.min_wait_ms,
         "omitted_switched_count": selection["omitted_switched_count"],
         "ranking": ranking,

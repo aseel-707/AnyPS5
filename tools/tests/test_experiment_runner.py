@@ -1391,6 +1391,93 @@ class FairnessGuardAndSamplingTests(unittest.TestCase):
         self.assertEqual(res_miss["checks"]["shared_snapshot_builds"], "warn")
         self.assertTrue(any("--separate-warmup" in w for w in res_miss["warnings"]))
 
+    def test_metric_window_adds_span_and_default_output_unchanged(self):
+        self.assertEqual(runner.parse_metric_window("305:420"), (305, 420))
+        for bad in ("305", "420:305", "-1:10", "a:b", "300:300"):
+            with self.assertRaises(ValueError):
+                runner.parse_metric_window(bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game_dir = root / "game"
+            (game_dir / "libs").mkdir(parents=True)
+            (game_dir / "game.exe").write_bytes(b"exe")
+            backup = root / "backup"
+            backup.mkdir()
+            base = root / "base"
+            base.mkdir()
+            drv = root / "drv.prx"
+            drv.write_bytes(b"drv")
+
+            @contextlib.contextmanager
+            def fake_lock(*_args, **_kwargs):
+                yield
+
+            class FakeProc:
+                pid = 1234
+
+                def poll(self):
+                    return 0
+
+                returncode = 0
+
+                def kill(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def run_once(name, metric_window=None):
+                out_root = root / f"runs-{name}"
+
+                def fake_popen(_cmd, env=None, **_kwargs):
+                    tel = Path(env["APS5_VIDEOOUT_TELEMETRY_DIR"])
+                    lines = []
+                    for flip, us in ((180, 0), (200, 10000000), (240, 30000000), (300, 60000000), (305, 62500000), (420, 114250000)):
+                        lines.append(json.dumps({"ev": "flip_complete", "n": flip, "process_us": us}))
+                    (tel / "videoout.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    return FakeProc()
+
+                with mock.patch.object(runner, "build_lock", side_effect=fake_lock), mock.patch.object(
+                    runner, "check_busy_processes", return_value=[]
+                ), mock.patch.object(runner, "get_free_commit_mib", return_value=16000), mock.patch.object(
+                    runner, "verify_libs", return_value=([], [])
+                ), mock.patch.object(runner, "stage_libs"), mock.patch.object(
+                    runner, "restore_libs", return_value=([], [])
+                ), mock.patch.object(runner.subprocess, "Popen", side_effect=fake_popen):
+                    return runner.execute_single_run(
+                        run_name=name,
+                        arm="A",
+                        commit="aaa11111111",
+                        prs=[],
+                        game_dir=game_dir,
+                        libs_backup=backup,
+                        base_libs=base,
+                        driver_path=drv,
+                        runtime_dir=None,
+                        cache_dir=root / "cache",
+                        out_root=out_root,
+                        lock_file=None,
+                        guard_mib=24576,
+                        soft_limit_mib=None,
+                        target_flip=425,
+                        max_seconds=60,
+                        shot_flips=(),
+                        extra_env={},
+                        metric_window=metric_window,
+                    )
+
+            default_res = run_once("default")
+            self.assertEqual(set(default_res["ms_per_flip"].keys()), {"180_200", "200_240", "240_300"})
+            default_txt = (Path(default_res["run_dir"]) / "result.txt").read_text(encoding="utf-8")
+            self.assertNotIn("305-420", default_txt)
+
+            extra_res = run_once("extra", metric_window=(305, 420))
+            self.assertEqual(set(extra_res["ms_per_flip"].keys()), {"180_200", "200_240", "240_300", "305_420"})
+            self.assertAlmostEqual(extra_res["ms_per_flip"]["305_420"], 450.0, places=1)
+            extra_txt = (Path(extra_res["run_dir"]) / "result.txt").read_text(encoding="utf-8")
+            self.assertIn("305-420 450.0", extra_txt)
+
 
 if __name__ == "__main__":
     unittest.main()
