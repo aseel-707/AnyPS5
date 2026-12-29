@@ -29,6 +29,7 @@ extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv121__vmi_class_type_infoE_n
 
 namespace GuestLocale {
 LibcxxFacet* LibcxxClassicCtype_nid_no_patch();
+std::size_t LibcxxClassicFacetIndex_nid_no_patch(LibcxxLocaleId& facet);
 LibcxxFacet* LibcxxClassicFacet_nid_no_patch(LibcxxLocaleId* id);
 }
 
@@ -696,10 +697,18 @@ LibcxxLocaleImp* MakeClassic() {
     };
     auto imp = std::make_unique<LibcxxLocaleImp>(0, std::vector<LibcxxFacet*>{}, "C");
     for (const ClassicEntry& entry : entries) {
-        const auto index = static_cast<std::size_t>(_ZNSt3__16locale2id5__getEv_nid_postfix(entry.id));
+        const auto index = GuestLocale::LibcxxClassicFacetIndex_nid_no_patch(*entry.id);
         if (index >= imp->facets.size()) imp->facets.resize(index + 1);
         imp->facets[index] = entry.provider();
     }
+    const auto codecvtIndex = GuestLocale::LibcxxClassicFacetIndex_nid_no_patch(
+        _ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix);
+    if (codecvtIndex >= imp->facets.size()) imp->facets.resize(codecvtIndex + 1);
+    imp->facets[codecvtIndex] = ClassicCharCodecvt();
+    const auto utf32CodecvtIndex = GuestLocale::LibcxxClassicFacetIndex_nid_no_patch(
+        _ZNSt3__17codecvtIDic11__mbstate_tE2idE_nid_postfix);
+    if (utf32CodecvtIndex >= imp->facets.size()) imp->facets.resize(utf32CodecvtIndex + 1);
+    imp->facets[utf32CodecvtIndex] = GuestLocale::LibcxxClassicUtf32Codecvt_nid_no_patch();
     return imp.release();
 }
 

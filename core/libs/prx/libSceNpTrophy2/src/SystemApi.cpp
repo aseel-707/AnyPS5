@@ -69,7 +69,6 @@ struct SystemRegistry {
     std::map<int, SystemHandle> handles;
     int nextContextId = 1;
     int nextHandleId = 1;
-    std::uint64_t unlockListenerId = 0;
 };
 
 void enqueueUpdateLocked(SystemRegistry& registry, std::int32_t userId, const std::string& titleId, std::uint32_t serviceLabel) {
@@ -89,10 +88,7 @@ void onGlobalUnlock(void* context, const NpTrophy2Unlock& unlock) {
 
 SystemRegistry& systemRegistry() {
     static SystemRegistry registry;
-    static std::once_flag once;
-    std::call_once(once, [] {
-        registry.unlockListenerId = NpTrophy2AddUnlockListener_nid_no_patch(onGlobalUnlock, &registry);
-    });
+    [[maybe_unused]] static const auto unlockListenerId = NpTrophy2AddUnlockListener_nid_no_patch(onGlobalUnlock, &registry);
     return registry;
 }
 

@@ -286,11 +286,11 @@ void TestMultisampledSingleClearDrainsDrawPipeline() {
 
 int main() {
 #ifdef _WIN32
-    _putenv_s("ANYPS5_PERFORMANCE_MODE", "");
+    _putenv_s("APS5_NO_IDLE_STORE", "1");
 #else
-    unsetenv("ANYPS5_PERFORMANCE_MODE");
+    setenv("APS5_NO_IDLE_STORE", "1", 1);
 #endif
-    if (AgcDriver::DrawPerformanceMode::Read().usesDefaultDepth) {
+    if (std::getenv("APS5_PIPELINED_DRAWS") == nullptr) {
 #ifdef _WIN32
         _putenv_s("APS5_PIPELINED_DRAWS", "32");
 #else

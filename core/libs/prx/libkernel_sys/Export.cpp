@@ -28,6 +28,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
@@ -339,7 +340,7 @@ std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer
             return Fail(GuestEinval);
         if (const int containmentError = VerifyLinkTargetUnderRoots_nid_no_patch(resolvedForCheck, allowedRoots))
             return Fail(containmentError);
-        return CopyLinkTarget(target, buffer, size);
+        return CopyLinkTarget(GuestFileName::FromHost(target), buffer, size);
     }
 #endif
     std::error_code error;
@@ -373,7 +374,7 @@ bool HasLongComponent(std::string_view path) {
 
 bool HostFollowsGuestTarget(const char* created, const char* target, const std::filesystem::path& native) {
     auto directory = native.parent_path();
-    for (const auto& part : std::filesystem::path(target)) {
+    for (const auto& part : std::filesystem::path(GuestFileName::ToHost(target))) {
         if (part.empty() || part == ".") continue;
         if (part != "..") {
             directory /= part;
@@ -451,6 +452,7 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
         if (const int symlinkError = ValidateRenameSymlinks_nid_no_patch(source, destination)) return symlinkError;
     }
 #ifdef _WIN32
+    if (destinationExists && IsOtherHardLink_nid_no_patch(source, destination)) return 0;
     if (destinationExists && !sameFile && destinationIsDirectory) {
         error.clear();
         if (!fs::is_empty(destination, error)) {
@@ -463,15 +465,7 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
     }
 #endif
 
-    error.clear();
-#ifdef __APPLE__
     error = RenameNative_nid_no_patch(source, destination, destinationExists && !sameFile);
-#else
-    fs::rename(source, destination, error);
-#endif
-#ifndef _WIN32
-    if (error == std::errc::file_exists) return GuestEnotempty;
-#endif
     return error ? FilesystemError(error) : 0;
 }
 }
@@ -989,11 +983,11 @@ static int CreateSymlinkAt(const char* target, int dirfd, const char* created) {
     std::string targetCopy, createdCopy;
     if (const int error = CopyPath(target, targetCopy)) return static_cast<int>(Fail(error));
     if (const int error = CopyPath(created, createdCopy)) return static_cast<int>(Fail(error));
-    const std::filesystem::path contents(target);
-    if (contents.has_root_name() || contents.has_root_directory()) {
+    if (const std::filesystem::path guestTarget(target); guestTarget.has_root_name() || guestTarget.has_root_directory()) {
         NotImplemented_nid_no_patch("symlink: absolute targets");
         return -1;
     }
+    const std::filesystem::path contents(GuestFileName::ToHost(targetCopy));
     std::filesystem::path native;
     if (const int error = ResolveAtPath(dirfd, created, native)) return static_cast<int>(Fail(error));
     std::error_code error;
@@ -1242,7 +1236,7 @@ int APS5_VABI unlinkat_nid_postfix(int fd, const char* path, int flag) {
     native = HostLongPath(native);
     std::error_code statusError;
     const auto symlinkStatus = std::filesystem::symlink_status(native, statusError);
-    if (IsDotOrDotDot(copy.c_str())) return static_cast<int>(Fail(GuestEinval));
+    if (IsDotOrDotDot(copy.c_str())) return static_cast<int>(Fail((flag & GuestAtRemovedir) ? GuestEinval : GuestEperm));
     if (flag & GuestAtRemovedir) {
         if (std::filesystem::is_symlink(symlinkStatus)) return static_cast<int>(Fail(GuestEnotdir));
 #ifdef _WIN32
