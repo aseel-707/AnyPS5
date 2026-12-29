@@ -86,15 +86,9 @@ private:
 [[nodiscard]] PositionedTransferLock LockPositionedTransfer(int descriptor);
 void SharePositionedTransfer(int from, int to);
 #ifdef _WIN32
-enum class WindowsFileKind : std::uint8_t {
-    Unknown = 0,
-    Disk = 1,
-    Pipe = 2,
-    Other = 3,
-};
 void ResetPositionedTransfer(int descriptor);
 void ForgetPositionedTransfer(int descriptor);
-WindowsFileKind ClassifyWindowsFile(int descriptor, void* handle);
+void InvalidatePositionedCompanion(int descriptor);
 std::int64_t WriteAtEnd(int descriptor, const void* buf, std::size_t nbytes);
 bool IsDiskHandle(void* handle);
 template <typename TTransfer>

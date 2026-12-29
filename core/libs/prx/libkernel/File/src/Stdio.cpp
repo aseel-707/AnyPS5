@@ -41,7 +41,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -108,6 +107,22 @@ constexpr std::uint8_t CompanionUninitialized = 0;
 constexpr std::uint8_t CompanionReady = 1;
 constexpr std::uint8_t CompanionUnavailable = 2;
 
+struct SrwSharedLock {
+    SRWLOCK* lock;
+    explicit SrwSharedLock(SRWLOCK& target) : lock(&target) { ::AcquireSRWLockShared(lock); }
+    ~SrwSharedLock() { ::ReleaseSRWLockShared(lock); }
+    SrwSharedLock(const SrwSharedLock&) = delete;
+    SrwSharedLock& operator=(const SrwSharedLock&) = delete;
+};
+
+struct SrwExclusiveLock {
+    SRWLOCK* lock;
+    explicit SrwExclusiveLock(SRWLOCK& target) : lock(&target) { ::AcquireSRWLockExclusive(lock); }
+    ~SrwExclusiveLock() { ::ReleaseSRWLockExclusive(lock); }
+    SrwExclusiveLock(const SrwExclusiveLock&) = delete;
+    SrwExclusiveLock& operator=(const SrwExclusiveLock&) = delete;
+};
+
 struct CompanionHandle {
     HANDLE handle = INVALID_HANDLE_VALUE;
     explicit CompanionHandle(HANDLE h) : handle(h) {}
@@ -120,15 +135,20 @@ struct CompanionHandle {
 
 struct PositionedState {
     std::mutex mutex;
-    std::atomic<std::uint8_t> fileKind{static_cast<std::uint8_t>(File::WindowsFileKind::Unknown)};
-    std::atomic<std::uint8_t> companionState{CompanionUninitialized};
+};
+
+struct PositionedSlot {
+    std::shared_ptr<PositionedState> state;
     std::shared_ptr<CompanionHandle> companion;
+    HANDLE primaryHandle = INVALID_HANDLE_VALUE;
+    std::uint8_t companionState = CompanionUninitialized;
+    bool tracked = false;
 };
 
 struct alignas(64) PositionedShard {
-    std::shared_mutex mutex;
+    SRWLOCK lock = SRWLOCK_INIT;
     std::atomic<std::uint64_t> mutations{0};
-    std::unordered_map<int, std::shared_ptr<PositionedState>> entries;
+    std::unordered_map<int, PositionedSlot> entries;
 };
 
 std::array<PositionedShard, PositionedShardCount> g_positionedShards;
@@ -137,41 +157,32 @@ PositionedShard& PositionedShardOf(int descriptor) {
     return g_positionedShards[static_cast<std::size_t>(descriptor) & (PositionedShardCount - 1)];
 }
 
+HANDLE TryDescriptorHandle(int descriptor) {
+    if (descriptor < 0) return INVALID_HANDLE_VALUE;
+    const int saved = errno;
+    const HANDLE handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
+    errno = saved;
+    return handle;
+}
+
 std::shared_ptr<PositionedState> FindPositionedState(int descriptor) {
     if (descriptor < 0) return nullptr;
     auto& shard = PositionedShardOf(descriptor);
-    std::shared_lock lock(shard.mutex);
+    SrwSharedLock lock(shard.lock);
     const auto found = shard.entries.find(descriptor);
-    return found == shard.entries.end() ? nullptr : found->second;
+    return found == shard.entries.end() ? nullptr : found->second.state;
 }
 
 std::shared_ptr<PositionedState> EnsurePositionedState(int descriptor) {
     if (descriptor < 0) return nullptr;
     auto& shard = PositionedShardOf(descriptor);
-    std::unique_lock lock(shard.mutex);
+    SrwExclusiveLock lock(shard.lock);
     auto& slot = shard.entries[descriptor];
-    if (!slot) {
-        slot = std::make_shared<PositionedState>();
+    if (!slot.state) {
+        slot.state = std::make_shared<PositionedState>();
         shard.mutations.fetch_add(1, std::memory_order_release);
     }
-    return slot;
-}
-
-File::WindowsFileKind ProbeWindowsFileKind(HANDLE handle) {
-    if (handle == nullptr || handle == INVALID_HANDLE_VALUE) return File::WindowsFileKind::Unknown;
-    switch (::GetFileType(handle)) {
-        case FILE_TYPE_DISK: return File::WindowsFileKind::Disk;
-        case FILE_TYPE_PIPE: return File::WindowsFileKind::Pipe;
-        default: return File::WindowsFileKind::Other;
-    }
-}
-
-File::WindowsFileKind ClassifyWindowsFileLocked(PositionedState& state, HANDLE handle) {
-    const auto cached = static_cast<File::WindowsFileKind>(state.fileKind.load(std::memory_order_relaxed));
-    if (cached != File::WindowsFileKind::Unknown) return cached;
-    const auto probed = ProbeWindowsFileKind(handle);
-    if (probed != File::WindowsFileKind::Unknown) state.fileKind.store(static_cast<std::uint8_t>(probed), std::memory_order_relaxed);
-    return probed;
+    return slot.state;
 }
 
 bool TryQueryHandleAccess(HANDLE handle, ACCESS_MASK& access) {
@@ -215,27 +226,49 @@ struct OverlappedEventTag {};
 
 void File::ResetPositionedTransfer(int descriptor) {
     if (descriptor < 0) return;
-    std::shared_ptr<PositionedState> previous;
+    const HANDLE handle = TryDescriptorHandle(descriptor);
+    std::shared_ptr<PositionedState> previousState;
+    std::shared_ptr<CompanionHandle> previousCompanion;
     {
         auto& shard = PositionedShardOf(descriptor);
-        std::unique_lock lock(shard.mutex);
+        SrwExclusiveLock lock(shard.lock);
         auto& slot = shard.entries[descriptor];
-        previous = std::move(slot);
-        slot = std::make_shared<PositionedState>();
+        previousState = std::move(slot.state);
+        previousCompanion = std::move(slot.companion);
+        slot.state = std::make_shared<PositionedState>();
+        slot.primaryHandle = handle;
+        slot.companionState = CompanionUninitialized;
+        slot.tracked = handle != INVALID_HANDLE_VALUE;
         shard.mutations.fetch_add(1, std::memory_order_release);
     }
 }
 
 void File::ForgetPositionedTransfer(int descriptor) {
     if (descriptor < 0) return;
-    std::shared_ptr<PositionedState> removed;
+    std::shared_ptr<CompanionHandle> previousCompanion;
     {
         auto& shard = PositionedShardOf(descriptor);
-        std::unique_lock lock(shard.mutex);
-        shard.mutations.fetch_add(1, std::memory_order_release);
+        SrwExclusiveLock lock(shard.lock);
         if (const auto found = shard.entries.find(descriptor); found != shard.entries.end()) {
-            removed = std::move(found->second);
-            shard.entries.erase(found);
+            previousCompanion = std::move(found->second.companion);
+            found->second.primaryHandle = INVALID_HANDLE_VALUE;
+            found->second.companionState = CompanionUninitialized;
+            found->second.tracked = false;
+        }
+    }
+}
+
+void File::InvalidatePositionedCompanion(int descriptor) {
+    if (descriptor < 0) return;
+    const HANDLE handle = TryDescriptorHandle(descriptor);
+    std::shared_ptr<CompanionHandle> previousCompanion;
+    {
+        auto& shard = PositionedShardOf(descriptor);
+        SrwExclusiveLock lock(shard.lock);
+        if (const auto found = shard.entries.find(descriptor); found != shard.entries.end()) {
+            previousCompanion = std::move(found->second.companion);
+            found->second.primaryHandle = handle;
+            found->second.companionState = CompanionUninitialized;
         }
     }
 }
@@ -247,12 +280,11 @@ File::PositionedTransferLock File::LockPositionedTransfer(int descriptor) {
         std::shared_ptr<PositionedState> entry;
         std::uint64_t before = 0;
         {
-            std::shared_lock lock(shard.mutex);
+            SrwSharedLock lock(shard.lock);
             before = shard.mutations.load(std::memory_order_acquire);
-            if (const auto found = shard.entries.find(descriptor); found != shard.entries.end()) entry = found->second;
+            if (const auto found = shard.entries.find(descriptor); found != shard.entries.end()) entry = found->second.state;
         }
         if (!entry) {
-            if (WindowsDescriptorHandle_nid_no_patch(descriptor) == INVALID_HANDLE_VALUE) return {};
             entry = EnsurePositionedState(descriptor);
             if (!entry) return {};
             before = shard.mutations.load(std::memory_order_acquire);
@@ -267,39 +299,57 @@ void File::SharePositionedTransfer(int from, int to) {
     if (from < 0 || to < 0) return;
     const auto shardFromIndex = static_cast<std::size_t>(from) & (PositionedShardCount - 1);
     const auto shardToIndex = static_cast<std::size_t>(to) & (PositionedShardCount - 1);
-    std::shared_ptr<PositionedState> previous;
+    const HANDLE toHandle = TryDescriptorHandle(to);
+    std::shared_ptr<PositionedState> previousState;
+    std::shared_ptr<CompanionHandle> previousCompanion;
     if (shardFromIndex == shardToIndex) {
         auto& shard = g_positionedShards[shardFromIndex];
-        std::unique_lock lock(shard.mutex);
+        SrwExclusiveLock lock(shard.lock);
         auto& source = shard.entries[from];
-        if (!source) source = std::make_shared<PositionedState>();
-        auto sourceCopy = source;
+        if (!source.state) source.state = std::make_shared<PositionedState>();
+        const auto sourceState = source.state;
+        const auto sourceCompanion = source.companion;
+        const auto sourceCompanionState = source.companionState;
+        const bool sourceTracked = source.tracked;
         auto& target = shard.entries[to];
-        previous = std::move(target);
-        target = std::move(sourceCopy);
+        previousState = std::move(target.state);
+        previousCompanion = std::move(target.companion);
+        target.state = sourceState;
+        target.primaryHandle = toHandle;
+        target.tracked = sourceTracked && toHandle != INVALID_HANDLE_VALUE;
+        if (target.tracked && sourceCompanionState == CompanionReady && sourceCompanion) {
+            target.companion = sourceCompanion;
+            target.companionState = CompanionReady;
+        } else {
+            target.companionState = CompanionUninitialized;
+        }
         shard.mutations.fetch_add(1, std::memory_order_release);
         return;
     }
     auto& first = g_positionedShards[std::min(shardFromIndex, shardToIndex)];
     auto& second = g_positionedShards[std::max(shardFromIndex, shardToIndex)];
-    std::scoped_lock lock(first.mutex, second.mutex);
+    SrwExclusiveLock firstLock(first.lock);
+    SrwExclusiveLock secondLock(second.lock);
     auto& shardFrom = g_positionedShards[shardFromIndex];
     auto& shardTo = g_positionedShards[shardToIndex];
     auto& source = shardFrom.entries[from];
-    if (!source) {
-        source = std::make_shared<PositionedState>();
+    if (!source.state) {
+        source.state = std::make_shared<PositionedState>();
         shardFrom.mutations.fetch_add(1, std::memory_order_release);
     }
     auto& target = shardTo.entries[to];
-    previous = std::move(target);
-    target = source;
+    previousState = std::move(target.state);
+    previousCompanion = std::move(target.companion);
+    target.state = source.state;
+    target.primaryHandle = toHandle;
+    target.tracked = source.tracked && toHandle != INVALID_HANDLE_VALUE;
+    if (target.tracked && source.companionState == CompanionReady && source.companion) {
+        target.companion = source.companion;
+        target.companionState = CompanionReady;
+    } else {
+        target.companionState = CompanionUninitialized;
+    }
     shardTo.mutations.fetch_add(1, std::memory_order_release);
-}
-
-File::WindowsFileKind File::ClassifyWindowsFile(int descriptor, void* handle) {
-    const auto entry = FindPositionedState(descriptor);
-    if (!entry) return ProbeWindowsFileKind(handle);
-    return ClassifyWindowsFileLocked(*entry, handle);
 }
 extern "C" _invalid_parameter_handler _set_thread_local_invalid_parameter_handler(_invalid_parameter_handler);
 static void IgnoreDescriptorParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, std::uintptr_t) {}
@@ -667,7 +717,7 @@ static std::int64_t NativePositionedTransferLocked(int descriptor, void* buf, st
     }
     if (File::IsNullDevice(descriptor)) return write ? static_cast<std::int64_t>(nbytes) : 0;
     LARGE_INTEGER position{};
-    if (File::ClassifyWindowsFile(descriptor, handle) != File::WindowsFileKind::Disk || !::SetFilePointerEx(handle, LARGE_INTEGER{}, &position, FILE_CURRENT)) {
+    if (::GetFileType(handle) != FILE_TYPE_DISK || !::SetFilePointerEx(handle, LARGE_INTEGER{}, &position, FILE_CURRENT)) {
         errno = ESPIPE;
         return -1;
     }
@@ -709,10 +759,26 @@ std::int64_t NativePositioned_nid_no_patch(int descriptor, void* buf, std::size_
         const auto positioned = File::LockPositionedTransfer(descriptor);
         return NativePositionedTransferLocked(descriptor, buf, nbytes, offset, true);
     }
-    if (const auto entry = FindPositionedState(descriptor); entry && entry->companionState.load(std::memory_order_acquire) == CompanionReady) {
-        const auto companion = entry->companion;
-        const auto transferred = NativeOverlappedTransfer(companion->handle, buf, nbytes, offset, write);
-        if (transferred != -2) return transferred;
+    const HANDLE current = TryDescriptorHandle(descriptor);
+    if (current == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    {
+        std::shared_ptr<CompanionHandle> companion;
+        {
+            auto& shard = PositionedShardOf(descriptor);
+            SrwSharedLock lock(shard.lock);
+            if (const auto found = shard.entries.find(descriptor); found != shard.entries.end()) {
+                if (found->second.tracked && found->second.primaryHandle == current && found->second.companionState == CompanionReady) {
+                    companion = found->second.companion;
+                }
+            }
+        }
+        if (companion) {
+            const auto transferred = NativeOverlappedTransfer(companion->handle, buf, nbytes, offset, write);
+            if (transferred != -2) return transferred;
+        }
     }
     auto positioned = File::LockPositionedTransfer(descriptor);
     const auto handle = reinterpret_cast<HANDLE>(WithoutParameterHandler([descriptor] { return ::_get_osfhandle(descriptor); }));
@@ -725,26 +791,61 @@ std::int64_t NativePositioned_nid_no_patch(int descriptor, void* buf, std::size_
         return -1;
     }
     if (File::IsNullDevice(descriptor)) return write ? static_cast<std::int64_t>(nbytes) : 0;
-    if (const auto entry = FindPositionedState(descriptor)) {
-        auto state = entry->companionState.load(std::memory_order_acquire);
-        if (state == CompanionUninitialized) {
-            if (!File::HasFixedSizeWrites(descriptor) && !File::IsSharedMemoryDescriptor_nid_no_patch(descriptor) &&
-                ClassifyWindowsFileLocked(*entry, handle) == File::WindowsFileKind::Disk) {
-                if (auto opened = TryOpenCompanion(handle)) {
-                    entry->companion = std::move(opened);
-                    entry->companionState.store(CompanionReady, std::memory_order_release);
-                    state = CompanionReady;
-                } else {
-                    entry->companionState.store(CompanionUnavailable, std::memory_order_release);
-                    state = CompanionUnavailable;
+    if (descriptor >= 0) {
+        bool shouldTryOpen = false;
+        std::shared_ptr<CompanionHandle> companion;
+        std::shared_ptr<CompanionHandle> staleCompanion;
+        {
+            auto& shard = PositionedShardOf(descriptor);
+            SrwExclusiveLock lock(shard.lock);
+            if (const auto found = shard.entries.find(descriptor); found != shard.entries.end()) {
+                auto& slot = found->second;
+                if (slot.primaryHandle != INVALID_HANDLE_VALUE && slot.primaryHandle != handle) {
+                    staleCompanion = std::move(slot.companion);
+                    slot.primaryHandle = INVALID_HANDLE_VALUE;
+                    slot.companionState = CompanionUninitialized;
+                    slot.tracked = false;
                 }
-            } else {
-                entry->companionState.store(CompanionUnavailable, std::memory_order_release);
-                state = CompanionUnavailable;
+                if (slot.tracked) {
+                    if (slot.companionState == CompanionReady && slot.companion) {
+                        companion = slot.companion;
+                    } else if (slot.companionState == CompanionUninitialized) {
+                        if (!File::HasFixedSizeWrites(descriptor) && !File::IsSharedMemoryDescriptor_nid_no_patch(descriptor) &&
+                            ::GetFileType(handle) == FILE_TYPE_DISK) {
+                            shouldTryOpen = true;
+                        } else {
+                            slot.companionState = CompanionUnavailable;
+                        }
+                    }
+                }
             }
         }
-        if (state == CompanionReady) {
-            const auto companion = entry->companion;
+        staleCompanion.reset();
+        if (shouldTryOpen) {
+            auto opened = TryOpenCompanion(handle);
+            std::shared_ptr<CompanionHandle> discarded;
+            {
+                auto& shard = PositionedShardOf(descriptor);
+                SrwExclusiveLock lock(shard.lock);
+                if (const auto found = shard.entries.find(descriptor); found != shard.entries.end()) {
+                    auto& slot = found->second;
+                    if (slot.tracked && slot.primaryHandle == handle && slot.companionState == CompanionUninitialized) {
+                        if (opened) {
+                            slot.companion = opened;
+                            slot.companionState = CompanionReady;
+                            companion = std::move(opened);
+                        } else {
+                            slot.companionState = CompanionUnavailable;
+                        }
+                    } else {
+                        discarded = std::move(opened);
+                    }
+                } else {
+                    discarded = std::move(opened);
+                }
+            }
+        }
+        if (companion) {
             positioned.unlock();
             const auto transferred = NativeOverlappedTransfer(companion->handle, buf, nbytes, offset, write);
             if (transferred != -2) return transferred;
@@ -762,7 +863,7 @@ std::int64_t File::WriteAtEnd(int descriptor, const void* buf, std::size_t nbyte
         errno = EBADF;
         return -1;
     }
-    if (File::ClassifyWindowsFile(descriptor, handle) != File::WindowsFileKind::Disk) return -2;
+    if (::GetFileType(handle) != FILE_TYPE_DISK) return -2;
     std::size_t done = 0;
     do {
         const auto part = File::TransferPartBytes(nbytes, done);
@@ -815,7 +916,7 @@ static std::int64_t NativeTransferBuffer(int descriptor, void* buf, std::size_t 
         return result;
     }
     const int result = File::TransferDescriptor(handle, [&] { return ::_write(descriptor, buf, static_cast<unsigned int>(nbytes)); });
-    if (result < 0 && (_doserrno == ERROR_NO_DATA || _doserrno == ERROR_BROKEN_PIPE) && File::ClassifyWindowsFile(descriptor, handle) == File::WindowsFileKind::Pipe) {
+    if (result < 0 && (_doserrno == ERROR_NO_DATA || _doserrno == ERROR_BROKEN_PIPE) && ::GetFileType(reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor))) == FILE_TYPE_PIPE) {
         errno = EPIPE;
         File::NoteBrokenPipeWrite();
     }
@@ -828,12 +929,12 @@ static std::int64_t NativeTransfer(int descriptor, void* buf, std::size_t nbytes
 }
 static bool NativeIsDisk(int descriptor) {
     const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
-    return handle != INVALID_HANDLE_VALUE && File::ClassifyWindowsFile(descriptor, handle) == File::WindowsFileKind::Disk;
+    return handle != INVALID_HANDLE_VALUE && ::GetFileType(handle) == FILE_TYPE_DISK;
 }
 static bool NativePipeHasData(int descriptor) {
     const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor));
     DWORD available = 0;
-    return handle != INVALID_HANDLE_VALUE && File::ClassifyWindowsFile(descriptor, handle) == File::WindowsFileKind::Pipe
+    return handle != INVALID_HANDLE_VALUE && ::GetFileType(handle) == FILE_TYPE_PIPE
         && ::PeekNamedPipe(handle, nullptr, 0, nullptr, &available, nullptr) && available != 0;
 }
 static std::int64_t NativePread(int descriptor, void* buf, std::size_t nbytes, std::int64_t offset) {
@@ -1690,6 +1791,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     EqueueDescriptorClosed(to);
     KqueueDescriptorReplacementGuard kqueueCleanup(false);
     auto positioned = File::LockPositionedTransfer(to);
+    File::ForgetPositionedTransfer(to);
     auto* const standard = HostStandardHandle_nid_no_patch(to);
     int duplicated = File::ReplaceSharedMemoryDescriptor_nid_no_patch(from, to);
     int dupErrno = 0;
@@ -2564,19 +2666,39 @@ static std::int64_t TransferIovecs(int d, const KernelIovec* guestIov, int iovcn
             const auto result = NativePositioned_nid_no_patch(d, &none, 0, *offset, write);
             return result < 0 ? SceErrorFromErrno(errno) : 0;
         }
-        if (write && iovcnt > 1 && total <= static_cast<std::size_t>(std::numeric_limits<int>::max()) && File::Appends(d)) {
-            std::vector<char> gathered(total);
-            std::size_t gatheredOffset = 0;
-            for (int i = 0; i < iovcnt; ++i) {
-                if (iov[i].length == 0) continue;
-                SIZE_T copied = 0;
-                if (!ReadProcessMemory(GetCurrentProcess(), iov[i].base, gathered.data() + gatheredOffset, iov[i].length, &copied) || copied != iov[i].length) {
-                    return SceErrorFromErrno(GUEST_EFAULT);
+        if (iovcnt > 1 && total <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            constexpr std::size_t AtomicPositionedIovecBytes = 65536;
+            if (write && (File::Appends(d) || total <= AtomicPositionedIovecBytes)) {
+                std::vector<char> gathered(total);
+                std::size_t gatheredOffset = 0;
+                for (int i = 0; i < iovcnt; ++i) {
+                    if (iov[i].length == 0) continue;
+                    SIZE_T copied = 0;
+                    if (!ReadProcessMemory(GetCurrentProcess(), iov[i].base, gathered.data() + gatheredOffset, iov[i].length, &copied) || copied != iov[i].length) {
+                        return SceErrorFromErrno(GUEST_EFAULT);
+                    }
+                    gatheredOffset += iov[i].length;
                 }
-                gatheredOffset += iov[i].length;
+                const auto result = NativePositioned_nid_no_patch(d, gathered.data(), gathered.size(), *offset, true);
+                return result < 0 ? SceErrorFromErrno(errno) : result;
             }
-            const auto result = NativePositioned_nid_no_patch(d, gathered.data(), gathered.size(), *offset, true);
-            return result < 0 ? SceErrorFromErrno(errno) : result;
+            if (!write && total <= AtomicPositionedIovecBytes) {
+                std::vector<char> scattered(total);
+                const auto result = NativePositioned_nid_no_patch(d, scattered.data(), scattered.size(), *offset, false);
+                if (result <= 0) return result < 0 ? SceErrorFromErrno(errno) : 0;
+                std::size_t remaining = static_cast<std::size_t>(result);
+                std::size_t scatteredOffset = 0;
+                for (int i = 0; i < iovcnt && remaining > 0; ++i) {
+                    const auto part = std::min(iov[i].length, remaining);
+                    if (part == 0) continue;
+                    if (!GuestArena::GuestArenaStoreGuarded_nid_no_patch(reinterpret_cast<std::uintptr_t>(iov[i].base), scattered.data() + scatteredOffset, part)) {
+                        return scatteredOffset != 0 ? static_cast<std::int64_t>(scatteredOffset) : SceErrorFromErrno(GUEST_EFAULT);
+                    }
+                    scatteredOffset += part;
+                    remaining -= part;
+                }
+                return result;
+            }
         }
         std::int64_t done = 0;
         for (int i = 0; i < iovcnt; ++i) {

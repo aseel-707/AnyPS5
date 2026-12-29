@@ -234,6 +234,7 @@ void SetHostAppend(int fd, bool append, const char* function) {
     KeepStandardHandle_nid_no_patch(fd, standard);
     if (moved != 0)
         throw std::runtime_error(std::string(function) + ": cannot replace descriptor " + std::to_string(fd) + ", errno=" + std::to_string(error));
+    File::InvalidatePositionedCompanion(fd);
 }
 
 void ApplyHostStatus(int fd, Kind kind, int changed, int next, const char* function) {

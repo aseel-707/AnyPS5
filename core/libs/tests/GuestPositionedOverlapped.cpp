@@ -388,8 +388,67 @@ void CheckReopenFallback(const std::filesystem::path& root) {
     Require(sceKernelLseek(fd, 0, SEEK_CUR) == 17);
 
     Require(sceKernelClose(fd) == 0);
+
+    const auto rawDir = root / "raw-close-dir";
+    Require(std::filesystem::create_directory(rawDir));
+    const auto rawFile = rawDir / "backing.bin";
+    {
+        std::ofstream stream(rawFile, std::ios::binary);
+        stream << "RAWBACKING";
+        Require(stream.good());
+    }
+    const HANDLE rawHandle = ::CreateFileW(rawFile.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    Require(rawHandle != INVALID_HANDLE_VALUE);
+    const int rawFd = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(rawHandle), _O_RDONLY | _O_BINARY);
+    Require(rawFd >= 0);
+    char rawBuf[10]{};
+    Require(sceKernelPread(rawFd, rawBuf, sizeof(rawBuf), 0) == 10);
+    Require(std::memcmp(rawBuf, "RAWBACKING", 10) == 0);
+    Require(::_close(rawFd) == 0);
+    Require(std::filesystem::is_empty(rawDir));
+    Require(std::filesystem::remove_all(rawDir) > 0);
 }
 #endif
+
+void CheckDescriptorReuseAndHandleSwap(const std::filesystem::path& root) {
+    const auto firstFile = root / "reuse-first.bin";
+    const auto secondFile = root / "reuse-second.bin";
+    {
+        std::ofstream stream(firstFile, std::ios::binary);
+        stream << "FIRST12345";
+        Require(stream.good());
+    }
+    {
+        std::ofstream stream(secondFile, std::ios::binary);
+        stream << "SECOND6789";
+        Require(stream.good());
+    }
+    const int fd = sceKernelOpen(firstFile.string().c_str(), SCE_KERNEL_O_RDWR, 0);
+    Require(fd >= 0);
+    char buf[10]{};
+    Require(sceKernelPread(fd, buf, 5, 0) == 5 && std::memcmp(buf, "FIRST", 5) == 0);
+
+    constexpr int FSetfl = 4;
+    Require(fcntl_nid_postfix(fd, FSetfl, SCE_KERNEL_O_APPEND) == 0);
+    Require(sceKernelPread(fd, buf, 10, 0) == 10 && std::memcmp(buf, "FIRST12345", 10) == 0);
+    Require(fcntl_nid_postfix(fd, FSetfl, 0) == 0);
+    Require(sceKernelPread(fd, buf, 10, 0) == 10 && std::memcmp(buf, "FIRST12345", 10) == 0);
+
+    const int secondFd = sceKernelOpen(secondFile.string().c_str(), SCE_KERNEL_O_RDONLY, 0);
+    Require(secondFd >= 0);
+    Require(dup2_nid_postfix(secondFd, fd) == fd);
+    Require(sceKernelPread(fd, buf, 6, 0) == 6 && std::memcmp(buf, "SECOND", 6) == 0);
+    Require(sceKernelClose(secondFd) == 0);
+
+    int pipes[2]{-1, -1};
+    Require(pipe_nid_postfix(pipes) == 0);
+    Require(dup2_nid_postfix(pipes[0], fd) == fd);
+    char pipeByte = 0;
+    Require(sceKernelPread(fd, &pipeByte, 1, 0) == SCE_KERNEL_ERROR_ESPIPE);
+    Require(sceKernelClose(fd) == 0);
+    Require(sceKernelClose(pipes[0]) == 0);
+    Require(sceKernelClose(pipes[1]) == 0);
+}
 
 void CheckAppendOnlyFiles(const std::filesystem::path& root) {
     const auto file = root / "append-only.bin";
@@ -486,6 +545,7 @@ int main() {
     CheckConcurrentPositionedAndAio(root);
     CheckPosixSemantics(root);
     CheckDupAndConcurrentClose(root);
+    CheckDescriptorReuseAndHandleSwap(root);
     CheckAppendOnlyFiles(root);
 #ifdef _WIN32
     CheckReopenFallback(root);

@@ -135,7 +135,7 @@ static std::int64_t NativeLseek(int fd, std::int64_t offset, int whence) {
         errno = EBADF;
         return -1;
     }
-    if (File::ClassifyWindowsFile(fd, handle) == File::WindowsFileKind::Pipe) {
+    if (GetFileType(handle) == FILE_TYPE_PIPE) {
         errno = ESPIPE;
         return -1;
     }
@@ -147,7 +147,7 @@ static std::int64_t NativeSeekRegion(int fd, std::int64_t offset, int whence) {
     if (shared != -2) return shared;
     const auto handle = WindowsDescriptorHandle_nid_no_patch(fd);
     LARGE_INTEGER size{};
-    if (File::ClassifyWindowsFile(fd, handle) != File::WindowsFileKind::Disk || File::DirectoryDescriptorPath(fd) || !GetFileSizeEx(handle, &size)) {
+    if (GetFileType(handle) != FILE_TYPE_DISK || File::DirectoryDescriptorPath(fd) || !GetFileSizeEx(handle, &size)) {
         errno = ENOTTY;
         return -1;
     }
@@ -180,9 +180,9 @@ static std::int64_t NativeSeekRegion(int fd, std::int64_t offset, int whence) {
     }
     return ::_lseeki64(fd, offset, SEEK_SET);
 }
-static bool NativeTransfersInParts(int fd, HANDLE handle, std::size_t n, const char* function) {
+static bool NativeTransfersInParts(HANDLE handle, std::size_t n, const char* function) {
     if (File::TransferPartBytes(n, 0) == n) return false;
-    if (File::ClassifyWindowsFile(fd, handle) == File::WindowsFileKind::Disk) return true;
+    if (::GetFileType(handle) == FILE_TYPE_DISK) return true;
     if (n > static_cast<std::size_t>(std::numeric_limits<unsigned int>::max())) {
         throw std::runtime_error(std::string(function) + ": nbytes exceeds platform limit");
     }
@@ -200,7 +200,7 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
         errno = EBADF;
         return -1;
     }
-    const bool parts = NativeTransfersInParts(fd, handle, n, "sceKernelRead");
+    const bool parts = NativeTransfersInParts(handle, n, "sceKernelRead");
     std::size_t done = 0;
     do {
         const auto part = parts ? File::TransferPartBytes(n, done) : n;
@@ -244,16 +244,15 @@ static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
         errno = EBADF;
         return -1;
     }
-    const bool parts = NativeTransfersInParts(fd, handle, n, "sceKernelWrite");
+    const bool parts = NativeTransfersInParts(handle, n, "sceKernelWrite");
     std::size_t done = 0;
     do {
         const auto part = parts ? File::TransferPartBytes(n, done) : n;
         const int result = File::TransferDescriptor(handle, [&] { return ::_write(fd, static_cast<const char*>(buf) + done, static_cast<unsigned int>(part)); });
         if (result < 0) {
             if (done != 0) break;
-            const bool isPipe = File::ClassifyWindowsFile(fd, handle) == File::WindowsFileKind::Pipe;
-            if (errno == ENOSPC && _doserrno == 0 && isPipe) errno = EAGAIN;
-            if ((_doserrno == ERROR_NO_DATA || _doserrno == ERROR_BROKEN_PIPE) && isPipe) {
+            if (errno == ENOSPC && _doserrno == 0 && ::GetFileType(handle) == FILE_TYPE_PIPE) errno = EAGAIN;
+            if ((_doserrno == ERROR_NO_DATA || _doserrno == ERROR_BROKEN_PIPE) && ::GetFileType(handle) == FILE_TYPE_PIPE) {
                 errno = EPIPE;
                 File::NoteBrokenPipeWrite();
             }
