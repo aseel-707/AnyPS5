@@ -304,8 +304,6 @@ ShaderRecompiler::RecompileResult Recompile(AgcDriver::VulkanDevice& device, std
     return ShaderRecompiler::Recompile(request);
 }
 
-// With APS5_COLD_INDIRECT_PREBUILD=1 a cold dispatch the CPU check finds empty starts its pipeline in the
-// background, so the next dispatches of the program skip the CPU check and run through the GPU path.
 void RunColdPrebuild(Slot& slot) {
     ScopedEnvironment zeroThreshold("APS5_COLD_INDIRECT_CHECK_WORDS", "0");
     for (const auto initiator : {GroupCounts, ThreadDimensions}) {

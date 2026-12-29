@@ -91,11 +91,6 @@ std::size_t ColdIndirectCheckWords() {
     return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{32768};
 }
 
-// APS5_COLD_INDIRECT_PREBUILD=1: a cold indirect dispatch the CPU check found empty starts building its
-// compute pipeline in the background. Without it, a program whose arguments stay empty never gets a
-// pipeline, so every one of its dispatches reads the arguments on the CPU again, and that read waits
-// for the GPU work that writes them. Once the pipeline is ready the dispatch takes the GPU indirect
-// path and the GPU skips the empty work itself.
 bool ColdIndirectPrebuild() {
     static const bool enabled = [] {
         const char* text = std::getenv("APS5_COLD_INDIRECT_PREBUILD");
