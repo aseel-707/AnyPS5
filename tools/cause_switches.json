@@ -12,6 +12,18 @@
     "description": "Raises the SPIR-V word threshold so cold indirect dispatches skip the host argument readback wait and build the compute pipeline normally."
   },
   {
+    "timer": "Recorder.FinishUpTo",
+    "reason": null,
+    "context": "Vulkan.CheckColdIndirectArguments",
+    "environment": "APS5_COLD_INDIRECT_CHECK_WORDS",
+    "value_a": "32768",
+    "value_b": "18446744073709551615",
+    "source_file": "core/libs/prx/libSceAgcDriver/Execution/src/Driver/Dispatch/Dispatch.cpp",
+    "changes_pipelines": true,
+    "safe_for_play": true,
+    "description": "Raises the SPIR-V word threshold so cold indirect dispatches skip the host argument readback finish/wait and build the compute pipeline normally."
+  },
+  {
     "timer": "Recorder.SyncThrough.wait",
     "reason": "capture",
     "context": null,
