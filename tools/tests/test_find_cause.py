@@ -766,6 +766,130 @@ class FindCauseTests(unittest.TestCase):
         self.assertEqual(missing["verdict"], "UNCERTAIN")
         self.assertIn("305_420", missing["reason"])
 
+    def test_context_split_small_inside_large_outside_starts_no_experiment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trace_path = root / "aps5-trace-split-small.json.gz"
+            json_out = root / "split-small.json"
+            write_trace_gz(
+                trace_path,
+                [
+                    {"name": "thread_name", "ph": "M", "tid": 1, "ts": 0, "args": {"name": "queue worker 0x0"}},
+                    {"name": "present", "ph": "i", "tid": 1, "ts": 0.0, "args": {"present": 1}},
+                    {"name": "Vulkan.CheckColdIndirectArguments", "ph": "X", "tid": 1, "ts": 1000.0, "dur": 2000.0},
+                    {"name": "Recorder.FinishUpTo", "ph": "X", "tid": 1, "ts": 1200.0, "dur": 1000.0},
+                    {"name": "Driver.Draw", "ph": "X", "tid": 1, "ts": 10000.0, "dur": 210000.0},
+                    {"name": "Recorder.FinishUpTo", "ph": "X", "tid": 1, "ts": 12000.0, "dur": 200000.0},
+                    {"name": "present", "ph": "i", "tid": 1, "ts": 250000.0, "args": {"present": 2}},
+                    {"name": "Vulkan.CheckColdIndirectArguments", "ph": "X", "tid": 1, "ts": 251000.0, "dur": 2000.0},
+                    {"name": "Recorder.FinishUpTo", "ph": "X", "tid": 1, "ts": 251200.0, "dur": 1000.0},
+                    {"name": "Driver.Draw", "ph": "X", "tid": 1, "ts": 260000.0, "dur": 210000.0},
+                    {"name": "Recorder.FinishUpTo", "ph": "X", "tid": 1, "ts": 262000.0, "dur": 200000.0},
+                    {"name": "present window end", "ph": "i", "tid": 1, "ts": 500000.0},
+                ],
+            )
+            ranking = find_cause.rank_trace_waits(trace_path, top=None)
+            finish_rows = [s for s in ranking["suspects"] if s["timer"] == "Recorder.FinishUpTo"]
+            self.assertEqual(len(finish_rows), 2)
+            self.assertEqual(finish_rows[0]["rank"], 1)
+            self.assertAlmostEqual(finish_rows[0]["ms_per_frame"], 200.0, places=1)
+            self.assertIsNone(finish_rows[0]["matched_context"])
+            self.assertEqual(finish_rows[0]["contexts"], ["Driver.Draw"])
+            self.assertEqual(finish_rows[1]["rank"], 2)
+            self.assertAlmostEqual(finish_rows[1]["ms_per_frame"], 1.0, places=1)
+            self.assertEqual(finish_rows[1]["matched_context"], "Vulkan.CheckColdIndirectArguments")
+            self.assertAlmostEqual(sum(r["ms_per_frame"] for r in finish_rows), 201.0, places=1)
+
+            stdout = io.StringIO()
+            with mock.patch.object(find_cause.subprocess, "run") as mock_subproc, redirect_stdout(stdout):
+                rc = find_cause.main([str(trace_path), "--json-out", str(json_out)])
+            self.assertEqual(rc, 0)
+            mock_subproc.assert_not_called()
+            saved = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(saved["planned_game_starts"], 0)
+            self.assertEqual(len(saved["experiments"]), 0)
+            by_ctx = {r["matched_context"]: r for r in saved["results"] if r["timer"] == "Recorder.FinishUpTo"}
+            self.assertEqual(len(by_ctx), 2)
+            self.assertIsNone(by_ctx[None]["switch"])
+            self.assertEqual(by_ctx[None]["verdict"], "SUSPECT ONLY")
+            self.assertAlmostEqual(by_ctx[None]["ms_per_frame"], 200.0, places=1)
+            self.assertEqual(by_ctx["Vulkan.CheckColdIndirectArguments"]["verdict"], "SUSPECT ONLY")
+            self.assertEqual(by_ctx["Vulkan.CheckColdIndirectArguments"]["planned_game_starts"], 0)
+            self.assertAlmostEqual(by_ctx["Vulkan.CheckColdIndirectArguments"]["ms_per_frame"], 1.0, places=1)
+
+    def test_context_split_large_inside_and_outside_plans_only_inside_and_sums_total(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cases = [
+                ("finish", "Recorder.FinishUpTo", "Recorder.FinishUpTo", None),
+                ("sync", "Recorder.SyncThrough.wait.indirect-args", "Recorder.SyncThrough.wait", "indirect-args"),
+            ]
+            for label, slice_name, timer_name, reason_name in cases:
+                trace_path = root / f"aps5-trace-split-{label}.json.gz"
+                json_out = root / f"split-{label}.json"
+                write_trace_gz(
+                    trace_path,
+                    [
+                        {"name": "thread_name", "ph": "M", "tid": 1, "ts": 0, "args": {"name": "queue worker 0x0"}},
+                        {"name": "present", "ph": "i", "tid": 1, "ts": 0.0, "args": {"present": 1}},
+                        {"name": "Vulkan.CheckColdIndirectArguments", "ph": "X", "tid": 1, "ts": 1000.0, "dur": 95000.0},
+                        {"name": slice_name, "ph": "X", "tid": 1, "ts": 2000.0, "dur": 90000.0},
+                        {"name": "Driver.Draw", "ph": "X", "tid": 1, "ts": 100000.0, "dur": 210000.0},
+                        {"name": slice_name, "ph": "X", "tid": 1, "ts": 102000.0, "dur": 200000.0},
+                        {"name": "present", "ph": "i", "tid": 1, "ts": 350000.0, "args": {"present": 2}},
+                        {"name": "Vulkan.CheckColdIndirectArguments", "ph": "X", "tid": 1, "ts": 351000.0, "dur": 95000.0},
+                        {"name": slice_name, "ph": "X", "tid": 1, "ts": 352000.0, "dur": 90000.0},
+                        {"name": "Driver.Draw", "ph": "X", "tid": 1, "ts": 450000.0, "dur": 210000.0},
+                        {"name": slice_name, "ph": "X", "tid": 1, "ts": 452000.0, "dur": 200000.0},
+                        {"name": "present window end", "ph": "i", "tid": 1, "ts": 700000.0},
+                    ],
+                )
+                stdout = io.StringIO()
+                with mock.patch.object(find_cause.subprocess, "run") as mock_subproc, redirect_stdout(stdout):
+                    rc = find_cause.main([str(trace_path), "--json-out", str(json_out)])
+                self.assertEqual(rc, 0)
+                mock_subproc.assert_not_called()
+                saved = json.loads(json_out.read_text(encoding="utf-8"))
+                rows = [r for r in saved["results"] if r["timer"] == timer_name and r["reason_key"] == reason_name]
+                self.assertEqual(len(rows), 2)
+                self.assertAlmostEqual(sum(r["ms_per_frame"] for r in rows), 290.0, places=1)
+                self.assertEqual(saved["planned_game_starts"], 6)
+                self.assertEqual(len(saved["experiments"]), 1)
+                outside = next(r for r in rows if r["matched_context"] is None)
+                inside = next(r for r in rows if r["matched_context"] == "Vulkan.CheckColdIndirectArguments")
+                self.assertEqual(outside["rank"], 1)
+                self.assertAlmostEqual(outside["ms_per_frame"], 200.0, places=1)
+                self.assertIsNone(outside["switch"])
+                self.assertEqual(outside["verdict"], "SUSPECT ONLY")
+                self.assertEqual(inside["rank"], 2)
+                self.assertAlmostEqual(inside["ms_per_frame"], 90.0, places=1)
+                self.assertEqual(inside["switch"]["environment"], "APS5_COLD_INDIRECT_CHECK_WORDS")
+                self.assertEqual(inside["planned_game_starts"], 6)
+
+    def test_real_trace_fixture_finish_up_to_split_sums_to_unsplit_total(self):
+        fixture = TOOLS_DIR / "tests" / "fixtures" / "find_cause_menu_2frames.json.gz"
+        unsplit = find_cause.rank_trace_waits(fixture, top=None, switches=())
+        split = find_cause.rank_trace_waits(fixture, top=None)
+        unsplit_by_thread = {}
+        for item in unsplit["suspects"]:
+            if item["timer"] == "Recorder.FinishUpTo":
+                unsplit_by_thread[item["thread"]] = item["ms_per_frame"]
+        split_by_thread = {}
+        for item in split["suspects"]:
+            if item["timer"] == "Recorder.FinishUpTo":
+                split_by_thread[item["thread"]] = split_by_thread.get(item["thread"], 0.0) + item["ms_per_frame"]
+        self.assertEqual(set(split_by_thread.keys()), set(unsplit_by_thread.keys()))
+        for thread_name, expected_ms in unsplit_by_thread.items():
+            self.assertAlmostEqual(split_by_thread[thread_name], expected_ms, places=2)
+        inside_rows = [
+            item
+            for item in split["suspects"]
+            if item["timer"] == "Recorder.FinishUpTo"
+            and item["matched_context"] == "Vulkan.CheckColdIndirectArguments"
+        ]
+        self.assertEqual(len(inside_rows), 1)
+        self.assertGreater(inside_rows[0]["ms_per_frame"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

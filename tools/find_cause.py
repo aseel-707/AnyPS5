@@ -106,7 +106,19 @@ def _frames_overlapping(frame_starts, frame_ends, begin, end):
     return range(first, last)
 
 
-def rank_trace_waits(trace_path, *, frame_window=None, top=DEFAULT_TOP):
+def _switch_contexts_by_timer(switches):
+    mapping = collections.defaultdict(set)
+    for entry in switches or ():
+        context = entry.get("context")
+        if context:
+            mapping[(entry["timer"], entry.get("reason"))].add(context)
+    return mapping
+
+
+def rank_trace_waits(trace_path, *, frame_window=None, top=DEFAULT_TOP, switches=None):
+    if switches is None:
+        switches = load_cause_switches() if DEFAULT_SWITCHES_PATH.is_file() else ()
+    switch_contexts = _switch_contexts_by_timer(switches)
     path = Path(trace_path)
     try:
         trace = trace_digest.load_trace(path, include_batches=False)
@@ -154,7 +166,16 @@ def rank_trace_waits(trace_path, *, frame_window=None, top=DEFAULT_TOP):
         if self_us <= 0.0:
             return
         timer, reason = split_timer_and_reason(name)
-        key = (thread_name, timer, reason)
+        candidate_contexts = set(switch_contexts.get((timer, reason), ()))
+        if reason is not None:
+            candidate_contexts.update(switch_contexts.get((timer, None), ()))
+        matched_context = None
+        if candidate_contexts:
+            for ctx in reversed(outer_contexts):
+                if ctx in candidate_contexts:
+                    matched_context = ctx
+                    break
+        key = (thread_name, timer, reason, matched_context)
         acc = groups.get(key)
         if acc is None:
             acc = {
@@ -205,7 +226,7 @@ def rank_trace_waits(trace_path, *, frame_window=None, top=DEFAULT_TOP):
         threads_wait[thread_name] = round(wait_ms, 3)
 
     suspects = []
-    for (thread_name, timer, reason), acc in groups.items():
+    for (thread_name, timer, reason, matched_context), acc in groups.items():
         ms_per_frame = acc["total_us"] / 1000.0 / frame_count
         contexts = [
             ctx
@@ -216,6 +237,7 @@ def rank_trace_waits(trace_path, *, frame_window=None, top=DEFAULT_TOP):
                 "thread": thread_name,
                 "timer": timer,
                 "reason": reason,
+                "matched_context": matched_context,
                 "contexts": contexts,
                 "ms_per_frame": round(ms_per_frame, 3),
                 "count": acc["count"],
@@ -226,7 +248,15 @@ def rank_trace_waits(trace_path, *, frame_window=None, top=DEFAULT_TOP):
             }
         )
 
-    suspects.sort(key=lambda item: (-item["ms_per_frame"], item["thread"], item["timer"], item["reason"] or ""))
+    suspects.sort(
+        key=lambda item: (
+            -item["ms_per_frame"],
+            item["thread"],
+            item["timer"],
+            item["reason"] or "",
+            item["matched_context"] or "",
+        )
+    )
     for rank, item in enumerate(suspects, 1):
         item["rank"] = rank
     if top is not None and top >= 0:
@@ -295,8 +325,12 @@ def match_switch(suspect, switches):
         if suspect["timer"] == entry["timer"]:
             if entry_reason is not None and suspect["reason"] != entry_reason:
                 continue
-            if entry_context is not None and entry_context not in contexts:
-                continue
+            if entry_context is not None:
+                if "matched_context" in suspect:
+                    if suspect["matched_context"] != entry_context:
+                        continue
+                elif entry_context not in contexts:
+                    continue
             score = 2 if entry_context is not None else 1
             reason_score = 1 if entry_reason is not None else 0
             exact_matches.append((score, reason_score, entry))
@@ -855,7 +889,7 @@ def main(argv=None):
         effective_target_flip = max(int(args.target_flip), mw_end + 5)
         _validate_env_common(args.env_common)
         switches = load_cause_switches(args.switches)
-        ranking = rank_trace_waits(args.trace, frame_window=args.frames, top=None)
+        ranking = rank_trace_waits(args.trace, frame_window=args.frames, top=None, switches=switches)
     except (TraceAnalysisError, ValueError, OSError, json.JSONDecodeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -895,6 +929,7 @@ def main(argv=None):
             "thread": suspect["thread"],
             "timer": suspect["timer"],
             "reason_key": suspect["reason"],
+            "matched_context": suspect.get("matched_context"),
             "contexts": suspect["contexts"],
             "ms_per_frame": suspect["ms_per_frame"],
             "count": suspect["count"],
