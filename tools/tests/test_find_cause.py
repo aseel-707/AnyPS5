@@ -662,11 +662,10 @@ class FindCauseTests(unittest.TestCase):
         self.assertEqual(relaxed["verdict"], "CONFIRMED")
 
     def test_real_trace_fixture_ranks_finish_up_to_and_matches_cold_indirect(self):
-        fixture = TOOLS_DIR / "tests" / "fixtures" / "find_cause_menu_2frames.json.gz"
+        fixture = TOOLS_DIR / "tests" / "fixtures" / "find_cause_menu_frame.json"
         self.assertTrue(fixture.is_file())
-        self.assertLess(fixture.stat().st_size, 200 * 1024)
-        with gzip.open(fixture, "rt", encoding="utf-8") as handle:
-            raw_text = handle.read().lower()
+        self.assertLess(fixture.stat().st_size, 100 * 1024)
+        raw_text = fixture.read_text(encoding="utf-8").lower()
         for token in ("users", "talal", "workspace", "claude", "c:\\", "d:\\", "e:\\", "c:/", "d:/", "e:/"):
             self.assertNotIn(token, raw_text)
 
@@ -867,7 +866,7 @@ class FindCauseTests(unittest.TestCase):
                 self.assertEqual(inside["planned_game_starts"], 6)
 
     def test_real_trace_fixture_finish_up_to_split_sums_to_unsplit_total(self):
-        fixture = TOOLS_DIR / "tests" / "fixtures" / "find_cause_menu_2frames.json.gz"
+        fixture = TOOLS_DIR / "tests" / "fixtures" / "find_cause_menu_frame.json"
         unsplit = find_cause.rank_trace_waits(fixture, top=None, switches=())
         split = find_cause.rank_trace_waits(fixture, top=None)
         unsplit_by_thread = {}
