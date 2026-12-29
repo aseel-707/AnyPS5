@@ -1,0 +1,478 @@
+import gzip
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+TOOLS_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = TOOLS_DIR.parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import find_cause
+
+
+def write_trace_gz(path, events):
+    payload = json.dumps({"traceEvents": events}).encode("utf-8")
+    with gzip.open(path, "wb") as handle:
+        handle.write(payload)
+
+
+def make_experiment_payload(a_values, b_values, *, fairness_status="VALID", invalid_reasons=(), warnings=(), stop_a="target flip 305", stop_b="target flip 305"):
+    runs = []
+    for idx, val in enumerate(a_values, 1):
+        runs.append(
+            {
+                "run": f"exp-a-{idx}",
+                "arm": "A",
+                "ms_per_flip": {"180_200": val, "200_240": val, "240_300": val},
+                "stop": stop_a,
+            }
+        )
+    for idx, val in enumerate(b_values, 1):
+        runs.append(
+            {
+                "run": f"exp-b-{idx}",
+                "arm": "B",
+                "ms_per_flip": {"180_200": val, "200_240": val, "240_300": val},
+                "stop": stop_b,
+            }
+        )
+    return {
+        "runs": runs,
+        "fairness": {
+            "status": fairness_status,
+            "invalid_reasons": list(invalid_reasons),
+            "warnings": list(warnings),
+        },
+    }
+
+
+class FindCauseTests(unittest.TestCase):
+    def test_repeated_per_frame_wait_ranks_above_single_spike(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_path = Path(tmp) / "aps5-trace-repeat.json.gz"
+            events = [
+                {"name": "thread_name", "ph": "M", "tid": 1, "ts": 0, "args": {"name": "queue worker 0x0"}},
+            ]
+            for frame in range(5):
+                start = frame * 500000.0
+                events.append({"name": "present", "ph": "i", "tid": 1, "ts": start, "args": {"present": frame + 1}})
+                events.append({"name": "Vulkan.CheckColdIndirectArguments", "ph": "X", "tid": 1, "ts": start + 10000.0, "dur": 85000.0})
+                events.append({"name": "Recorder.SyncThrough.wait.indirect-args", "ph": "X", "tid": 1, "ts": start + 12000.0, "dur": 80000.0})
+                if frame == 0:
+                    events.append({"name": "Graphics.Wait", "ph": "X", "tid": 1, "ts": start + 100000.0, "dur": 300000.0})
+            events.append({"name": "present window end", "ph": "i", "tid": 1, "ts": 2500000.0})
+            write_trace_gz(trace_path, events)
+
+            ranking = find_cause.rank_trace_waits(trace_path, top=3)
+            self.assertEqual(ranking["frame_count"], 5)
+            self.assertAlmostEqual(ranking["frame_ms"], 500.0, places=1)
+            self.assertAlmostEqual(ranking["unexplained_ms"], 355.0, places=1)
+            self.assertEqual(len(ranking["suspects"]), 2)
+            first, second = ranking["suspects"]
+            self.assertEqual(first["timer"], "Recorder.SyncThrough.wait")
+            self.assertEqual(first["reason"], "indirect-args")
+            self.assertEqual(first["contexts"], ["Vulkan.CheckColdIndirectArguments"])
+            self.assertAlmostEqual(first["ms_per_frame"], 80.0, places=1)
+            self.assertEqual(first["frames_hit"], 5)
+            self.assertEqual(second["timer"], "Graphics.Wait")
+            self.assertAlmostEqual(second["ms_per_frame"], 60.0, places=1)
+            self.assertAlmostEqual(second["max_single_ms"], 300.0, places=1)
+
+    def test_nested_waits_counted_once_and_threads_kept_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_path = Path(tmp) / "aps5-trace-nested.json.gz"
+            events = [
+                {"name": "thread_name", "ph": "M", "tid": 1, "ts": 0, "args": {"name": "queue worker 0x0"}},
+                {"name": "thread_name", "ph": "M", "tid": 2, "ts": 0, "args": {"name": "draw committer"}},
+                {"name": "present", "ph": "i", "tid": 1, "ts": 0.0, "args": {"present": 1}},
+                {"name": "Recorder.WaitSerial", "ph": "X", "tid": 1, "ts": 10000.0, "dur": 100000.0},
+                {"name": "Vulkan.CheckColdIndirectArguments", "ph": "X", "tid": 1, "ts": 15000.0, "dur": 90000.0},
+                {"name": "Recorder.SyncThrough.wait.indirect-args", "ph": "X", "tid": 1, "ts": 20000.0, "dur": 80000.0},
+                {"name": "GpuMutex.wait.hook", "ph": "X", "tid": 2, "ts": 20000.0, "dur": 50000.0},
+                {"name": "present window end", "ph": "i", "tid": 1, "ts": 200000.0},
+            ]
+            write_trace_gz(trace_path, events)
+
+            ranking = find_cause.rank_trace_waits(trace_path, top=5)
+            by_key = {(s["thread"], s["timer"], s["reason"]): s for s in ranking["suspects"]}
+            inner = by_key[("queue worker 0x0", "Recorder.SyncThrough.wait", "indirect-args")]
+            outer = by_key[("queue worker 0x0", "Recorder.WaitSerial", None)]
+            other = by_key[("draw committer", "GpuMutex.wait", "hook")]
+            self.assertAlmostEqual(inner["ms_per_frame"], 80.0, places=1)
+            self.assertIn("Vulkan.CheckColdIndirectArguments", inner["contexts"])
+            self.assertIn("Recorder.WaitSerial", inner["contexts"])
+            self.assertAlmostEqual(outer["ms_per_frame"], 20.0, places=1)
+            self.assertAlmostEqual(other["ms_per_frame"], 50.0, places=1)
+            threads = {t["thread"]: t["wait_ms_per_frame"] for t in ranking["threads"]}
+            self.assertAlmostEqual(threads["queue worker 0x0"], 100.0, places=1)
+            self.assertAlmostEqual(threads["draw committer"], 50.0, places=1)
+
+    def test_lost_events_and_empty_frame_window_stop_with_clear_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lost_path = Path(tmp) / "aps5-trace-lost.json.gz"
+            write_trace_gz(
+                lost_path,
+                [
+                    {"name": "thread_name", "ph": "M", "tid": 1, "ts": 0, "args": {"name": "queue worker 0x0"}},
+                    {"name": "trace buffer full", "ph": "i", "tid": 1, "ts": 1000.0, "args": {"events_lost": 5}},
+                    {"name": "present", "ph": "i", "tid": 1, "ts": 0.0, "args": {"present": 1}},
+                    {"name": "present window end", "ph": "i", "tid": 1, "ts": 16667.0},
+                ],
+            )
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                rc = find_cause.main([str(lost_path)])
+            self.assertEqual(rc, 2)
+            self.assertIn("lost 5 event", stderr.getvalue())
+
+            empty_path = Path(tmp) / "aps5-trace-empty.json.gz"
+            write_trace_gz(
+                empty_path,
+                [
+                    {"name": "thread_name", "ph": "M", "tid": 1, "ts": 0, "args": {"name": "queue worker 0x0"}},
+                    {"name": "present", "ph": "i", "tid": 1, "ts": 0.0, "args": {"present": 1}},
+                ],
+            )
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                rc = find_cause.main([str(empty_path)])
+            self.assertEqual(rc, 2)
+            self.assertIn("no complete frames", stderr.getvalue())
+
+    def test_known_answer_confirmed_verdict(self):
+        switches = find_cause.load_cause_switches()
+        cold_switch = switches[0]
+        payload = make_experiment_payload(
+            [522.0, 543.0],
+            [460.0, 429.0],
+            fairness_status="WARN",
+            warnings=["pipeline journal counts differ"],
+        )
+        verdict = find_cause.evaluate_verdict(payload, repeats=2, metric="240_300", returncode=0, switch=cold_switch)
+        self.assertEqual(verdict["verdict"], "CONFIRMED")
+        self.assertAlmostEqual(verdict["saved_ms"], 88.0, places=1)
+        self.assertEqual(verdict["a_range"], [522.0, 543.0])
+        self.assertEqual(verdict["b_range"], [429.0, 460.0])
+        self.assertEqual(verdict["fairness_warnings"], ["pipeline journal counts differ"])
+
+        report = {
+            "dry_run": False,
+            "planned_game_starts": 6,
+            "ranking": {
+                "trace": "trace.json.gz",
+                "frame_count": 5,
+                "frame_ms": 530.0,
+                "unexplained_ms": 100.0,
+                "threads": [{"thread": "queue worker 0x0", "wait_ms_per_frame": 80.0}],
+            },
+            "results": [
+                {
+                    "thread": "queue worker 0x0",
+                    "timer": "Recorder.SyncThrough.wait",
+                    "reason_key": "indirect-args",
+                    "contexts": ["Vulkan.CheckColdIndirectArguments"],
+                    "ms_per_frame": 80.0,
+                    "source_file": "core/libs/prx/libSceAgcDriver/Graphics/src/Recorder.cpp",
+                    "switch": cold_switch,
+                    "command": ["python", "experiment_runner.py"],
+                    "planned_game_starts": 6,
+                    "verdict": verdict["verdict"],
+                    "verdict_reason": verdict["reason"],
+                    "fairness_status": verdict["fairness_status"],
+                    "fairness_warnings": verdict["fairness_warnings"],
+                    "diagnostic_only": verdict["diagnostic_only"],
+                    "a_range": verdict["a_range"],
+                    "b_range": verdict["b_range"],
+                    "saved_ms": verdict["saved_ms"],
+                }
+            ],
+        }
+        md = find_cause.format_markdown_report(report)
+        first_line = md.splitlines()[0]
+        self.assertTrue(first_line.startswith("Confirmed cause:"))
+        self.assertIn("88.0 ms/frame saved", first_line)
+        self.assertIn("pipeline journal counts differ", md)
+
+    def test_overlapping_arms_and_not_the_cause(self):
+        sw = find_cause.load_cause_switches()[0]
+        overlap = find_cause.evaluate_verdict(
+            make_experiment_payload([450.0, 580.0], [420.0, 510.0]),
+            repeats=2,
+            switch=sw,
+        )
+        self.assertNotEqual(overlap["verdict"], "CONFIRMED")
+        self.assertEqual(overlap["verdict"], "UNCERTAIN")
+
+        flat = find_cause.evaluate_verdict(
+            make_experiment_payload([500.0, 504.0], [499.0, 503.0]),
+            repeats=2,
+            switch=sw,
+        )
+        self.assertEqual(flat["verdict"], "NOT THE CAUSE")
+
+        slower = find_cause.evaluate_verdict(
+            make_experiment_payload([500.0, 505.0], [530.0, 535.0]),
+            repeats=2,
+            switch=sw,
+        )
+        self.assertEqual(slower["verdict"], "NOT THE CAUSE")
+
+    def test_invalid_fairness_crashed_run_missing_run_and_unreadable_result_give_uncertain(self):
+        sw = find_cause.load_cause_switches()[0]
+
+        invalid = find_cause.evaluate_verdict(
+            make_experiment_payload([522.0, 543.0], [460.0, 429.0], fairness_status="INVALID", invalid_reasons=["cold arm"]),
+            repeats=2,
+            switch=sw,
+        )
+        self.assertEqual(invalid["verdict"], "UNCERTAIN")
+        self.assertIn("cold arm", invalid["reason"])
+
+        crashed = find_cause.evaluate_verdict(
+            make_experiment_payload([522.0, 543.0], [460.0, 429.0], stop_b="exited"),
+            repeats=2,
+            switch=sw,
+        )
+        self.assertEqual(crashed["verdict"], "UNCERTAIN")
+        self.assertIn("crashed or failed", crashed["reason"])
+
+        missing = find_cause.evaluate_verdict(
+            make_experiment_payload([522.0, 543.0], [460.0]),
+            repeats=2,
+            switch=sw,
+        )
+        self.assertEqual(missing["verdict"], "UNCERTAIN")
+        self.assertIn("missing run", missing["reason"])
+
+        unreadable = find_cause.evaluate_verdict(None, repeats=2, returncode=0, switch=sw)
+        self.assertEqual(unreadable["verdict"], "UNCERTAIN")
+        self.assertIn("unreadable", unreadable["reason"])
+
+        nonzero = find_cause.evaluate_verdict(
+            make_experiment_payload([522.0, 543.0], [460.0, 429.0]),
+            repeats=2,
+            returncode=1,
+            switch=sw,
+        )
+        self.assertEqual(nonzero["verdict"], "UNCERTAIN")
+
+    def test_suspect_without_switch_and_diagnostic_only_switch(self):
+        switches = find_cause.load_cause_switches()
+        unmatched = {
+            "thread": "present",
+            "timer": "Vulkan.BindlessPresentWait",
+            "reason": None,
+            "contexts": [],
+            "ms_per_frame": 25.0,
+            "source_file": find_cause.TIMER_SOURCE_FILES["Vulkan.BindlessPresentWait"],
+        }
+        self.assertIsNone(find_cause.match_switch(unmatched, switches))
+        verdict = find_cause.evaluate_verdict(None, switch=None)
+        self.assertEqual(verdict["verdict"], "SUSPECT ONLY")
+
+        diag_switch = next(item for item in switches if item["environment"] == "APS5_WRITE_EVIDENCE_AFTER")
+        self.assertFalse(diag_switch["safe_for_play"])
+        diag_verdict = find_cause.evaluate_verdict(
+            make_experiment_payload([522.0, 543.0], [460.0, 429.0]),
+            repeats=2,
+            switch=diag_switch,
+        )
+        self.assertTrue(diag_verdict["diagnostic_only"])
+
+        report = {
+            "dry_run": False,
+            "planned_game_starts": 6,
+            "ranking": {
+                "trace": "trace.json.gz",
+                "frame_count": 2,
+                "frame_ms": 500.0,
+                "unexplained_ms": 100.0,
+                "threads": [],
+            },
+            "results": [
+                {
+                    "thread": "present",
+                    "timer": "Vulkan.BindlessPresentWait",
+                    "reason_key": None,
+                    "contexts": [],
+                    "ms_per_frame": 25.0,
+                    "source_file": unmatched["source_file"],
+                    "switch": None,
+                    "command": None,
+                    "planned_game_starts": 0,
+                    "verdict": "SUSPECT ONLY",
+                    "verdict_reason": "no matching switch",
+                    "fairness_status": None,
+                    "fairness_warnings": [],
+                    "diagnostic_only": False,
+                },
+                {
+                    "thread": "queue worker 0x0",
+                    "timer": "Recorder.SyncThrough.wait",
+                    "reason_key": "capture",
+                    "contexts": [],
+                    "ms_per_frame": 40.0,
+                    "source_file": diag_switch["source_file"],
+                    "switch": diag_switch,
+                    "command": ["python", "experiment_runner.py"],
+                    "planned_game_starts": 6,
+                    "verdict": diag_verdict["verdict"],
+                    "verdict_reason": diag_verdict["reason"],
+                    "fairness_status": "VALID",
+                    "fairness_warnings": [],
+                    "diagnostic_only": True,
+                    "a_range": diag_verdict["a_range"],
+                    "b_range": diag_verdict["b_range"],
+                    "saved_ms": diag_verdict["saved_ms"],
+                },
+            ],
+        }
+        md = find_cause.format_markdown_report(report)
+        self.assertIn("SUSPECT ONLY", md)
+        self.assertIn("VulkanDevice.cpp", md)
+        self.assertIn("diagnosis only, not a fix", md)
+
+    def test_dry_run_starts_no_process_and_command_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trace_path = root / "aps5-trace-dry.json.gz"
+            json_out = root / "report.json"
+            write_trace_gz(
+                trace_path,
+                [
+                    {"name": "thread_name", "ph": "M", "tid": 1, "ts": 0, "args": {"name": "queue worker 0x0"}},
+                    {"name": "present", "ph": "i", "tid": 1, "ts": 0.0, "args": {"present": 1}},
+                    {"name": "Vulkan.CheckColdIndirectArguments", "ph": "X", "tid": 1, "ts": 5000.0, "dur": 85000.0},
+                    {"name": "Recorder.SyncThrough.wait.indirect-args", "ph": "X", "tid": 1, "ts": 6000.0, "dur": 80000.0},
+                    {"name": "Recorder.SyncThrough.wait.capture", "ph": "X", "tid": 1, "ts": 100000.0, "dur": 30000.0},
+                    {"name": "present window end", "ph": "i", "tid": 1, "ts": 200000.0},
+                ],
+            )
+            stdout = io.StringIO()
+            with mock.patch.object(find_cause.subprocess, "run") as mock_subproc, redirect_stdout(stdout):
+                rc = find_cause.main(
+                    [
+                        str(trace_path),
+                        "--guard-mib",
+                        "20480",
+                        "--lock-file",
+                        str(root / "lock.txt"),
+                        "--cache-dir-a",
+                        str(root / "cache-a"),
+                        "--out-root",
+                        str(root / "out"),
+                        "--json-out",
+                        str(json_out),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            mock_subproc.assert_not_called()
+            text = stdout.getvalue()
+            self.assertIn("dry run", text)
+            self.assertIn("Planned game starts: 12 (0 executed)", text)
+
+            payload = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertTrue(payload["dry_run"])
+            cmd_cold = payload["results"][0]["command"]
+            self.assertIn("--separate-warmup", cmd_cold)
+            self.assertIn("--tested-setting", cmd_cold)
+            self.assertIn("APS5_COLD_INDIRECT_CHECK_WORDS", cmd_cold)
+            self.assertIn("20480", cmd_cold)
+            self.assertIn(str(root / "lock.txt"), cmd_cold)
+            self.assertIn(str(root / "cache-a"), cmd_cold)
+            self.assertIn(str(root / "out"), cmd_cold)
+
+            cmd_capture = payload["results"][1]["command"]
+            self.assertNotIn("--separate-warmup", cmd_capture)
+            self.assertIn("APS5_WRITE_EVIDENCE_AFTER", cmd_capture)
+
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                rc_trace = find_cause.main([str(trace_path), "--env-common", "APS5_TRACE_FRAMES=5"])
+            self.assertEqual(rc_trace, 2)
+            self.assertIn("forbidden on timed runs", stderr.getvalue())
+
+    def test_run_mode_with_fake_runner_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trace_path = root / "aps5-trace-run.json.gz"
+            write_trace_gz(
+                trace_path,
+                [
+                    {"name": "thread_name", "ph": "M", "tid": 1, "ts": 0, "args": {"name": "queue worker 0x0"}},
+                    {"name": "present", "ph": "i", "tid": 1, "ts": 0.0, "args": {"present": 1}},
+                    {"name": "Vulkan.CheckColdIndirectArguments", "ph": "X", "tid": 1, "ts": 5000.0, "dur": 85000.0},
+                    {"name": "Recorder.SyncThrough.wait.indirect-args", "ph": "X", "tid": 1, "ts": 6000.0, "dur": 80000.0},
+                    {"name": "present window end", "ph": "i", "tid": 1, "ts": 200000.0},
+                ],
+            )
+            fake_runner = root / "fake_runner.py"
+            fake_payload = make_experiment_payload(
+                [522.0, 543.0],
+                [460.0, 429.0],
+                fairness_status="WARN",
+                warnings=["different pipeline counts across arms"],
+            )
+            fake_runner.write_text(
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "idx = sys.argv.index('--json-out')\n"
+                "out = Path(sys.argv[idx + 1])\n"
+                "out.parent.mkdir(parents=True, exist_ok=True)\n"
+                f"out.write_text({json.dumps(json.dumps(fake_payload))}, encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            json_out = root / "summary.json"
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                rc = find_cause.main(
+                    [
+                        str(trace_path),
+                        "--run",
+                        "--runner",
+                        str(fake_runner),
+                        "--game-dir",
+                        str(root / "game"),
+                        "--libs-backup",
+                        str(root / "backup"),
+                        "--base-libs",
+                        str(root / "base"),
+                        "--driver-a",
+                        str(root / "driver.prx"),
+                        "--cache-dir-a",
+                        str(root / "cache-a"),
+                        "--out-root",
+                        str(root / "out"),
+                        "--log",
+                        str(root / "exp.jsonl"),
+                        "--json-out",
+                        str(json_out),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            text = stdout.getvalue()
+            self.assertTrue(text.splitlines()[0].startswith("Confirmed cause:"))
+            self.assertIn("different pipeline counts across arms", text)
+            saved = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertFalse(saved["dry_run"])
+            self.assertEqual(saved["results"][0]["verdict"], "CONFIRMED")
+
+    def test_cause_switches_exist_in_environment_md_and_source_files_exist(self):
+        env_md = (REPO_ROOT / "docs" / "dev" / "ENVIRONMENT.md").read_text(encoding="utf-8")
+        switches = find_cause.load_cause_switches()
+        self.assertGreaterEqual(len(switches), 1)
+        for entry in switches:
+            self.assertIn(f"| `{entry['environment']}` |", env_md)
+            self.assertTrue((REPO_ROOT / entry["source_file"]).is_file(), f"missing source file: {entry['source_file']}")
+        for source_file in find_cause.TIMER_SOURCE_FILES.values():
+            self.assertTrue((REPO_ROOT / source_file).is_file(), f"missing timer source file: {source_file}")
+
+
+if __name__ == "__main__":
+    unittest.main()
