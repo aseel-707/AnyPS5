@@ -580,21 +580,21 @@ def copy_cache_tree(src, dst, *, min_free_bytes=DEFAULT_MIN_FREE_DISK_MIB * 1024
     return dst_path
 
 
-def read_pipeline_journal_counts(journal_path):
+def _scan_pipeline_journal(journal_path):
     path = Path(journal_path)
     if not path.is_file():
-        return {"pipelines": None, "modules": None}
+        return None
     try:
         size = path.stat().st_size
         if size < PIPELINE_JOURNAL_HEADER_BYTES:
-            return {"pipelines": None, "modules": None}
+            return None
         with path.open("rb") as handle:
             header = handle.read(PIPELINE_JOURNAL_HEADER_BYTES)
             if len(header) != PIPELINE_JOURNAL_HEADER_BYTES:
-                return {"pipelines": None, "modules": None}
+                return None
             magic = struct.unpack("<IIIIQQ", header)[0]
             if magic != PIPELINE_JOURNAL_MAGIC:
-                return {"pipelines": None, "modules": None}
+                return None
             modules = set()
             pipelines = set()
             cursor = PIPELINE_JOURNAL_HEADER_BYTES
@@ -622,9 +622,30 @@ def read_pipeline_journal_counts(journal_path):
                 else:
                     break
                 cursor = end
-        return {"pipelines": len(pipelines), "modules": len(modules)}
+        return pipelines, modules
     except OSError:
+        return None
+
+
+def read_pipeline_journal_counts(journal_path):
+    scanned = _scan_pipeline_journal(journal_path)
+    if scanned is None:
         return {"pipelines": None, "modules": None}
+    pipelines, modules = scanned
+    return {"pipelines": len(pipelines), "modules": len(modules)}
+
+
+def _run_pipelines_built(run):
+    if run.get("pipelines_built") is not None:
+        return max(0, int(run["pipelines_built"]))
+    after = run.get("pipeline_journal_after")
+    before = run.get("pipeline_journal")
+    if isinstance(after, dict) and isinstance(before, dict):
+        after_p = after.get("pipelines")
+        before_p = before.get("pipelines")
+        if after_p is not None and before_p is not None:
+            return max(0, int(after_p) - int(before_p))
+    return None
 
 
 def inspect_cache_key_start(cache_dir, cache_key):
@@ -887,6 +908,7 @@ def evaluate_fairness(
     *,
     tested_settings=(),
     cache_prep=None,
+    separate_warmup=None,
     gpu_clock_warn_mhz=DEFAULT_GPU_CLOCK_WARN_MHZ,
     gpu_temp_warn_c=DEFAULT_GPU_TEMP_WARN_C,
 ):
@@ -917,11 +939,22 @@ def evaluate_fairness(
     arm_key_b = next(iter(keys_b)) if (not key_missing_b and len(keys_b) == 1) else "unknown"
     prep_a = cache_prep.get("A") if isinstance(cache_prep, dict) else None
     prep_b = cache_prep.get("B") if isinstance(cache_prep, dict) else None
+    mode_a = prep_a.get("warmup_mode") if isinstance(prep_a, dict) else None
+    mode_b = prep_b.get("warmup_mode") if isinstance(prep_b, dict) else None
+    if separate_warmup is not None:
+        warmup_mode = "separate" if separate_warmup else "shared"
+    elif mode_a == "separate" or mode_b == "separate":
+        warmup_mode = "separate"
+    else:
+        warmup_mode = "shared"
     key_start_a = _resolve_key_start(prep_a, arm_key_a, timed_a)
     key_start_b = _resolve_key_start(prep_b, arm_key_b, timed_b)
 
     prep_failed = False
     prep_unknown = False
+    if mode_a is not None and mode_b is not None and mode_a != mode_b:
+        prep_failed = True
+        invalid_reasons.append(f"arms used different warmup modes (A: {mode_a}, B: {mode_b})")
     if not prep_a or not prep_b or prep_a.get("starting") in (None, "", "unknown") or prep_b.get("starting") in (None, "", "unknown"):
         checks["cache_preparation"] = "unknown"
         invalid_reasons.append("cache preparation is unknown for one or both arms")
@@ -946,6 +979,10 @@ def evaluate_fairness(
             warmups_match = False
             prep_failed = True
             invalid_reasons.append(f"different number of warmup runs (A: {len(warmups_a)}, B: {len(warmups_b)})")
+        elif warmup_mode == "separate" and len(warmups_a) == 0:
+            warmups_match = False
+            prep_failed = True
+            invalid_reasons.append("separate warmup mode requires at least one warmup run per arm")
         else:
             for idx, (wa, wb) in enumerate(zip(warmups_a, warmups_b), 1):
                 if wa.get("target_flip") != wb.get("target_flip"):
@@ -966,6 +1003,26 @@ def evaluate_fairness(
                     details = ", ".join(f"{k} (A={env_wa.get(k, '<unset>')}, B={env_wb.get(k, '<unset>')})" for k in diff_keys)
                     prep_failed = True
                     invalid_reasons.append(f"warmup {idx} settings differ: {details}")
+
+        if warmup_mode == "separate" and warmups_match and isinstance(warmups_a, list) and isinstance(warmups_b, list):
+            for arm_label, arm_warmups, arm_runs in (("A", warmups_a, timed_a), ("B", warmups_b, timed_b)):
+                if not arm_runs or not isinstance(arm_runs[0].get("env_settings"), dict):
+                    continue
+                timed_env = filter_comparable_env(arm_runs[0]["env_settings"], ())
+                for idx, warm in enumerate(arm_warmups, 1):
+                    warm_env = filter_comparable_env(warm.get("settings"), ())
+                    if warm_env is None:
+                        continue
+                    if warm_env != timed_env:
+                        diff_keys = sorted(k for k in (warm_env.keys() | timed_env.keys()) if warm_env.get(k) != timed_env.get(k))
+                        details = ", ".join(
+                            f"{k} (warmup={warm_env.get(k, '<unset>')}, timed={timed_env.get(k, '<unset>')})"
+                            for k in diff_keys
+                        )
+                        prep_failed = True
+                        invalid_reasons.append(
+                            f"arm {arm_label} warmup {idx} settings do not match arm {arm_label} timed settings: {details}"
+                        )
 
         if cache_key_check == "different":
             both_absent_same_warmup = (
@@ -1006,13 +1063,22 @@ def evaluate_fairness(
                         invalid_reasons.append(
                             f"arms' caches started from different existing folders (A: {fmt_unknown(prep_a.get('starting_folder'))}, B: {fmt_unknown(prep_b.get('starting_folder'))})"
                         )
-            snap_a = prep_a.get("snapshot_id")
-            snap_b = prep_b.get("snapshot_id")
-            if (snap_a is not None or snap_b is not None) and snap_a != snap_b:
-                prep_failed = True
-                invalid_reasons.append(
-                    f"arms with the same cache key did not start from the same snapshot (A: {fmt_unknown(snap_a)}, B: {fmt_unknown(snap_b)})"
-                )
+            if warmup_mode == "separate":
+                for arm_label, arm_runs in (("A", timed_a), ("B", timed_b)):
+                    snap_ids = {r.get("cache_snapshot_id") for r in arm_runs if r.get("cache_snapshot_id") is not None}
+                    if len(snap_ids) > 1:
+                        prep_failed = True
+                        invalid_reasons.append(
+                            f"arm {arm_label} runs did not all start from the same snapshot ({', '.join(sorted(str(s) for s in snap_ids))})"
+                        )
+            else:
+                snap_a = prep_a.get("snapshot_id")
+                snap_b = prep_b.get("snapshot_id")
+                if (snap_a is not None or snap_b is not None) and snap_a != snap_b:
+                    prep_failed = True
+                    invalid_reasons.append(
+                        f"arms with the same cache key did not start from the same snapshot (A: {fmt_unknown(snap_a)}, B: {fmt_unknown(snap_b)})"
+                    )
         else:
             if not has_matching_explicit_prep:
                 if prep_a["starting"] != prep_b["starting"]:
@@ -1107,20 +1173,73 @@ def evaluate_fairness(
     elif pj_a == pj_b and len(pj_a) == 1:
         checks["pipeline_journal"] = "pass"
     elif checks["cache_key"] == "different":
-        checks["pipeline_journal"] = "warn"
-        warnings.append(
-            f"pipeline journal counts differ across different cache keys (A: {_format_pj_set(pj_a)}, B: {_format_pj_set(pj_b)}); normal for different builds when cache preparation matches"
-        )
+        if warmup_mode == "separate" and (len(pj_a) > 1 or len(pj_b) > 1):
+            checks["pipeline_journal"] = "invalid"
+            invalid_reasons.append(
+                f"pipeline journal counts differ between runs of the same arm (A: {_format_pj_set(pj_a)}, B: {_format_pj_set(pj_b)})"
+            )
+        else:
+            checks["pipeline_journal"] = "warn"
+            warnings.append(
+                f"pipeline journal counts differ across different cache keys (A: {_format_pj_set(pj_a)}, B: {_format_pj_set(pj_b)}); normal for different builds when cache preparation matches"
+            )
     elif checks["cache_key"] == "same":
-        checks["pipeline_journal"] = "invalid"
-        invalid_reasons.append(
-            f"pipeline journal counts differ under the same cache key {next(iter(keys_a))} (A: {_format_pj_set(pj_a)}, B: {_format_pj_set(pj_b)})"
-        )
+        if warmup_mode == "separate":
+            if len(pj_a) > 1 or len(pj_b) > 1:
+                checks["pipeline_journal"] = "invalid"
+                invalid_reasons.append(
+                    f"pipeline journal counts differ between runs of the same arm under cache key {next(iter(keys_a))} (A: {_format_pj_set(pj_a)}, B: {_format_pj_set(pj_b)})"
+                )
+            else:
+                checks["pipeline_journal"] = "warn"
+                warnings.append(
+                    f"pipeline journal counts differ between arms under separate warmup for cache key {next(iter(keys_a))} (A: {_format_pj_set(pj_a)}, B: {_format_pj_set(pj_b)})"
+                )
+        else:
+            checks["pipeline_journal"] = "invalid"
+            invalid_reasons.append(
+                f"pipeline journal counts differ under the same cache key {next(iter(keys_a))} (A: {_format_pj_set(pj_a)}, B: {_format_pj_set(pj_b)})"
+            )
     else:
         checks["pipeline_journal"] = "warn"
         warnings.append(
             f"pipeline journal counts differ with unknown cache key (A: {_format_pj_set(pj_a)}, B: {_format_pj_set(pj_b)})"
         )
+
+    if warmup_mode == "shared" and checks["cache_key"] == "same" and timed_a and timed_b:
+        env_a_0 = timed_a[0].get("env_settings")
+        env_b_0 = timed_b[0].get("env_settings")
+        if isinstance(env_a_0, dict) and isinstance(env_b_0, dict):
+            tested_diff_keys = sorted(k for k in tested_set if env_a_0.get(k) != env_b_0.get(k))
+            if tested_diff_keys:
+                evidence = None
+                hashes_a = set()
+                hashes_b = set()
+                has_hash_b = False
+                for r in timed_a:
+                    if isinstance(r.get("built_pipeline_hashes"), (list, set, tuple)):
+                        hashes_a.update(r["built_pipeline_hashes"])
+                for r in timed_b:
+                    if isinstance(r.get("built_pipeline_hashes"), (list, set, tuple)):
+                        has_hash_b = True
+                        hashes_b.update(r["built_pipeline_hashes"])
+                if has_hash_b and (hashes_b - hashes_a):
+                    evidence = f"{len(hashes_b - hashes_a)} pipeline(s) built by arm B not in arm A's snapshot"
+                else:
+                    a_built = [v for v in (_run_pipelines_built(r) for r in timed_a) if v is not None]
+                    b_built = [v for v in (_run_pipelines_built(r) for r in timed_b) if v is not None]
+                    if b_built and max(b_built) > 0 and (not a_built or max(b_built) > max(a_built)):
+                        evidence = f"arm B built up to {max(b_built)} pipeline(s) per run vs arm A {max(a_built) if a_built else 0}"
+                    else:
+                        a_misses = [int(r["cache_misses"]) for r in timed_a if r.get("cache_misses") is not None]
+                        b_misses = [int(r["cache_misses"]) for r in timed_b if r.get("cache_misses") is not None]
+                        if b_misses and max(b_misses) > 0 and (not a_misses or max(b_misses) > max(a_misses)):
+                            evidence = f"arm B had up to {max(b_misses)} shader cache miss(es) per run vs arm A {max(a_misses) if a_misses else 0}"
+                if evidence is not None:
+                    checks["shared_snapshot_builds"] = "warn"
+                    warnings.append(
+                        f"arm B built pipelines lacking from arm A's shared snapshot while tested setting(s) {', '.join(tested_diff_keys)} differed ({evidence}); arm B timing may include pipeline build time — re-run with --separate-warmup"
+                    )
 
     clocks_a = [float(r["gpu_clock_mhz"]) for r in timed_a if r.get("gpu_clock_mhz") is not None]
     clocks_b = [float(r["gpu_clock_mhz"]) for r in timed_b if r.get("gpu_clock_mhz") is not None]
@@ -1199,6 +1318,7 @@ def evaluate_fairness(
         "invalid_reasons": invalid_reasons,
         "warnings": warnings,
         "checks": checks,
+        "warmup_mode": warmup_mode,
         "tested_settings": sorted(tested_set),
         "gpu_clock_warn_mhz": gpu_clock_warn_mhz,
         "gpu_temp_warn_c": gpu_temp_warn_c,
@@ -1530,6 +1650,10 @@ def format_fairness_report(fairness):
             lines.append(f"- {md_cell(warning)}")
     lines.append("")
     lines.append("### Fairness Guard")
+    if fairness.get("warmup_mode") == "separate":
+        lines.append("Warmup mode: separate (--separate-warmup, per-arm snapshots)")
+    else:
+        lines.append("Warmup mode: shared snapshot (default)")
     lines.append("| Arm | Commit | Cache dir | Cache key | Cache prep | Cache hits/misses | Pipeline journal (pipelines/modules) | GPU clock | GPU temp |")
     lines.append("|---|---|---|---|---|---|---|---|---|")
     for arm_label in ("A", "B"):
@@ -1941,6 +2065,14 @@ def execute_single_run(
     hits, misses = parse_shader_cache_totals(run_dir / "err.log")
     cache_info = parse_shader_cache_info(run_dir / "err.log")
     pipeline_journal = parse_pipeline_journal(run_dir / "err.log")
+    if cache_info["key"]:
+        pipeline_journal_after = read_pipeline_journal_counts(Path(cache_dir) / cache_info["key"] / "pipelines.journal")
+    else:
+        pipeline_journal_after = {"pipelines": None, "modules": None}
+    if pipeline_journal_after["pipelines"] is not None and pipeline_journal["pipelines"] is not None:
+        pipelines_built = max(0, int(pipeline_journal_after["pipelines"]) - int(pipeline_journal["pipelines"]))
+    else:
+        pipelines_built = None
     if gpu_rows:
         with (run_dir / "gpu.csv").open("w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
@@ -1971,6 +2103,8 @@ def execute_single_run(
         "cache_hits": hits,
         "cache_misses": misses,
         "pipeline_journal": pipeline_journal,
+        "pipeline_journal_after": pipeline_journal_after,
+        "pipelines_built": pipelines_built,
         "env_settings": env_settings,
         "gpu_clock_mhz": gpu_clock_mhz,
         "gpu_temp_c": gpu_temp_c,
@@ -2080,6 +2214,7 @@ def build_parser():
     parser.add_argument("--repeats", type=int, default=2, help="Number of alternating A/B pairs (default 2)")
     parser.add_argument("--only-a", action="store_true", help="Run arm A only (useful for single-build smoke tests)")
     parser.add_argument("--no-warmup", action="store_true", help="Skip automatic shader cache warmup pass")
+    parser.add_argument("--separate-warmup", action="store_true", help="Warm each arm in its own copy of the starting cache with its own settings and keep separate per-arm snapshots (default: share one snapshot when both arms have the same cache key)")
     parser.add_argument("--guard-mib", type=int, default=24576, help="Memory guard limit in MiB (default 24576 = 24 GB)")
     parser.add_argument("--stop-before-guard-mib", type=int, default=1024, help="Headroom MiB before guard to stop cleanly in import-sweep mode (default 1024)")
     parser.add_argument("--import-limits-gb", default="5,6,8", help="Comma-separated host-import limits in GB for import-sweep mode (default 5,6,8)")
@@ -2113,6 +2248,8 @@ def main(argv=None):
             raise ValueError("--gpu-temp-warn-c must be > 0")
         if args.min_free_disk_mib < 0:
             raise ValueError("--min-free-disk-mib must be >= 0")
+        if args.separate_warmup and args.no_warmup:
+            raise ValueError("--separate-warmup cannot be combined with --no-warmup")
         if args.sample_flag_ms <= 0:
             raise ValueError("--sample-flag-ms must be > 0")
         if args.sample_window_start < 0:
@@ -2154,11 +2291,12 @@ def main(argv=None):
     soft_limit = args.guard_mib - args.stop_before_guard_mib if args.mode == "import-sweep" and args.stop_before_guard_mib > 0 else None
     results = []
 
+    warmup_mode = "separate" if args.separate_warmup else "shared"
     start_a = inspect_cache_start(args.cache_dir_a, args.cache_start_a)
     start_b = inspect_cache_start(cache_b, args.cache_start_b)
     cache_prep = {
-        "A": {**start_a, "warmups": []},
-        "B": {**start_b, "warmups": []},
+        "A": {**start_a, "warmups": [], "warmup_mode": warmup_mode},
+        "B": {**start_b, "warmups": [], "warmup_mode": warmup_mode},
     }
 
     is_ab = args.mode == "ab" and not args.only_a
@@ -2182,7 +2320,8 @@ def main(argv=None):
         snapshot_for = {}
         snapshot_id_for = {}
         separate_b_warmup = is_ab and (
-            Path(driver_b) != Path(args.driver_a)
+            args.separate_warmup
+            or Path(driver_b) != Path(args.driver_a)
             or Path(cache_b) != Path(args.cache_dir_a)
             or env_a != env_b
         )
@@ -2254,7 +2393,7 @@ def main(argv=None):
             if separate_b_warmup:
                 key_a = warmup_keys.get("A")
                 key_b = warmup_keys.get("B")
-                if key_a not in (None, "", "unknown") and key_a == key_b:
+                if not args.separate_warmup and key_a not in (None, "", "unknown") and key_a == key_b:
                     snapshot_for["A"] = snap_a
                     snapshot_for["B"] = snap_a
                     snapshot_id_for["A"] = "snapshot-shared"
@@ -2347,6 +2486,24 @@ def main(argv=None):
                     lock_wait_minutes=args.lock_wait_minutes,
                     is_warmup=False,
                 )
+                run_key = res.get("cache_key")
+                if run_key not in (None, "", "unknown"):
+                    before_scan = _scan_pipeline_journal(snap_src / run_key / "pipelines.journal")
+                    after_scan = _scan_pipeline_journal(run_copy_dir / run_key / "pipelines.journal")
+                    if after_scan is not None:
+                        after_p_hashes, after_m_ids = after_scan
+                        res["pipeline_journal_after"] = {
+                            "pipelines": len(after_p_hashes),
+                            "modules": len(after_m_ids),
+                        }
+                        if before_scan is not None:
+                            new_hashes = sorted(after_p_hashes - before_scan[0])
+                            res["pipelines_built"] = len(new_hashes)
+                            res["built_pipeline_hashes"] = new_hashes
+                        else:
+                            loaded_p = (res.get("pipeline_journal") or {}).get("pipelines")
+                            if loaded_p is not None:
+                                res["pipelines_built"] = max(0, len(after_p_hashes) - int(loaded_p))
             finally:
                 remove_tool_cache_dir(run_copy_dir, work_root, protected_originals)
             res["cache_run_dir"] = str(run_copy_dir)
@@ -2358,7 +2515,9 @@ def main(argv=None):
             results.append(res)
 
         if is_ab:
-            if args.tested_setting:
+            if args.separate_warmup:
+                tested_settings = set(args.tested_setting)
+            elif args.tested_setting:
                 tested_settings = set(args.tested_setting)
             elif Path(driver_b) == Path(args.driver_a) and env_a != env_b:
                 tested_settings = {k for k in (env_a.keys() | env_b.keys()) if env_a.get(k) != env_b.get(k)}
@@ -2368,6 +2527,7 @@ def main(argv=None):
                 results,
                 tested_settings=tested_settings,
                 cache_prep=cache_prep,
+                separate_warmup=args.separate_warmup,
                 gpu_clock_warn_mhz=args.gpu_clock_warn_mhz,
                 gpu_temp_warn_c=args.gpu_temp_warn_c,
             )

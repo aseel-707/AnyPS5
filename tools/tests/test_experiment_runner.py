@@ -796,21 +796,21 @@ class FairnessGuardAndSamplingTests(unittest.TestCase):
             self.assertIn("### Sampled Profile (running + waiting time, excluded from timing results)", out_text)
             self.assertNotIn("sample-A", out_text.split("### Sampled Profile")[0])
 
-    def _write_fake_pipeline_journal(self, path, pipelines, modules):
+    def _write_fake_pipeline_journal(self, path, pipelines, modules, *, hash_offset=0):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         buf = bytearray(struct.pack("<IIIIQQ", runner.PIPELINE_JOURNAL_MAGIC, 1, 1, 1, 0, 0))
         for idx in range(modules):
-            payload = struct.pack("<QQII", idx + 1, 0, 0, 0)
-            record = struct.pack("<IIQQ", runner.PIPELINE_JOURNAL_MODULE_RECORD, 0, len(payload), idx + 1000)
+            payload = struct.pack("<QQII", idx + 1 + hash_offset, 0, 0, 0)
+            record = struct.pack("<IIQQ", runner.PIPELINE_JOURNAL_MODULE_RECORD, 0, len(payload), idx + 1000 + hash_offset)
             buf.extend(record)
             buf.extend(payload)
             pad = (-len(buf)) % 8
             if pad:
                 buf.extend(b"\x00" * pad)
         for idx in range(pipelines):
-            payload = struct.pack("<QQB", idx + 1, 0, 0)
-            record = struct.pack("<IIQQ", runner.PIPELINE_JOURNAL_COMPUTE_RECORD, 0, len(payload), idx + 1)
+            payload = struct.pack("<QQB", idx + 1 + hash_offset, 0, 0)
+            record = struct.pack("<IIQQ", runner.PIPELINE_JOURNAL_COMPUTE_RECORD, 0, len(payload), idx + 1 + hash_offset)
             buf.extend(record)
             buf.extend(payload)
             pad = (-len(buf)) % 8
@@ -1107,6 +1107,289 @@ class FairnessGuardAndSamplingTests(unittest.TestCase):
             mock_run.assert_not_called()
             self.assertTrue((orig_cache / "shader.bin").is_file())
             self.assertEqual(list(out_root.glob(".cache-work-*")) if out_root.exists() else [], [])
+
+    def test_separate_warmup_end_to_end_keeps_per_arm_snapshots_and_warns_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            orig_cache = root / "orig-cache"
+            key = "46b8ae1c1a1f8721"
+            journal_rel = Path(key) / "pipelines.journal"
+            self._write_fake_pipeline_journal(orig_cache / journal_rel, 1558, 1400)
+            orig_bytes = (orig_cache / journal_rel).read_bytes()
+            out_root = root / "runs"
+
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                rc_bad = runner.main([
+                    "--name", "badsep",
+                    "--skip-build",
+                    "--separate-warmup",
+                    "--no-warmup",
+                    "--game-dir", str(root),
+                    "--libs-backup", str(root),
+                    "--base-libs", str(root),
+                    "--driver-a", str(root / "drv.prx"),
+                    "--cache-dir-a", str(orig_cache),
+                    "--out-root", str(out_root),
+                    "--log", str(root / "bad.jsonl"),
+                ])
+            self.assertEqual(rc_bad, 2)
+            self.assertIn("--separate-warmup cannot be combined with --no-warmup", stderr.getvalue())
+
+            observations = []
+
+            def fake_run(**kwargs):
+                cdir = Path(kwargs["cache_dir"])
+                counts = runner.read_pipeline_journal_counts(cdir / journal_rel)
+                markers = sorted(p.name for p in cdir.glob("marker-*.bin"))
+                observations.append((kwargs["run_name"], kwargs["arm"], counts, markers))
+                if kwargs["is_warmup"]:
+                    if kwargs["run_name"].endswith("-warmup-a"):
+                        self._write_fake_pipeline_journal(cdir / journal_rel, 1560, 1402)
+                        (cdir / "marker-a.bin").write_bytes(b"a")
+                    else:
+                        self._write_fake_pipeline_journal(cdir / journal_rel, 1561, 1403)
+                        (cdir / "marker-b.bin").write_bytes(b"b")
+                env_settings = dict(runner.DEFAULT_ENV)
+                env_settings.update(kwargs["extra_env"])
+                return self.make_run(
+                    kwargs["arm"],
+                    kwargs["run_name"],
+                    cache_dir=str(cdir),
+                    cache_key=key,
+                    pipelines=counts["pipelines"],
+                    modules=counts["modules"],
+                    env_settings=env_settings,
+                )
+
+            fake_sample_report = {
+                "flag_growth_ms": 5.0,
+                "note": "Sample counts include both running and waiting time over the measured flip window (excluding loading); sampled runs are excluded from timing results.",
+                "threads": {
+                    "worker": {"status": "unknown", "reason": "fake test"},
+                    "committer": {"status": "unknown", "reason": "fake test"},
+                },
+            }
+
+            with mock.patch.object(runner, "execute_single_run", side_effect=fake_run), mock.patch.object(
+                runner, "compare_sampled_runs", return_value=fake_sample_report
+            ):
+                stdout = io.StringIO()
+                with redirect_stdout(stdout):
+                    rc = runner.main([
+                        "--name", "sep",
+                        "--skip-build",
+                        "--separate-warmup",
+                        "--tested-setting", "APS5_COLD_INDIRECT_CHECK_WORDS",
+                        "--env-a", "APS5_COLD_INDIRECT_CHECK_WORDS=1",
+                        "--env-b", "APS5_COLD_INDIRECT_CHECK_WORDS=0",
+                        "--game-dir", str(root),
+                        "--libs-backup", str(root),
+                        "--base-libs", str(root),
+                        "--driver-a", str(root / "drv.prx"),
+                        "--cache-dir-a", str(orig_cache),
+                        "--out-root", str(out_root),
+                        "--log", str(root / "exp.jsonl"),
+                        "--commit", "aaa11111111",
+                        "--repeats", "2",
+                        "--sample-runs",
+                    ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(observations[0][2], {"pipelines": 1558, "modules": 1400})
+            self.assertEqual(observations[1][2], {"pipelines": 1558, "modules": 1400})
+            for _name, arm, counts, markers in observations[2:]:
+                if arm in ("A", "sample-A"):
+                    self.assertEqual(counts, {"pipelines": 1560, "modules": 1402})
+                    self.assertEqual(markers, ["marker-a.bin"])
+                else:
+                    self.assertEqual(counts, {"pipelines": 1561, "modules": 1403})
+                    self.assertEqual(markers, ["marker-b.bin"])
+            self.assertEqual((orig_cache / journal_rel).read_bytes(), orig_bytes)
+            self.assertEqual([p.name for p in out_root.glob(".cache-work-*")], [])
+            out_text = stdout.getvalue()
+            self.assertIn("### Comparison Status: WARN", out_text)
+            self.assertIn("Warmup mode: separate (--separate-warmup, per-arm snapshots)", out_text)
+            self.assertIn("1560/1402", out_text)
+            self.assertIn("1561/1403", out_text)
+
+    def test_separate_warmup_rejects_untested_diff_same_arm_drift_and_different_starts(self):
+        key = "46b8ae1c1a1f8721"
+        env_a = dict(runner.DEFAULT_ENV)
+        env_a["APS5_COLD_INDIRECT_CHECK_WORDS"] = "1"
+        env_b = dict(runner.DEFAULT_ENV)
+        env_b["APS5_COLD_INDIRECT_CHECK_WORDS"] = "0"
+
+        def make_sep_prep(start_a="D:\\cache", start_b="D:\\cache", warm_env_a=None, warm_env_b=None):
+            return {
+                "A": {
+                    "starting": "existing",
+                    "starting_folder": start_a,
+                    "warmup_mode": "separate",
+                    "snapshot_id": "snapshot-a",
+                    "warmups": [{"run": "w-a", "target_flip": 305, "settings": dict(env_a if warm_env_a is None else warm_env_a)}],
+                },
+                "B": {
+                    "starting": "existing",
+                    "starting_folder": start_b,
+                    "warmup_mode": "separate",
+                    "snapshot_id": "snapshot-b",
+                    "warmups": [{"run": "w-b", "target_flip": 305, "settings": dict(env_b if warm_env_b is None else warm_env_b)}],
+                },
+            }
+
+        runs = [
+            self.make_run("A", "s-a-1", cache_key=key, pipelines=1560, modules=1402, env_settings=env_a),
+            self.make_run("B", "s-b-1", cache_key=key, pipelines=1561, modules=1403, env_settings=env_b),
+            self.make_run("A", "s-a-2", cache_key=key, pipelines=1560, modules=1402, env_settings=env_a),
+            self.make_run("B", "s-b-2", cache_key=key, pipelines=1561, modules=1403, env_settings=env_b),
+        ]
+
+        res_ok = runner.evaluate_fairness(
+            runs,
+            tested_settings=("APS5_COLD_INDIRECT_CHECK_WORDS",),
+            cache_prep=make_sep_prep(),
+            separate_warmup=True,
+        )
+        self.assertEqual(res_ok["status"], "WARN")
+        self.assertEqual(res_ok["invalid_reasons"], [])
+        self.assertEqual(res_ok["warmup_mode"], "separate")
+        self.assertEqual(res_ok["checks"]["pipeline_journal"], "warn")
+
+        res_unlisted = runner.evaluate_fairness(
+            runs,
+            tested_settings=(),
+            cache_prep=make_sep_prep(),
+            separate_warmup=True,
+        )
+        self.assertEqual(res_unlisted["status"], "INVALID")
+        self.assertEqual(res_unlisted["checks"]["cache_preparation"], "invalid")
+        self.assertTrue(any("APS5_COLD_INDIRECT_CHECK_WORDS" in r for r in res_unlisted["invalid_reasons"]))
+
+        bad_warm_b = dict(env_b)
+        bad_warm_b["APS5_HOST_IMPORT_MIB"] = "5120"
+        res_bad_warm = runner.evaluate_fairness(
+            runs,
+            tested_settings=("APS5_COLD_INDIRECT_CHECK_WORDS",),
+            cache_prep=make_sep_prep(warm_env_b=bad_warm_b),
+            separate_warmup=True,
+        )
+        self.assertEqual(res_bad_warm["status"], "INVALID")
+        self.assertTrue(any("APS5_HOST_IMPORT_MIB" in r for r in res_bad_warm["invalid_reasons"]))
+
+        drift_runs = [
+            self.make_run("A", "s-a-1", cache_key=key, pipelines=1560, modules=1402, env_settings=env_a),
+            self.make_run("B", "s-b-1", cache_key=key, pipelines=1561, modules=1403, env_settings=env_b),
+            self.make_run("A", "s-a-2", cache_key=key, pipelines=1560, modules=1402, env_settings=env_a),
+            self.make_run("B", "s-b-2", cache_key=key, pipelines=1565, modules=1407, env_settings=env_b),
+        ]
+        res_drift = runner.evaluate_fairness(
+            drift_runs,
+            tested_settings=("APS5_COLD_INDIRECT_CHECK_WORDS",),
+            cache_prep=make_sep_prep(),
+            separate_warmup=True,
+        )
+        self.assertEqual(res_drift["status"], "INVALID")
+        self.assertEqual(res_drift["checks"]["pipeline_journal"], "invalid")
+        self.assertTrue(any("same arm" in r for r in res_drift["invalid_reasons"]))
+
+        res_diff_start = runner.evaluate_fairness(
+            runs,
+            tested_settings=("APS5_COLD_INDIRECT_CHECK_WORDS",),
+            cache_prep=make_sep_prep(start_a="D:\\cache-1", start_b="D:\\cache-2"),
+            separate_warmup=True,
+        )
+        self.assertEqual(res_diff_start["status"], "INVALID")
+        self.assertTrue(any("different existing folders" in r for r in res_diff_start["invalid_reasons"]))
+
+    def test_shared_snapshot_warns_when_b_builds_missing_pipelines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            orig_cache = root / "orig-cache"
+            key = "46b8ae1c1a1f8721"
+            journal_rel = Path(key) / "pipelines.journal"
+            self._write_fake_pipeline_journal(orig_cache / journal_rel, 1558, 1400)
+            orig_bytes = (orig_cache / journal_rel).read_bytes()
+            out_root = root / "runs"
+
+            def fake_run(**kwargs):
+                cdir = Path(kwargs["cache_dir"])
+                counts = runner.read_pipeline_journal_counts(cdir / journal_rel)
+                if kwargs["is_warmup"]:
+                    self._write_fake_pipeline_journal(cdir / journal_rel, 1560, 1402)
+                elif kwargs["arm"] == "B":
+                    self._write_fake_pipeline_journal(cdir / journal_rel, 1561, 1403)
+                env_settings = dict(runner.DEFAULT_ENV)
+                env_settings.update(kwargs["extra_env"])
+                return self.make_run(
+                    kwargs["arm"],
+                    kwargs["run_name"],
+                    cache_dir=str(cdir),
+                    cache_key=key,
+                    pipelines=counts["pipelines"],
+                    modules=counts["modules"],
+                    env_settings=env_settings,
+                )
+
+            with mock.patch.object(runner, "execute_single_run", side_effect=fake_run):
+                stdout = io.StringIO()
+                with redirect_stdout(stdout):
+                    rc = runner.main([
+                        "--name", "shwarn",
+                        "--skip-build",
+                        "--tested-setting", "APS5_COLD_INDIRECT_CHECK_WORDS",
+                        "--env-a", "APS5_COLD_INDIRECT_CHECK_WORDS=1",
+                        "--env-b", "APS5_COLD_INDIRECT_CHECK_WORDS=0",
+                        "--game-dir", str(root),
+                        "--libs-backup", str(root),
+                        "--base-libs", str(root),
+                        "--driver-a", str(root / "drv.prx"),
+                        "--cache-dir-a", str(orig_cache),
+                        "--out-root", str(out_root),
+                        "--log", str(root / "exp.jsonl"),
+                        "--commit", "aaa11111111",
+                        "--repeats", "2",
+                    ])
+            self.assertEqual(rc, 0)
+            self.assertEqual((orig_cache / journal_rel).read_bytes(), orig_bytes)
+            out_text = stdout.getvalue()
+            self.assertIn("Warmup mode: shared snapshot (default)", out_text)
+            self.assertIn("### Comparison Status: WARN", out_text)
+            self.assertIn("arm B timing may include pipeline build time", out_text)
+            self.assertIn("--separate-warmup", out_text)
+
+        env_a = dict(runner.DEFAULT_ENV)
+        env_a["APS5_COLD_INDIRECT_CHECK_WORDS"] = "1"
+        env_b = dict(runner.DEFAULT_ENV)
+        env_b["APS5_COLD_INDIRECT_CHECK_WORDS"] = "0"
+        prep = self.make_prep(warm_env_a=env_a, warm_env_b=env_b)
+        clean_runs = [
+            self.make_run("A", "c-a-1", cache_key=key, env_settings=env_a, misses=0),
+            self.make_run("B", "c-b-1", cache_key=key, env_settings=env_b, misses=0),
+        ]
+        clean_runs[0]["pipelines_built"] = 0
+        clean_runs[1]["pipelines_built"] = 0
+        res_clean = runner.evaluate_fairness(
+            clean_runs,
+            tested_settings=("APS5_COLD_INDIRECT_CHECK_WORDS",),
+            cache_prep=prep,
+            separate_warmup=False,
+        )
+        self.assertEqual(res_clean["status"], "VALID")
+        self.assertNotIn("shared_snapshot_builds", res_clean["checks"])
+
+        miss_runs = [
+            self.make_run("A", "m-a-1", cache_key=key, env_settings=env_a, misses=0),
+            self.make_run("B", "m-b-1", cache_key=key, env_settings=env_b, misses=2),
+        ]
+        res_miss = runner.evaluate_fairness(
+            miss_runs,
+            tested_settings=("APS5_COLD_INDIRECT_CHECK_WORDS",),
+            cache_prep=prep,
+            separate_warmup=False,
+        )
+        self.assertEqual(res_miss["status"], "WARN")
+        self.assertEqual(res_miss["checks"]["shared_snapshot_builds"], "warn")
+        self.assertTrue(any("--separate-warmup" in w for w in res_miss["warnings"]))
 
 
 if __name__ == "__main__":
