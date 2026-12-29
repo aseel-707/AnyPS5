@@ -416,7 +416,7 @@ static void CheckConcurrentHandleReadSharedLock() {
     constexpr std::size_t readers = 6;
     constexpr std::size_t rounds = 500;
     auto& mappings = GuestArena::WindowsMappings::Get();
-    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, bytes, nullptr);
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
     Require(section != nullptr);
     {
         SharedView view(mappings, section, bytes, false);
