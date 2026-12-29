@@ -1228,13 +1228,42 @@ WAIT_REASON_PREFIXES = (
     "Recorder.SyncThrough.wait",
     "Recorder.Batch.wait",
 )
+GPU_IDLE_EXTRA_WAITS = (
+    ("Driver.FinisherDrain", False, "finisher drain"),
+    ("DrawPipeline.Drain", True, None),
+    ("Driver.Packet.pipeline_drain", False, "pipeline drain"),
+    ("Recorder.FinishUpTo", False, "wait or finish work"),
+    ("Recorder.Sync", False, "wait or finish work"),
+    ("Recorder.SyncThrough", False, "wait or finish work"),
+    ("VideoOut.Flip.frame_limit", False, "frame limit sleep"),
+)
+
+
+def match_gpu_idle_extra_wait(name):
+    for prefix, allow_prefix, reason in GPU_IDLE_EXTRA_WAITS:
+        if name == prefix:
+            return prefix, reason if reason is not None else ""
+        if allow_prefix and name.startswith(prefix + "."):
+            return prefix, name[len(prefix) + 1:]
+    return None
+
+
+def is_gpu_idle_wait(name):
+    return is_wait(name) or match_gpu_idle_extra_wait(name) is not None
 
 
 def is_gpu_mutex_wait(name):
     return name == "GpuMutex.wait" or name.startswith("GpuMutex.wait.")
 
 
+def is_idle_worker_wait(name):
+    return name == "Driver.WorkerWait" or name.startswith("Driver.WorkerWait.")
+
+
 def wait_name_and_reason(name):
+    extra = match_gpu_idle_extra_wait(name)
+    if extra is not None:
+        return extra
     if name == "Driver.WorkerWait":
         return name, "idle worker"
     if name.startswith("Driver.WorkerWait."):
@@ -1361,7 +1390,7 @@ def gpu_idle_breakdown(trace, end, top=10, summary=None):
                 elif waiting_threads:
                     group_key = "only_waits"
                     for tid, stack in waiting_threads:
-                        wait_index = deepest_matching_index(stack, is_wait)
+                        wait_index = deepest_matching_index(stack, is_gpu_idle_wait)
                         wait_slice = stack[wait_index] if wait_index is not None else stack[-1]
                         wait_name, reason = wait_name_and_reason(wait_slice)
                         entry_key = (tid, wait_name, reason, stack[-1], stack[:-1])
@@ -1388,12 +1417,12 @@ def gpu_idle_breakdown(trace, end, top=10, summary=None):
         if now >= finish:
             break
         while current is not None and current[0] == now:
-            _, tid, payload, waiting, stack = current
+            _, tid, payload, _, stack = current
             if tid is None:
                 if payload is not None:
                     gpu_busy = payload
             elif stack:
-                active[tid] = (waiting, stack)
+                active[tid] = (any(is_gpu_idle_wait(name) for name in stack), stack)
             else:
                 active.pop(tid, None)
             current = next(merged, None)
@@ -1407,6 +1436,7 @@ def gpu_idle_breakdown(trace, end, top=10, summary=None):
     for key, label, description in GPU_IDLE_GROUPS:
         total_us = group_totals[key]
         g_count, g_longest = group_stats[key]
+        idle_workers = None
         if key in ("strongest_suspect", "shared"):
             ranked = sorted(
                 entry_stats[key].items(),
@@ -1425,27 +1455,25 @@ def gpu_idle_breakdown(trace, end, top=10, summary=None):
                 for (tid, deepest, outer), stats in ranked
             ]
         elif key == "only_waits":
-            ranked = sorted(
-                entry_stats[key].items(),
-                key=lambda item: (-item[1][0], -item[1][2], -item[1][1], trace.name(item[0][0]), item[0][0], item[0][1], item[0][2], item[0][3], item[0][4]),
-            )[:top]
-            entries = [
-                {
-                    "thread": trace.name(tid),
-                    "tid": tid,
-                    "wait_name": wait_name,
-                    "reason": reason,
-                    "slice": deepest,
-                    "outer_slices": list(outer),
-                    "ms_per_frame": stats[0] * scale,
-                    "count": stats[1],
-                    "longest_ms": stats[2] / 1000.0,
-                }
-                for (tid, wait_name, reason, deepest, outer), stats in ranked
-            ]
+            wait_sort = lambda item: (-item[1][0], -item[1][2], -item[1][1], trace.name(item[0][0]), item[0][0], item[0][1], item[0][2], item[0][3], item[0][4])
+            real_items = [item for item in entry_stats[key].items() if not is_idle_worker_wait(item[0][1])]
+            worker_items = [item for item in entry_stats[key].items() if is_idle_worker_wait(item[0][1])]
+            build_wait_entry = lambda item: {
+                "thread": trace.name(item[0][0]),
+                "tid": item[0][0],
+                "wait_name": item[0][1],
+                "reason": item[0][2],
+                "slice": item[0][3],
+                "outer_slices": list(item[0][4]),
+                "ms_per_frame": item[1][0] * scale,
+                "count": item[1][1],
+                "longest_ms": item[1][2] / 1000.0,
+            }
+            entries = [build_wait_entry(item) for item in sorted(real_items, key=wait_sort)[:top]]
+            idle_workers = [build_wait_entry(item) for item in sorted(worker_items, key=wait_sort)[:top]]
         else:
             entries = []
-        groups[key] = {
+        group_entry = {
             "label": label,
             "description": description,
             "ms_per_frame": total_us * scale,
@@ -1454,6 +1482,9 @@ def gpu_idle_breakdown(trace, end, top=10, summary=None):
             "longest_ms": g_longest / 1000.0,
             "entries": entries,
         }
+        if idle_workers is not None:
+            group_entry["idle_workers"] = idle_workers
+        groups[key] = group_entry
 
     ranked_mutex = sorted(
         mutex_stats.items(),
@@ -1566,6 +1597,14 @@ def gpu_idle_markdown(report):
             )
     else:
         lines.append("No rows to display.")
+    if waits_group.get("idle_workers"):
+        lines += ["", "Idle workers during only-waits (included in the group total above):"]
+        for row in waits_group["idle_workers"]:
+            reason = row["reason"] or "-"
+            lines.append(
+                f"- {markdown_text(row['thread'])}: {markdown_text(row['wait_name'])} ({markdown_text(reason)}) "
+                f"{row['ms_per_frame']:.3f} ms/frame, count {row['count']}, longest {row['longest_ms']:.3f} ms"
+            )
 
     unexplained = groups["unexplained"]
     lines += [
