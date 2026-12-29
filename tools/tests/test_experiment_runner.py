@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -794,6 +795,318 @@ class FairnessGuardAndSamplingTests(unittest.TestCase):
             self.assertIn("### Comparison Status: VALID", out_text)
             self.assertIn("### Sampled Profile (running + waiting time, excluded from timing results)", out_text)
             self.assertNotIn("sample-A", out_text.split("### Sampled Profile")[0])
+
+    def _write_fake_pipeline_journal(self, path, pipelines, modules):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        buf = bytearray(struct.pack("<IIIIQQ", runner.PIPELINE_JOURNAL_MAGIC, 1, 1, 1, 0, 0))
+        for idx in range(modules):
+            payload = struct.pack("<QQII", idx + 1, 0, 0, 0)
+            record = struct.pack("<IIQQ", runner.PIPELINE_JOURNAL_MODULE_RECORD, 0, len(payload), idx + 1000)
+            buf.extend(record)
+            buf.extend(payload)
+            pad = (-len(buf)) % 8
+            if pad:
+                buf.extend(b"\x00" * pad)
+        for idx in range(pipelines):
+            payload = struct.pack("<QQB", idx + 1, 0, 0)
+            record = struct.pack("<IIQQ", runner.PIPELINE_JOURNAL_COMPUTE_RECORD, 0, len(payload), idx + 1)
+            buf.extend(record)
+            buf.extend(payload)
+            pad = (-len(buf)) % 8
+            if pad:
+                buf.extend(b"\x00" * pad)
+        path.write_bytes(bytes(buf))
+
+    def test_case1_same_root_different_keys_existing_history_is_invalid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shared_cache = root / "cache-root"
+            key_a = "aaaa111111111111"
+            key_b = "bbbb222222222222"
+            self._write_fake_pipeline_journal(shared_cache / key_a / "pipelines.journal", 1644, 1500)
+            self._write_fake_pipeline_journal(shared_cache / key_b / "pipelines.journal", 1560, 1420)
+
+            start_a = runner.inspect_cache_start(shared_cache)
+            start_b = runner.inspect_cache_start(shared_cache)
+            self.assertEqual(start_a["keys"][key_a], {"key": key_a, "state": "existing", "pipelines": 1644, "modules": 1500})
+            self.assertEqual(start_b["keys"][key_b], {"key": key_b, "state": "existing", "pipelines": 1560, "modules": 1420})
+
+            runs = [
+                self.make_run("A", "dec29-a-1", cache_dir=str(shared_cache), cache_key=key_a, pipelines=1644, modules=1500),
+                self.make_run("B", "dec29-b-1", cache_dir=str(shared_cache), cache_key=key_b, pipelines=1560, modules=1420, commit="bbb22222222"),
+            ]
+            prep = {
+                "A": {**start_a, "warmups": [{"run": "w-a", "target_flip": 305, "settings": dict(runner.DEFAULT_ENV)}]},
+                "B": {**start_b, "warmups": [{"run": "w-b", "target_flip": 305, "settings": dict(runner.DEFAULT_ENV)}]},
+            }
+            runner.record_arm_key_start(prep["A"], key_a, runs[0]["pipeline_journal"])
+            runner.record_arm_key_start(prep["B"], key_b, runs[1]["pipeline_journal"])
+            res = runner.evaluate_fairness(runs, cache_prep=prep)
+            self.assertEqual(res["status"], "INVALID")
+            self.assertEqual(res["checks"]["cache_preparation"], "invalid")
+            self.assertEqual(res["checks"]["pipeline_journal"], "warn")
+            rendered = runner.format_fixed_table(runs, "ab", fairness=res)
+            self.assertTrue(rendered.startswith("### Comparison Status: INVALID\n- different cache keys with pre-existing cache history"))
+            self.assertIn("key=existing (1644/1500)", rendered)
+            self.assertIn("key=existing (1560/1420)", rendered)
+
+            manual_existing_prep = self.make_prep(
+                start_a="existing",
+                folder_a=str(shared_cache),
+                start_b="existing",
+                folder_b=str(shared_cache),
+            )
+            res_manual = runner.evaluate_fairness(runs, cache_prep=manual_existing_prep)
+            self.assertEqual(res_manual["status"], "INVALID")
+            self.assertEqual(res_manual["checks"]["cache_preparation"], "invalid")
+
+            one_existing_root = root / "cache-one-existing"
+            self._write_fake_pipeline_journal(one_existing_root / key_a / "pipelines.journal", 1644, 1500)
+            one_a = runner.inspect_cache_start(one_existing_root)
+            one_b = runner.inspect_cache_start(one_existing_root)
+            prep_one = {
+                "A": {**one_a, "warmups": [{"run": "w-a", "target_flip": 305, "settings": dict(runner.DEFAULT_ENV)}]},
+                "B": {**one_b, "warmups": [{"run": "w-b", "target_flip": 305, "settings": dict(runner.DEFAULT_ENV)}]},
+            }
+            runner.record_arm_key_start(prep_one["A"], key_a, runs[0]["pipeline_journal"])
+            runner.record_arm_key_start(prep_one["B"], key_b, runs[1]["pipeline_journal"])
+            self.assertEqual(prep_one["A"]["key_start"]["state"], "existing")
+            self.assertEqual(prep_one["B"]["key_start"]["state"], "absent")
+            res_one = runner.evaluate_fairness(runs, cache_prep=prep_one)
+            self.assertEqual(res_one["status"], "INVALID")
+
+            unrelated_root = root / "cache-unrelated"
+            self._write_fake_pipeline_journal(unrelated_root / "cccc333333333333" / "pipelines.journal", 10, 10)
+            abs_a = runner.inspect_cache_start(unrelated_root)
+            abs_b = runner.inspect_cache_start(unrelated_root)
+            prep_abs = {
+                "A": {**abs_a, "warmups": [{"run": "w-a", "target_flip": 305, "settings": dict(runner.DEFAULT_ENV)}]},
+                "B": {**abs_b, "warmups": [{"run": "w-b", "target_flip": 305, "settings": dict(runner.DEFAULT_ENV)}]},
+            }
+            runner.record_arm_key_start(prep_abs["A"], key_a, runs[0]["pipeline_journal"])
+            runner.record_arm_key_start(prep_abs["B"], key_b, runs[1]["pipeline_journal"])
+            res_abs = runner.evaluate_fairness(runs, cache_prep=prep_abs)
+            self.assertEqual(res_abs["status"], "WARN")
+            self.assertEqual(res_abs["invalid_reasons"], [])
+            self.assertEqual(res_abs["checks"]["cache_preparation"], "pass")
+            self.assertEqual(res_abs["checks"]["pipeline_journal"], "warn")
+
+            explicit_same_a = runner.inspect_cache_start(shared_cache, "clean-305")
+            explicit_same_b = runner.inspect_cache_start(shared_cache, "clean-305")
+            prep_explicit_same = {
+                "A": {**explicit_same_a, "warmups": [{"run": "w-a", "target_flip": 305, "settings": dict(runner.DEFAULT_ENV)}]},
+                "B": {**explicit_same_b, "warmups": [{"run": "w-b", "target_flip": 305, "settings": dict(runner.DEFAULT_ENV)}]},
+            }
+            res_explicit_same = runner.evaluate_fairness(runs, cache_prep=prep_explicit_same)
+            self.assertEqual(res_explicit_same["status"], "WARN")
+            self.assertEqual(res_explicit_same["invalid_reasons"], [])
+            self.assertEqual(res_explicit_same["checks"]["cache_preparation"], "pass")
+            self.assertEqual(res_explicit_same["checks"]["pipeline_journal"], "warn")
+
+            explicit_diff_a = runner.inspect_cache_start(shared_cache, "prep-1")
+            explicit_diff_b = runner.inspect_cache_start(shared_cache, "prep-2")
+            prep_explicit_diff = {
+                "A": {**explicit_diff_a, "warmups": [{"run": "w-a", "target_flip": 305, "settings": dict(runner.DEFAULT_ENV)}]},
+                "B": {**explicit_diff_b, "warmups": [{"run": "w-b", "target_flip": 305, "settings": dict(runner.DEFAULT_ENV)}]},
+            }
+            res_explicit_diff = runner.evaluate_fairness(runs, cache_prep=prep_explicit_diff)
+            self.assertEqual(res_explicit_diff["status"], "INVALID")
+            self.assertEqual(res_explicit_diff["checks"]["cache_preparation"], "invalid")
+
+    def test_case2_same_key_growing_counts_invalid_and_snapshot_keeps_runs_valid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = "46b8ae1c1a1f8721"
+            prep = self.make_prep()
+            growing_runs = [
+                self.make_run("A", "g-a-1", cache_key=key, pipelines=1558, modules=1400),
+                self.make_run("B", "g-b-1", cache_key=key, pipelines=1561, modules=1403),
+                self.make_run("A", "g-a-2", cache_key=key, pipelines=1580, modules=1420),
+                self.make_run("B", "g-b-2", cache_key=key, pipelines=1597, modules=1435),
+            ]
+            bad = runner.evaluate_fairness(growing_runs, cache_prep=prep)
+            self.assertEqual(bad["status"], "INVALID")
+            self.assertEqual(bad["checks"]["pipeline_journal"], "invalid")
+
+            orig_cache = root / "orig-cache"
+            journal_rel = Path(key) / "pipelines.journal"
+            self._write_fake_pipeline_journal(orig_cache / journal_rel, 1558, 1400)
+            orig_bytes = (orig_cache / journal_rel).read_bytes()
+            out_root = root / "runs"
+            seen_loaded = []
+            seen_dirs = []
+
+            def fake_run(**kwargs):
+                cdir = Path(kwargs["cache_dir"])
+                seen_dirs.append(cdir)
+                counts = runner.read_pipeline_journal_counts(cdir / journal_rel)
+                seen_loaded.append((kwargs["arm"], counts["pipelines"], counts["modules"]))
+                if kwargs["is_warmup"]:
+                    self._write_fake_pipeline_journal(cdir / journal_rel, 1560, 1402)
+                else:
+                    self._write_fake_pipeline_journal(cdir / journal_rel, counts["pipelines"] + 15, counts["modules"] + 10)
+                return self.make_run(
+                    kwargs["arm"],
+                    kwargs["run_name"],
+                    cache_dir=str(cdir),
+                    cache_key=key,
+                    pipelines=counts["pipelines"],
+                    modules=counts["modules"],
+                )
+
+            with mock.patch.object(runner, "execute_single_run", side_effect=fake_run):
+                stdout = io.StringIO()
+                with redirect_stdout(stdout):
+                    rc = runner.main([
+                        "--name", "snap",
+                        "--skip-build",
+                        "--game-dir", str(root),
+                        "--libs-backup", str(root),
+                        "--base-libs", str(root),
+                        "--driver-a", str(root / "drv.prx"),
+                        "--cache-dir-a", str(orig_cache),
+                        "--out-root", str(out_root),
+                        "--log", str(root / "exp.jsonl"),
+                        "--commit", "aaa11111111",
+                        "--repeats", "2",
+                    ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_loaded[0], ("warmup", 1558, 1400))
+            self.assertEqual(
+                seen_loaded[1:],
+                [("A", 1560, 1402), ("B", 1560, 1402), ("A", 1560, 1402), ("B", 1560, 1402)],
+            )
+            self.assertIn("### Comparison Status: VALID", stdout.getvalue())
+            self.assertEqual((orig_cache / journal_rel).read_bytes(), orig_bytes)
+            for seen_dir in seen_dirs:
+                self.assertNotEqual(seen_dir.resolve(), orig_cache.resolve())
+                self.assertFalse(seen_dir.exists())
+            self.assertEqual([p.name for p in out_root.glob(".cache-work-*")], [])
+
+    def test_fresh_copy_per_run_shared_snapshot_and_originals_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_a = root / "cache-a"
+            cache_b = root / "cache-b"
+            key = "5555666677778888"
+            self._write_fake_pipeline_journal(cache_a / key / "pipelines.journal", 100, 90)
+            (cache_a / key / "shader.bin").write_bytes(b"orig-a")
+            self._write_fake_pipeline_journal(cache_b / key / "pipelines.journal", 200, 180)
+            (cache_b / key / "shader.bin").write_bytes(b"orig-b")
+
+            def tree_snapshot(base):
+                return {
+                    str(p.relative_to(base)): p.read_bytes()
+                    for p in sorted(base.rglob("*"))
+                    if p.is_file()
+                }
+
+            before_a = tree_snapshot(cache_a)
+            before_b = tree_snapshot(cache_b)
+            out_root = root / "runs"
+            observations = []
+
+            def fake_run(**kwargs):
+                cdir = Path(kwargs["cache_dir"])
+                markers = sorted(p.name for p in cdir.glob("marker-*.bin"))
+                observations.append((kwargs["run_name"], kwargs["arm"], cdir, markers))
+                (cdir / f"marker-{kwargs['run_name']}.bin").write_bytes(b"dirty")
+                if not kwargs["is_warmup"]:
+                    (cdir / key / "shader.bin").write_bytes(b"overwritten")
+                return self.make_run(
+                    kwargs["arm"],
+                    kwargs["run_name"],
+                    cache_dir=str(cdir),
+                    cache_key=key,
+                    pipelines=100,
+                    modules=90,
+                )
+
+            fake_sample_report = {
+                "flag_growth_ms": 5.0,
+                "note": "Sample counts include both running and waiting time over the measured flip window (excluding loading); sampled runs are excluded from timing results.",
+                "threads": {
+                    "worker": {"status": "unknown", "reason": "fake test"},
+                    "committer": {"status": "unknown", "reason": "fake test"},
+                },
+            }
+
+            with mock.patch.object(runner, "execute_single_run", side_effect=fake_run), mock.patch.object(
+                runner, "compare_sampled_runs", return_value=fake_sample_report
+            ):
+                stdout = io.StringIO()
+                with redirect_stdout(stdout):
+                    rc = runner.main([
+                        "--name", "iso",
+                        "--skip-build",
+                        "--game-dir", str(root),
+                        "--libs-backup", str(root),
+                        "--base-libs", str(root),
+                        "--driver-a", str(root / "drv-a.prx"),
+                        "--driver-b", str(root / "drv-b.prx"),
+                        "--cache-dir-a", str(cache_a),
+                        "--cache-dir-b", str(cache_b),
+                        "--out-root", str(out_root),
+                        "--log", str(root / "exp.jsonl"),
+                        "--commit", "aaa11111111",
+                        "--commit-b", "bbb22222222",
+                        "--repeats", "2",
+                        "--sample-runs",
+                    ])
+            self.assertEqual(rc, 0)
+            after_warmups = observations[2:]
+            self.assertEqual([obs[1] for obs in after_warmups], ["A", "B", "A", "B", "sample-A", "sample-B"])
+            self.assertEqual(len({obs[2] for obs in after_warmups}), 6)
+            for _name, _arm, cdir, markers in after_warmups:
+                self.assertEqual(markers, ["marker-iso-warmup-a.bin"])
+                self.assertFalse(cdir.exists())
+            self.assertEqual(tree_snapshot(cache_a), before_a)
+            self.assertEqual(tree_snapshot(cache_b), before_b)
+            self.assertEqual([p.name for p in out_root.glob(".cache-work-*")], [])
+
+            work_root = root / "tool-work"
+            work_root.mkdir()
+            with self.assertRaisesRegex(RuntimeError, "refusing to delete"):
+                runner.remove_tool_cache_dir(cache_a, work_root, [cache_a])
+            self.assertTrue(cache_a.exists())
+
+    def test_low_disk_space_stops_before_copying_or_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            orig_cache = root / "orig-cache"
+            orig_cache.mkdir()
+            (orig_cache / "shader.bin").write_bytes(b"x" * (1024 * 1024))
+            out_root = root / "runs"
+
+            low_usage = mock.Mock(total=100 * 1024 * 1024, used=90 * 1024 * 1024, free=10 * 1024 * 1024)
+            with mock.patch.object(runner.shutil, "disk_usage", return_value=low_usage):
+                with self.assertRaisesRegex(runner.InsufficientDiskSpaceError, r"10\.0 MiB free"):
+                    runner.check_free_disk_space(out_root, 5 * 1024 * 1024, min_free_bytes=20 * 1024 * 1024)
+
+            with mock.patch.object(runner.shutil, "disk_usage", return_value=low_usage), mock.patch.object(
+                runner, "execute_single_run"
+            ) as mock_run:
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    rc = runner.main([
+                        "--name", "lowdisk",
+                        "--skip-build",
+                        "--game-dir", str(root),
+                        "--libs-backup", str(root),
+                        "--base-libs", str(root),
+                        "--driver-a", str(root / "drv.prx"),
+                        "--cache-dir-a", str(orig_cache),
+                        "--out-root", str(out_root),
+                        "--log", str(root / "exp.jsonl"),
+                        "--commit", "aaa11111111",
+                        "--min-free-disk-mib", "64",
+                    ])
+            self.assertEqual(rc, 1)
+            self.assertIn("insufficient free disk space", stderr.getvalue())
+            mock_run.assert_not_called()
+            self.assertTrue((orig_cache / "shader.bin").is_file())
+            self.assertEqual(list(out_root.glob(".cache-work-*")) if out_root.exists() else [], [])
 
 
 if __name__ == "__main__":

@@ -8,9 +8,12 @@ import math
 import os
 import re
 import shutil
+import stat
 import statistics
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -21,12 +24,24 @@ PIPELINE_JOURNAL_LOADED_RE = re.compile(r"\[pipeline-journal\]\s+loaded\s+(\d+)\
 AUTO_PATH_ENV_KEYS = frozenset({"ANYPS5_SHADER_CACHE_DIR", "APS5_VIDEOOUT_TELEMETRY_DIR", "ANYPS5_SCREENSHOTS", "APS5_SCREENSHOT_TRIGGER"})
 DEFAULT_GPU_CLOCK_WARN_MHZ = 45.0
 DEFAULT_GPU_TEMP_WARN_C = 8.0
+DEFAULT_MIN_FREE_DISK_MIB = 1024
 DEFAULT_SAMPLE_WINDOW_START = 180
 DEFAULT_SAMPLE_WINDOW_END = 300
 DEFAULT_SAMPLE_FLAG_MS = 5.0
 SAMPLE_FLUSH_GRACE_SECONDS = 25.0
 GPU_POLL_INTERVAL_SECONDS = 5.0
 SAMPLED_THREADS = ("worker", "committer")
+PIPELINE_JOURNAL_MAGIC = 0x4C4A5041
+PIPELINE_JOURNAL_HEADER_BYTES = 32
+PIPELINE_JOURNAL_RECORD_HEADER_BYTES = 24
+PIPELINE_JOURNAL_MODULE_RECORD = 1
+PIPELINE_JOURNAL_GRAPHICS_RECORD = 2
+PIPELINE_JOURNAL_COMPUTE_RECORD = 3
+PIPELINE_JOURNAL_MODULE_MIN_PAYLOAD_BYTES = 24
+
+
+class InsufficientDiskSpaceError(RuntimeError):
+    pass
 MUTEX_NAME = r"Global\AnyPS5AgentBuild"
 DEFAULT_SHOT_FLIPS = (190, 210, 230, 260, 290)
 DEFAULT_IMPORT_LIMITS_GB = (5, 6, 8)
@@ -458,24 +473,299 @@ def summarize_gpu_samples(gpu_rows, window_start=DEFAULT_SAMPLE_WINDOW_START):
     return mean_clock, mean_temp
 
 
+def directory_size_bytes(path):
+    target = Path(path)
+    if not target.exists():
+        return 0
+    if target.is_file():
+        try:
+            return target.stat().st_size
+        except OSError:
+            return 0
+    total = 0
+    for root_dir, _dirnames, filenames in os.walk(target, followlinks=False):
+        for filename in filenames:
+            entry = os.path.join(root_dir, filename)
+            try:
+                info = os.lstat(entry)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+    return total
+
+
+def _find_existing_ancestor(path):
+    resolved = Path(path).resolve()
+    for candidate in (resolved, *resolved.parents):
+        if candidate.exists():
+            return candidate
+    return resolved
+
+
+def check_free_disk_space(dest_path, required_bytes, *, min_free_bytes=DEFAULT_MIN_FREE_DISK_MIB * 1024 * 1024, label="cache copy"):
+    probe = _find_existing_ancestor(dest_path)
+    usage = shutil.disk_usage(probe)
+    req = max(0, int(required_bytes))
+    reserve = max(0, int(min_free_bytes))
+    needed = req + reserve
+    if usage.free < needed:
+        avail_mib = usage.free / (1024.0 * 1024.0)
+        need_mib = needed / (1024.0 * 1024.0)
+        req_mib = req / (1024.0 * 1024.0)
+        reserve_mib = reserve / (1024.0 * 1024.0)
+        raise InsufficientDiskSpaceError(
+            f"insufficient free disk space on {probe} for {label}: {avail_mib:.1f} MiB free, need {need_mib:.1f} MiB ({req_mib:.1f} MiB copy + {reserve_mib:.1f} MiB safety reserve)"
+        )
+
+
+def _handle_remove_readonly(func, path, _exc):
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def remove_tool_cache_dir(target, work_root, protected_originals=()):
+    if target is None or work_root is None:
+        return
+    target_path = Path(target)
+    if not target_path.exists():
+        return
+    resolved_target = target_path.resolve()
+    resolved_work = Path(work_root).resolve()
+    if resolved_target != resolved_work and resolved_work not in resolved_target.parents:
+        raise RuntimeError(f"refusing to delete non-tool cache path: {resolved_target}")
+    for orig in protected_originals:
+        if not orig:
+            continue
+        resolved_orig = Path(orig).resolve()
+        if resolved_target == resolved_orig or resolved_target in resolved_orig.parents:
+            raise RuntimeError(f"refusing to delete original cache path: {resolved_target}")
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(resolved_target, onexc=_handle_remove_readonly)
+    else:
+        shutil.rmtree(resolved_target, onerror=_handle_remove_readonly)
+
+
+def create_tool_cache_work_root(out_root, name, protected_originals):
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name)).strip("_") or "exp"
+    resolved_out = Path(out_root).resolve()
+    disjoint = True
+    for orig in protected_originals:
+        if not orig:
+            continue
+        resolved_orig = Path(orig).resolve()
+        if resolved_out == resolved_orig or resolved_orig in resolved_out.parents:
+            disjoint = False
+            break
+    if disjoint:
+        Path(out_root).mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix=f".cache-work-{safe_name}-", dir=str(out_root)))
+    return Path(tempfile.mkdtemp(prefix=f"anyps5-cache-work-{safe_name}-"))
+
+
+def copy_cache_tree(src, dst, *, min_free_bytes=DEFAULT_MIN_FREE_DISK_MIB * 1024 * 1024, label="cache copy"):
+    src_path = Path(src) if src else None
+    dst_path = Path(dst)
+    if src_path is not None and src_path.exists():
+        resolved_src = src_path.resolve()
+        resolved_dst = dst_path.resolve()
+        if resolved_dst == resolved_src or resolved_src in resolved_dst.parents:
+            raise RuntimeError(f"refusing to copy cache into itself: {resolved_dst}")
+    copy_bytes = directory_size_bytes(src_path) if src_path is not None and src_path.exists() else 0
+    check_free_disk_space(dst_path, copy_bytes, min_free_bytes=min_free_bytes, label=label)
+    if src_path is not None and src_path.is_dir():
+        shutil.copytree(src_path, dst_path, symlinks=False, ignore=shutil.ignore_patterns("*.lock"))
+    else:
+        dst_path.mkdir(parents=True, exist_ok=True)
+    return dst_path
+
+
+def read_pipeline_journal_counts(journal_path):
+    path = Path(journal_path)
+    if not path.is_file():
+        return {"pipelines": None, "modules": None}
+    try:
+        size = path.stat().st_size
+        if size < PIPELINE_JOURNAL_HEADER_BYTES:
+            return {"pipelines": None, "modules": None}
+        with path.open("rb") as handle:
+            header = handle.read(PIPELINE_JOURNAL_HEADER_BYTES)
+            if len(header) != PIPELINE_JOURNAL_HEADER_BYTES:
+                return {"pipelines": None, "modules": None}
+            magic = struct.unpack("<IIIIQQ", header)[0]
+            if magic != PIPELINE_JOURNAL_MAGIC:
+                return {"pipelines": None, "modules": None}
+            modules = set()
+            pipelines = set()
+            cursor = PIPELINE_JOURNAL_HEADER_BYTES
+            while cursor + PIPELINE_JOURNAL_RECORD_HEADER_BYTES <= size:
+                handle.seek(cursor)
+                raw_record = handle.read(PIPELINE_JOURNAL_RECORD_HEADER_BYTES)
+                if len(raw_record) != PIPELINE_JOURNAL_RECORD_HEADER_BYTES:
+                    break
+                kind, _reserved, payload_bytes, payload_hash = struct.unpack("<IIQQ", raw_record)
+                payload_offset = cursor + PIPELINE_JOURNAL_RECORD_HEADER_BYTES
+                if payload_bytes > size - payload_offset:
+                    break
+                end = (payload_offset + payload_bytes + 7) & ~7
+                if end > size:
+                    break
+                if kind == PIPELINE_JOURNAL_MODULE_RECORD:
+                    if payload_bytes < PIPELINE_JOURNAL_MODULE_MIN_PAYLOAD_BYTES:
+                        break
+                    raw_id = handle.read(16)
+                    if len(raw_id) != 16:
+                        break
+                    modules.add(struct.unpack("<QQ", raw_id))
+                elif kind in (PIPELINE_JOURNAL_GRAPHICS_RECORD, PIPELINE_JOURNAL_COMPUTE_RECORD):
+                    pipelines.add(payload_hash)
+                else:
+                    break
+                cursor = end
+        return {"pipelines": len(pipelines), "modules": len(modules)}
+    except OSError:
+        return {"pipelines": None, "modules": None}
+
+
+def inspect_cache_key_start(cache_dir, cache_key):
+    if cache_key in (None, "", "unknown") or not cache_dir:
+        return {"key": "unknown", "state": "unknown", "pipelines": None, "modules": None}
+    key_str = str(cache_key)
+    key_dir = Path(cache_dir) / key_str
+    try:
+        if not key_dir.exists():
+            return {"key": key_str, "state": "absent", "pipelines": 0, "modules": 0}
+        if key_dir.is_dir() and not any(key_dir.iterdir()):
+            return {"key": key_str, "state": "absent", "pipelines": 0, "modules": 0}
+        counts = read_pipeline_journal_counts(key_dir / "pipelines.journal")
+        return {
+            "key": key_str,
+            "state": "existing",
+            "pipelines": counts["pipelines"],
+            "modules": counts["modules"],
+        }
+    except OSError:
+        return {"key": key_str, "state": "unknown", "pipelines": None, "modules": None}
+
+
+def _scan_cache_root_keys(path):
+    if not path.exists():
+        return {}, True
+    if not path.is_dir():
+        return {}, False
+    keys = {}
+    try:
+        for child in path.iterdir():
+            if child.name.startswith(".") or not child.is_dir():
+                continue
+            if not any(child.iterdir()):
+                continue
+            counts = read_pipeline_journal_counts(child / "pipelines.journal")
+            keys[child.name] = {
+                "key": child.name,
+                "state": "existing",
+                "pipelines": counts["pipelines"],
+                "modules": counts["modules"],
+            }
+    except OSError:
+        return {}, False
+    return keys, True
+
+
 def inspect_cache_start(cache_dir, explicit_start=None):
+    path = Path(cache_dir)
+    keys, inspected = _scan_cache_root_keys(path)
+    if not path.exists():
+        disk_state = "empty"
+    else:
+        try:
+            disk_state = "empty" if (path.is_dir() and not any(path.iterdir())) else "existing"
+        except OSError:
+            disk_state = "unknown"
     if explicit_start is not None and str(explicit_start).strip():
         token = str(explicit_start).strip()
         lowered = token.lower()
-        if lowered == "empty":
-            return {"starting": "empty", "starting_folder": str(cache_dir)}
         if lowered == "unknown":
-            return {"starting": "unknown", "starting_folder": None}
-        return {"starting": "existing", "starting_folder": token}
-    path = Path(cache_dir)
-    if not path.exists():
-        return {"starting": "empty", "starting_folder": str(path)}
-    try:
-        if path.is_dir() and not any(path.iterdir()):
-            return {"starting": "empty", "starting_folder": str(path)}
-    except OSError:
-        return {"starting": "unknown", "starting_folder": str(path)}
-    return {"starting": "existing", "starting_folder": str(path)}
+            return {
+                "starting": "unknown",
+                "starting_folder": None,
+                "explicit_preparation": None,
+                "keys_inspected": False,
+                "keys": {},
+                "key_start": None,
+            }
+        if lowered == "empty":
+            return {
+                "starting": "empty",
+                "starting_folder": str(cache_dir),
+                "explicit_preparation": "empty",
+                "keys_inspected": True,
+                "keys": {},
+                "key_start": None,
+            }
+        if lowered == "existing":
+            return {
+                "starting": "existing",
+                "starting_folder": str(cache_dir),
+                "explicit_preparation": None,
+                "keys_inspected": inspected,
+                "keys": keys,
+                "key_start": None,
+            }
+        return {
+            "starting": "existing",
+            "starting_folder": token,
+            "explicit_preparation": token,
+            "keys_inspected": inspected,
+            "keys": keys,
+            "key_start": None,
+        }
+    return {
+        "starting": disk_state,
+        "starting_folder": str(path),
+        "explicit_preparation": None,
+        "keys_inspected": inspected,
+        "keys": keys,
+        "key_start": None,
+    }
+
+
+def record_arm_key_start(prep_arm, cache_key, loaded_pj=None):
+    existing = prep_arm.get("key_start")
+    key_str = "unknown" if cache_key in (None, "", "unknown") else str(cache_key)
+    if isinstance(existing, dict) and existing.get("state") in ("absent", "existing"):
+        if existing.get("key") == key_str:
+            return existing
+    loaded_p = loaded_pj.get("pipelines") if isinstance(loaded_pj, dict) else None
+    loaded_m = loaded_pj.get("modules") if isinstance(loaded_pj, dict) else None
+    if key_str == "unknown":
+        if prep_arm.get("starting") == "empty":
+            entry = {"key": "unknown", "state": "absent", "pipelines": 0, "modules": 0}
+        else:
+            entry = {"key": "unknown", "state": "unknown", "pipelines": None, "modules": None}
+    elif key_str in (prep_arm.get("keys") or {}):
+        entry = dict(prep_arm["keys"][key_str])
+        entry["key"] = key_str
+        if entry.get("state") == "existing":
+            if entry.get("pipelines") is None and loaded_p is not None:
+                entry["pipelines"] = int(loaded_p)
+            if entry.get("modules") is None and loaded_m is not None:
+                entry["modules"] = int(loaded_m)
+    elif prep_arm.get("starting") == "empty" or prep_arm.get("keys_inspected"):
+        entry = {"key": key_str, "state": "absent", "pipelines": 0, "modules": 0}
+    elif prep_arm.get("starting") == "existing":
+        entry = {
+            "key": key_str,
+            "state": "existing",
+            "pipelines": int(loaded_p) if loaded_p is not None else None,
+            "modules": int(loaded_m) if loaded_m is not None else None,
+        }
+    else:
+        entry = {"key": key_str, "state": "unknown", "pipelines": None, "modules": None}
+    prep_arm["key_start"] = entry
+    if key_str != "unknown":
+        prep_arm.setdefault("keys", {})[key_str] = dict(entry)
+    return entry
 
 
 def filter_comparable_env(env_settings, tested_settings=()):
@@ -501,14 +791,88 @@ def _format_pj_set(pairs):
     return ", ".join(f"{p}/{m}" for p, m in sorted(pairs))
 
 
-def _format_cache_prep_cell(prep):
+def _normalize_explicit_prep(value):
+    if value is None:
+        return None
+    token = str(value).strip()
+    if not token or token.lower() in ("unknown", "existing"):
+        return None
+    return os.path.normcase(os.path.normpath(token))
+
+
+def _format_key_start(key_start):
+    if not key_start or key_start.get("state") in (None, "", "unknown"):
+        return "unknown"
+    state = key_start["state"]
+    if state == "absent":
+        return "absent"
+    if state == "existing":
+        return f"existing ({fmt_unknown(key_start.get('pipelines'))}/{fmt_unknown(key_start.get('modules'))})"
+    return str(state)
+
+
+def _resolve_key_start(prep_arm, arm_key, arm_runs):
+    if not prep_arm or prep_arm.get("starting") in (None, "", "unknown"):
+        return {"key": arm_key, "state": "unknown", "pipelines": None, "modules": None}
+    fallback_pj = None
+    warmups = prep_arm.get("warmups")
+    if isinstance(warmups, list) and warmups:
+        fallback_pj = warmups[0].get("pipeline_journal")
+    elif isinstance(warmups, list) and not warmups and arm_runs:
+        fallback_pj = arm_runs[0].get("pipeline_journal")
+    fallback_p = fallback_pj.get("pipelines") if isinstance(fallback_pj, dict) else None
+    fallback_m = fallback_pj.get("modules") if isinstance(fallback_pj, dict) else None
+    direct = prep_arm.get("key_start")
+    if isinstance(direct, dict) and direct.get("state") in ("absent", "existing", "unknown"):
+        direct_key = direct.get("key")
+        if direct_key in (None, "", "unknown", arm_key) or arm_key == "unknown":
+            resolved = dict(direct)
+            resolved["key"] = arm_key if arm_key != "unknown" else (direct_key or "unknown")
+            if resolved.get("state") == "existing":
+                if resolved.get("pipelines") is None and fallback_p is not None:
+                    resolved["pipelines"] = int(fallback_p)
+                if resolved.get("modules") is None and fallback_m is not None:
+                    resolved["modules"] = int(fallback_m)
+            return resolved
+    keys_map = prep_arm.get("keys")
+    if arm_key != "unknown" and isinstance(keys_map, dict) and arm_key in keys_map:
+        resolved = dict(keys_map[arm_key])
+        resolved["key"] = arm_key
+        if resolved.get("state") == "existing":
+            if resolved.get("pipelines") is None and fallback_p is not None:
+                resolved["pipelines"] = int(fallback_p)
+            if resolved.get("modules") is None and fallback_m is not None:
+                resolved["modules"] = int(fallback_m)
+        return resolved
+    if prep_arm.get("starting") == "empty":
+        return {"key": arm_key, "state": "absent", "pipelines": 0, "modules": 0}
+    if prep_arm.get("keys_inspected"):
+        if arm_key == "unknown":
+            return {"key": "unknown", "state": "unknown", "pipelines": None, "modules": None}
+        return {"key": arm_key, "state": "absent", "pipelines": 0, "modules": 0}
+    if prep_arm.get("starting") == "existing":
+        return {
+            "key": arm_key,
+            "state": "existing",
+            "pipelines": int(fallback_p) if fallback_p is not None else None,
+            "modules": int(fallback_m) if fallback_m is not None else None,
+        }
+    return {"key": arm_key, "state": "unknown", "pipelines": None, "modules": None}
+
+
+def _format_cache_prep_cell(prep, key_start=None):
     if not prep or prep.get("starting") in (None, "", "unknown"):
         return "unknown"
     start = prep["starting"]
-    if start == "existing" and prep.get("starting_folder"):
+    if prep.get("explicit_preparation"):
+        start_text = f"prep ({prep['explicit_preparation']})"
+    elif start == "existing" and prep.get("starting_folder"):
         start_text = f"existing ({prep['starting_folder']})"
     else:
         start_text = start
+    ks_text = _format_key_start(key_start if key_start is not None else prep.get("key_start"))
+    if ks_text != "unknown" or start == "existing":
+        start_text = f"{start_text}, key={ks_text}"
     warmups = prep.get("warmups")
     if warmups is None:
         return f"{start_text}; warmups=unknown"
@@ -533,37 +897,59 @@ def evaluate_fairness(
     warnings = []
     checks = {}
 
+    keys_a = {r.get("cache_key") for r in timed_a if r.get("cache_key") not in (None, "", "unknown")}
+    keys_b = {r.get("cache_key") for r in timed_b if r.get("cache_key") not in (None, "", "unknown")}
+    key_missing_a = any(r.get("cache_key") in (None, "", "unknown") for r in timed_a) or not keys_a
+    key_missing_b = any(r.get("cache_key") in (None, "", "unknown") for r in timed_b) or not keys_b
+    key_invalid_reason = None
+    if key_missing_a or key_missing_b:
+        cache_key_check = "unknown"
+        warnings.append("shader cache key is unknown for one or both arms (missing [shader-disk-cache] line)")
+    elif len(keys_a) > 1 or len(keys_b) > 1:
+        cache_key_check = "invalid"
+        key_invalid_reason = "shader cache key changed across runs within the same arm"
+    elif keys_a == keys_b:
+        cache_key_check = "same"
+    else:
+        cache_key_check = "different"
+
+    arm_key_a = next(iter(keys_a)) if (not key_missing_a and len(keys_a) == 1) else "unknown"
+    arm_key_b = next(iter(keys_b)) if (not key_missing_b and len(keys_b) == 1) else "unknown"
     prep_a = cache_prep.get("A") if isinstance(cache_prep, dict) else None
     prep_b = cache_prep.get("B") if isinstance(cache_prep, dict) else None
+    key_start_a = _resolve_key_start(prep_a, arm_key_a, timed_a)
+    key_start_b = _resolve_key_start(prep_b, arm_key_b, timed_b)
+
     prep_failed = False
+    prep_unknown = False
     if not prep_a or not prep_b or prep_a.get("starting") in (None, "", "unknown") or prep_b.get("starting") in (None, "", "unknown"):
         checks["cache_preparation"] = "unknown"
         invalid_reasons.append("cache preparation is unknown for one or both arms")
     else:
-        start_a = prep_a["starting"]
-        start_b = prep_b["starting"]
-        if start_a != start_b:
+        exp_a = _normalize_explicit_prep(prep_a.get("explicit_preparation"))
+        exp_b = _normalize_explicit_prep(prep_b.get("explicit_preparation"))
+        has_matching_explicit_prep = exp_a is not None and exp_b is not None and exp_a == exp_b
+        if exp_a is not None and exp_b is not None and exp_a != exp_b:
             prep_failed = True
-            invalid_reasons.append(f"arms' caches started differently (A: {start_a}, B: {start_b})")
-        elif start_a == "existing":
-            folder_a = os.path.normcase(os.path.normpath(str(prep_a.get("starting_folder") or "")))
-            folder_b = os.path.normcase(os.path.normpath(str(prep_b.get("starting_folder") or "")))
-            if not folder_a or not folder_b or folder_a != folder_b:
-                prep_failed = True
-                invalid_reasons.append(
-                    f"arms' caches started from different existing folders (A: {fmt_unknown(prep_a.get('starting_folder'))}, B: {fmt_unknown(prep_b.get('starting_folder'))})"
-                )
+            invalid_reasons.append(
+                f"explicit cache preparations differ (A: {prep_a.get('explicit_preparation')}, B: {prep_b.get('explicit_preparation')})"
+            )
+
         warmups_a = prep_a.get("warmups")
         warmups_b = prep_b.get("warmups")
+        warmups_match = True
         if warmups_a is None or warmups_b is None:
+            warmups_match = False
             prep_failed = True
             invalid_reasons.append("warmup preparation history is unknown")
         elif len(warmups_a) != len(warmups_b):
+            warmups_match = False
             prep_failed = True
             invalid_reasons.append(f"different number of warmup runs (A: {len(warmups_a)}, B: {len(warmups_b)})")
         else:
             for idx, (wa, wb) in enumerate(zip(warmups_a, warmups_b), 1):
                 if wa.get("target_flip") != wb.get("target_flip"):
+                    warmups_match = False
                     prep_failed = True
                     invalid_reasons.append(
                         f"warmup {idx} target flip differs (A: {fmt_unknown(wa.get('target_flip'))}, B: {fmt_unknown(wb.get('target_flip'))})"
@@ -571,14 +957,80 @@ def evaluate_fairness(
                 env_wa = filter_comparable_env(wa.get("settings"), tested_set)
                 env_wb = filter_comparable_env(wb.get("settings"), tested_set)
                 if env_wa is None or env_wb is None:
+                    warmups_match = False
                     prep_failed = True
                     invalid_reasons.append(f"warmup {idx} settings are unknown")
                 elif env_wa != env_wb:
+                    warmups_match = False
                     diff_keys = sorted(k for k in (env_wa.keys() | env_wb.keys()) if env_wa.get(k) != env_wb.get(k))
                     details = ", ".join(f"{k} (A={env_wa.get(k, '<unset>')}, B={env_wb.get(k, '<unset>')})" for k in diff_keys)
                     prep_failed = True
                     invalid_reasons.append(f"warmup {idx} settings differ: {details}")
-        checks["cache_preparation"] = "invalid" if prep_failed else "pass"
+
+        if cache_key_check == "different":
+            both_absent_same_warmup = (
+                key_start_a["state"] == "absent"
+                and key_start_b["state"] == "absent"
+                and warmups_match
+                and isinstance(warmups_a, list)
+                and len(warmups_a) >= 1
+            )
+            explicit_same_prep = has_matching_explicit_prep and warmups_match
+            if not (both_absent_same_warmup or explicit_same_prep):
+                if key_start_a["state"] == "existing" or key_start_b["state"] == "existing":
+                    prep_failed = True
+                    invalid_reasons.append(
+                        f"different cache keys with pre-existing cache history cannot be compared without matching --cache-start-a and --cache-start-b (A key {arm_key_a}: {_format_key_start(key_start_a)}, B key {arm_key_b}: {_format_key_start(key_start_b)})"
+                    )
+                elif key_start_a["state"] == "unknown" or key_start_b["state"] == "unknown":
+                    prep_unknown = True
+                    invalid_reasons.append(
+                        f"per-key starting cache state is unknown for different cache keys (A: {_format_key_start(key_start_a)}, B: {_format_key_start(key_start_b)})"
+                    )
+                elif key_start_a["state"] == "absent" and key_start_b["state"] == "absent" and warmups_match and isinstance(warmups_a, list) and len(warmups_a) == 0:
+                    prep_failed = True
+                    invalid_reasons.append("different cache keys started absent without matching warmup runs")
+        elif cache_key_check == "same":
+            if not has_matching_explicit_prep:
+                if key_start_a["state"] == "unknown" or key_start_b["state"] == "unknown":
+                    prep_unknown = True
+                    invalid_reasons.append("per-key starting cache state is unknown")
+                elif prep_a["starting"] != prep_b["starting"] or key_start_a["state"] != key_start_b["state"]:
+                    prep_failed = True
+                    invalid_reasons.append(f"arms' caches started differently (A: {prep_a['starting']}, B: {prep_b['starting']})")
+                elif key_start_a["state"] == "existing":
+                    folder_a = os.path.normcase(os.path.normpath(str(prep_a.get("starting_folder") or "")))
+                    folder_b = os.path.normcase(os.path.normpath(str(prep_b.get("starting_folder") or "")))
+                    if not folder_a or not folder_b or folder_a != folder_b:
+                        prep_failed = True
+                        invalid_reasons.append(
+                            f"arms' caches started from different existing folders (A: {fmt_unknown(prep_a.get('starting_folder'))}, B: {fmt_unknown(prep_b.get('starting_folder'))})"
+                        )
+            snap_a = prep_a.get("snapshot_id")
+            snap_b = prep_b.get("snapshot_id")
+            if (snap_a is not None or snap_b is not None) and snap_a != snap_b:
+                prep_failed = True
+                invalid_reasons.append(
+                    f"arms with the same cache key did not start from the same snapshot (A: {fmt_unknown(snap_a)}, B: {fmt_unknown(snap_b)})"
+                )
+        else:
+            if not has_matching_explicit_prep:
+                if prep_a["starting"] != prep_b["starting"]:
+                    prep_failed = True
+                    invalid_reasons.append(f"arms' caches started differently (A: {prep_a['starting']}, B: {prep_b['starting']})")
+                elif prep_a["starting"] == "existing":
+                    folder_a = os.path.normcase(os.path.normpath(str(prep_a.get("starting_folder") or "")))
+                    folder_b = os.path.normcase(os.path.normpath(str(prep_b.get("starting_folder") or "")))
+                    if not folder_a or not folder_b or folder_a != folder_b:
+                        prep_failed = True
+                        invalid_reasons.append(
+                            f"arms' caches started from different existing folders (A: {fmt_unknown(prep_a.get('starting_folder'))}, B: {fmt_unknown(prep_b.get('starting_folder'))})"
+                        )
+                    if cache_key_check == "unknown":
+                        prep_unknown = True
+                        invalid_reasons.append("cache key is unknown for an existing cache folder; cannot verify per-key starting state")
+
+        checks["cache_preparation"] = "unknown" if prep_unknown else ("invalid" if prep_failed else "pass")
 
     warmth_status = "pass"
     for arm_label, arm_runs in (("A", timed_a), ("B", timed_b)):
@@ -630,20 +1082,9 @@ def evaluate_fairness(
         settings_status = "unknown"
     checks["settings"] = settings_status
 
-    keys_a = {r.get("cache_key") for r in timed_a if r.get("cache_key") not in (None, "", "unknown")}
-    keys_b = {r.get("cache_key") for r in timed_b if r.get("cache_key") not in (None, "", "unknown")}
-    key_missing_a = any(r.get("cache_key") in (None, "", "unknown") for r in timed_a) or not keys_a
-    key_missing_b = any(r.get("cache_key") in (None, "", "unknown") for r in timed_b) or not keys_b
-    if key_missing_a or key_missing_b:
-        checks["cache_key"] = "unknown"
-        warnings.append("shader cache key is unknown for one or both arms (missing [shader-disk-cache] line)")
-    elif len(keys_a) > 1 or len(keys_b) > 1:
-        checks["cache_key"] = "invalid"
-        invalid_reasons.append("shader cache key changed across runs within the same arm")
-    elif keys_a == keys_b:
-        checks["cache_key"] = "same"
-    else:
-        checks["cache_key"] = "different"
+    checks["cache_key"] = cache_key_check
+    if key_invalid_reason is not None:
+        invalid_reasons.append(key_invalid_reason)
 
     def pj_pairs(runs):
         missing = False
@@ -729,7 +1170,7 @@ def evaluate_fairness(
     else:
         status = "VALID"
 
-    def summarize_arm(runs, prep, commits, pj_pairs_set, pj_missing, mean_clock, mean_temp):
+    def summarize_arm(runs, prep, key_start, commits, pj_pairs_set, pj_missing, mean_clock, mean_temp):
         cache_dirs = sorted({str(r["cache_dir"]) for r in runs if r.get("cache_dir") not in (None, "", "unknown")})
         known_keys = sorted({str(r["cache_key"]) for r in runs if r.get("cache_key") not in (None, "", "unknown")})
         any_key_missing = any(r.get("cache_key") in (None, "", "unknown") for r in runs)
@@ -738,6 +1179,7 @@ def evaluate_fairness(
             "cache_dirs": cache_dirs if cache_dirs else ["unknown"],
             "cache_keys": known_keys if (known_keys and not any_key_missing) else (known_keys + ["unknown"] if known_keys else ["unknown"]),
             "cache_prep": prep,
+            "key_start": key_start,
             "hits_misses": [
                 {
                     "run": r.get("run"),
@@ -761,8 +1203,8 @@ def evaluate_fairness(
         "gpu_clock_warn_mhz": gpu_clock_warn_mhz,
         "gpu_temp_warn_c": gpu_temp_warn_c,
         "arms": {
-            "A": summarize_arm(timed_a, prep_a, commits_a, pj_a, pj_missing_a, mean_clock_a, mean_temp_a),
-            "B": summarize_arm(timed_b, prep_b, commits_b, pj_b, pj_missing_b, mean_clock_b, mean_temp_b),
+            "A": summarize_arm(timed_a, prep_a, key_start_a, commits_a, pj_a, pj_missing_a, mean_clock_a, mean_temp_a),
+            "B": summarize_arm(timed_b, prep_b, key_start_b, commits_b, pj_b, pj_missing_b, mean_clock_b, mean_temp_b),
         },
     }
 
@@ -1095,7 +1537,7 @@ def format_fairness_report(fairness):
         commits = ", ".join(info["commits"])
         cdirs = ", ".join(info["cache_dirs"])
         ckeys = ", ".join(info["cache_keys"])
-        prep = _format_cache_prep_cell(info.get("cache_prep"))
+        prep = _format_cache_prep_cell(info.get("cache_prep"), info.get("key_start"))
         hm = ", ".join(
             f"{fmt_unknown(item['hits'])}/{fmt_unknown(item['misses'])} ({item['state']})"
             for item in info["hits_misses"]
@@ -1624,8 +2066,9 @@ def build_parser():
     parser.add_argument("--commit", help="Commit SHA recorded in log (auto-detected from --src-a if omitted)")
     parser.add_argument("--commit-b", help="Optional commit SHA for arm B (auto-detected from --src-b if given)")
     parser.add_argument("--tested-setting", action="append", default=[], help="APS5_*/ANYPS5_* setting intentionally varied between arms")
-    parser.add_argument("--cache-start-a", help="Explicit cache start state/folder for arm A ('empty', 'unknown', or source folder path)")
-    parser.add_argument("--cache-start-b", help="Explicit cache start state/folder for arm B ('empty', 'unknown', or source folder path)")
+    parser.add_argument("--cache-start-a", help="Explicit cache start state or known preparation name for arm A ('empty', 'unknown', folder path, or matching preparation name)")
+    parser.add_argument("--cache-start-b", help="Explicit cache start state or known preparation name for arm B ('empty', 'unknown', folder path, or matching preparation name)")
+    parser.add_argument("--min-free-disk-mib", type=int, default=DEFAULT_MIN_FREE_DISK_MIB, help="Minimum free disk space in MiB to keep available beyond cache copy size (default 1024)")
     parser.add_argument("--gpu-clock-warn-mhz", type=float, default=DEFAULT_GPU_CLOCK_WARN_MHZ, help="Warn when mean GPU clock differs between arms by at least this many MHz (default 45)")
     parser.add_argument("--gpu-temp-warn-c", type=float, default=DEFAULT_GPU_TEMP_WARN_C, help="Warn when mean GPU temperature differs between arms by at least this many C (default 8)")
     parser.add_argument("--sample-runs", action="store_true", help="Run one extra sampled run per arm after timed runs (excluded from timing results)")
@@ -1668,6 +2111,8 @@ def main(argv=None):
             raise ValueError("--gpu-clock-warn-mhz must be > 0")
         if args.gpu_temp_warn_c <= 0:
             raise ValueError("--gpu-temp-warn-c must be > 0")
+        if args.min_free_disk_mib < 0:
+            raise ValueError("--min-free-disk-mib must be >= 0")
         if args.sample_flag_ms <= 0:
             raise ValueError("--sample-flag-ms must be > 0")
         if args.sample_window_start < 0:
@@ -1710,163 +2155,289 @@ def main(argv=None):
     results = []
 
     start_a = inspect_cache_start(args.cache_dir_a, args.cache_start_a)
-    explicit_start_b = args.cache_start_b if args.cache_start_b is not None else (
-        args.cache_start_a if Path(cache_b) == Path(args.cache_dir_a) else None
-    )
-    start_b = inspect_cache_start(cache_b, explicit_start_b)
+    start_b = inspect_cache_start(cache_b, args.cache_start_b)
     cache_prep = {
         "A": {**start_a, "warmups": []},
         "B": {**start_b, "warmups": []},
     }
 
-    if not args.no_warmup:
-        warmup_targets = [("A", args.driver_a, args.cache_dir_a, {**env_common, **env_a}, commit)]
-        separate_b_warmup = args.mode == "ab" and not args.only_a and (
+    is_ab = args.mode == "ab" and not args.only_a
+    protected_originals = {Path(p).resolve() for p in (args.cache_dir_a, cache_b) if p}
+    min_free_bytes = args.min_free_disk_mib * 1024 * 1024
+    size_a = directory_size_bytes(args.cache_dir_a)
+    size_b = directory_size_bytes(cache_b) if is_ab else 0
+    upfront_bytes = (size_a + size_b + max(size_a, size_b)) if is_ab else (size_a * 2)
+    work_root = None
+    fairness = None
+    sample_report = None
+
+    try:
+        check_free_disk_space(
+            args.out_root,
+            upfront_bytes,
+            min_free_bytes=min_free_bytes,
+            label="cache snapshots and per-run copy",
+        )
+        work_root = create_tool_cache_work_root(args.out_root, args.name, protected_originals)
+        snapshot_for = {}
+        snapshot_id_for = {}
+        separate_b_warmup = is_ab and (
             Path(driver_b) != Path(args.driver_a)
             or Path(cache_b) != Path(args.cache_dir_a)
             or env_a != env_b
         )
-        if separate_b_warmup:
-            warmup_targets.append(("B", driver_b, cache_b, {**env_common, **env_b}, commit_b))
-        for label, drv, cdir, wenv, wcommit in warmup_targets:
-            print(f"[warmup] Warming shader cache for arm {label} in {cdir} before timed runs...", flush=True)
-            warm_res = execute_single_run(
-                run_name=f"{args.name}-warmup-{label.lower()}",
-                arm="warmup",
-                commit=wcommit,
-                prs=prs,
-                game_dir=args.game_dir,
-                libs_backup=args.libs_backup,
-                base_libs=args.base_libs,
-                driver_path=drv,
-                runtime_dir=args.runtime_dir,
-                cache_dir=cdir,
-                out_root=args.out_root,
-                lock_file=args.lock_file,
-                guard_mib=args.guard_mib,
-                soft_limit_mib=soft_limit,
-                target_flip=args.target_flip,
-                max_seconds=args.seconds,
-                shot_flips=(),
-                extra_env=wenv,
-                lock_wait_minutes=args.lock_wait_minutes,
-                is_warmup=True,
-                note=f"shader cache warmup ({label})",
+
+        if not args.no_warmup:
+            snap_a = copy_cache_tree(
+                args.cache_dir_a,
+                work_root / "snapshot-a",
+                min_free_bytes=min_free_bytes,
+                label="arm A warmup snapshot",
             )
-            warmup_record = {
-                "run": warm_res["run"],
-                "target_flip": args.target_flip,
-                "settings": warm_res.get("env_settings") if isinstance(warm_res.get("env_settings"), dict) else dict(wenv),
-                "cache_hits": warm_res.get("cache_hits"),
-                "cache_misses": warm_res.get("cache_misses"),
-                "cache_key": warm_res.get("cache_key"),
-                "pipeline_journal": warm_res.get("pipeline_journal"),
-            }
-            cache_prep[label]["warmups"].append(warmup_record)
-            if not separate_b_warmup and label == "A" and args.mode == "ab" and not args.only_a:
-                cache_prep["B"]["warmups"].append(warmup_record)
-            log_run_via_tool1(args.log_tool, args.log, warm_res)
-            print(f"[warmup] Done arm {label}: cache={warm_res['cache_state']} ({warm_res['cache_hits']}/{warm_res['cache_misses']}), last_flip={warm_res['last_flip']}", flush=True)
+            warmup_targets = [("A", args.driver_a, args.cache_dir_a, snap_a, {**env_common, **env_a}, commit)]
+            snap_b = None
+            if separate_b_warmup:
+                snap_b = copy_cache_tree(
+                    cache_b,
+                    work_root / "snapshot-b",
+                    min_free_bytes=min_free_bytes,
+                    label="arm B warmup snapshot",
+                )
+                warmup_targets.append(("B", driver_b, cache_b, snap_b, {**env_common, **env_b}, commit_b))
 
-    schedule = build_schedule(args.mode, args.repeats, only_a=args.only_a, import_limits_gb=import_limits_gb)
-    for step in schedule:
-        variant = step["variant"]
-        arm = step["arm"]
-        drv = args.driver_a if variant == "A" else driver_b
-        cdir = args.cache_dir_a if variant == "A" else cache_b
-        run_commit = commit if variant == "A" else commit_b
-        run_env = {**env_common, **(env_a if variant == "A" else env_b)}
-        if step["import_mib"] is not None:
-            run_env["APS5_HOST_IMPORT_MIB"] = str(step["import_mib"])
-        run_label = f"{args.name}-{arm.lower()}-{step['index']}"
-        print(f"[run] Starting {run_label} (arm={arm}, target_flip={args.target_flip}, shot_flips={shot_flips})...", flush=True)
-        res = execute_single_run(
-            run_name=run_label,
-            arm=arm,
-            commit=run_commit,
-            prs=prs,
-            game_dir=args.game_dir,
-            libs_backup=args.libs_backup,
-            base_libs=args.base_libs,
-            driver_path=drv,
-            runtime_dir=args.runtime_dir,
-            cache_dir=cdir,
-            out_root=args.out_root,
-            lock_file=args.lock_file,
-            guard_mib=args.guard_mib,
-            soft_limit_mib=soft_limit,
-            target_flip=args.target_flip,
-            max_seconds=args.seconds,
-            shot_flips=shot_flips,
-            extra_env=run_env,
-            lock_wait_minutes=args.lock_wait_minutes,
-            is_warmup=False,
-        )
-        log_run_via_tool1(args.log_tool, args.log, res)
-        results.append(res)
+            warmup_keys = {}
+            for label, drv, orig_cdir, snap_dir, wenv, wcommit in warmup_targets:
+                print(f"[warmup] Warming shader cache for arm {label} in {orig_cdir} (snapshot copy) before timed runs...", flush=True)
+                warm_res = execute_single_run(
+                    run_name=f"{args.name}-warmup-{label.lower()}",
+                    arm="warmup",
+                    commit=wcommit,
+                    prs=prs,
+                    game_dir=args.game_dir,
+                    libs_backup=args.libs_backup,
+                    base_libs=args.base_libs,
+                    driver_path=drv,
+                    runtime_dir=args.runtime_dir,
+                    cache_dir=snap_dir,
+                    out_root=args.out_root,
+                    lock_file=args.lock_file,
+                    guard_mib=args.guard_mib,
+                    soft_limit_mib=soft_limit,
+                    target_flip=args.target_flip,
+                    max_seconds=args.seconds,
+                    shot_flips=(),
+                    extra_env=wenv,
+                    lock_wait_minutes=args.lock_wait_minutes,
+                    is_warmup=True,
+                    note=f"shader cache warmup ({label})",
+                )
+                warm_res["cache_run_dir"] = str(snap_dir)
+                warm_res["cache_dir"] = str(orig_cdir)
+                warmup_keys[label] = warm_res.get("cache_key")
+                warmup_record = {
+                    "run": warm_res["run"],
+                    "target_flip": args.target_flip,
+                    "settings": warm_res.get("env_settings") if isinstance(warm_res.get("env_settings"), dict) else dict(wenv),
+                    "cache_hits": warm_res.get("cache_hits"),
+                    "cache_misses": warm_res.get("cache_misses"),
+                    "cache_key": warm_res.get("cache_key"),
+                    "pipeline_journal": warm_res.get("pipeline_journal"),
+                }
+                cache_prep[label]["warmups"].append(warmup_record)
+                record_arm_key_start(cache_prep[label], warm_res.get("cache_key"), warm_res.get("pipeline_journal"))
+                if not separate_b_warmup and label == "A" and is_ab:
+                    cache_prep["B"]["warmups"].append(warmup_record)
+                    record_arm_key_start(cache_prep["B"], warm_res.get("cache_key"), warm_res.get("pipeline_journal"))
+                log_run_via_tool1(args.log_tool, args.log, warm_res)
+                print(f"[warmup] Done arm {label}: cache={warm_res['cache_state']} ({warm_res['cache_hits']}/{warm_res['cache_misses']}), last_flip={warm_res['last_flip']}", flush=True)
 
-    fairness = None
-    if args.mode == "ab" and not args.only_a:
-        if args.tested_setting:
-            tested_settings = set(args.tested_setting)
-        elif Path(driver_b) == Path(args.driver_a) and env_a != env_b:
-            tested_settings = {k for k in (env_a.keys() | env_b.keys()) if env_a.get(k) != env_b.get(k)}
+            if separate_b_warmup:
+                key_a = warmup_keys.get("A")
+                key_b = warmup_keys.get("B")
+                if key_a not in (None, "", "unknown") and key_a == key_b:
+                    snapshot_for["A"] = snap_a
+                    snapshot_for["B"] = snap_a
+                    snapshot_id_for["A"] = "snapshot-shared"
+                    snapshot_id_for["B"] = "snapshot-shared"
+                    remove_tool_cache_dir(snap_b, work_root, protected_originals)
+                else:
+                    snapshot_for["A"] = snap_a
+                    snapshot_for["B"] = snap_b
+                    snapshot_id_for["A"] = "snapshot-a"
+                    snapshot_id_for["B"] = "snapshot-b"
+            else:
+                snapshot_for["A"] = snap_a
+                snapshot_id_for["A"] = "snapshot-shared" if is_ab else "snapshot-a"
+                if is_ab:
+                    snapshot_for["B"] = snap_a
+                    snapshot_id_for["B"] = "snapshot-shared"
         else:
-            tested_settings = set()
-        fairness = evaluate_fairness(
-            results,
-            tested_settings=tested_settings,
-            cache_prep=cache_prep,
-            gpu_clock_warn_mhz=args.gpu_clock_warn_mhz,
-            gpu_temp_warn_c=args.gpu_temp_warn_c,
-        )
+            snap_a = copy_cache_tree(
+                args.cache_dir_a,
+                work_root / "snapshot-a",
+                min_free_bytes=min_free_bytes,
+                label="arm A cache snapshot",
+            )
+            if is_ab:
+                if Path(cache_b).resolve() == Path(args.cache_dir_a).resolve():
+                    snapshot_for["A"] = snap_a
+                    snapshot_for["B"] = snap_a
+                    snapshot_id_for["A"] = "snapshot-shared"
+                    snapshot_id_for["B"] = "snapshot-shared"
+                else:
+                    snap_b = copy_cache_tree(
+                        cache_b,
+                        work_root / "snapshot-b",
+                        min_free_bytes=min_free_bytes,
+                        label="arm B cache snapshot",
+                    )
+                    snapshot_for["A"] = snap_a
+                    snapshot_for["B"] = snap_b
+                    snapshot_id_for["A"] = "snapshot-a"
+                    snapshot_id_for["B"] = "snapshot-b"
+            else:
+                snapshot_for["A"] = snap_a
+                snapshot_id_for["A"] = "snapshot-a"
 
-    sample_report = None
-    if args.sample_runs:
-        sample_target_flip = max(args.target_flip, args.sample_window_end)
-        sampled_runs = {}
-        sample_arms = [("A", args.driver_a, args.cache_dir_a, {**env_common, **env_a}, commit)]
-        if args.mode == "ab" and not args.only_a:
-            sample_arms.append(("B", driver_b, cache_b, {**env_common, **env_b}, commit_b))
-        for label, drv, cdir, senv, scommit in sample_arms:
-            print(f"[sample] Running sampled profile for arm {label} (excluded from timing results)...", flush=True)
-            sampled_runs[label] = execute_single_run(
-                run_name=f"{args.name}-sample-{label.lower()}",
-                arm=f"sample-{label}",
-                commit=scommit,
-                prs=prs,
-                game_dir=args.game_dir,
-                libs_backup=args.libs_backup,
-                base_libs=args.base_libs,
-                driver_path=drv,
-                runtime_dir=args.runtime_dir,
-                cache_dir=cdir,
-                out_root=args.out_root,
-                lock_file=args.lock_file,
-                guard_mib=args.guard_mib,
-                soft_limit_mib=soft_limit,
-                target_flip=sample_target_flip,
-                max_seconds=args.seconds,
-                shot_flips=(),
-                extra_env=senv,
-                lock_wait_minutes=args.lock_wait_minutes,
-                is_warmup=False,
-                is_sampled=True,
-                sample_window_start=args.sample_window_start,
-                sample_window_end=args.sample_window_end,
-                note=f"sampled run ({label}, excluded from timing results)",
+        cache_prep["A"]["snapshot_id"] = snapshot_id_for["A"]
+        if is_ab:
+            cache_prep["B"]["snapshot_id"] = snapshot_id_for["B"]
+
+        schedule = build_schedule(args.mode, args.repeats, only_a=args.only_a, import_limits_gb=import_limits_gb)
+        for step in schedule:
+            variant = step["variant"]
+            arm = step["arm"]
+            drv = args.driver_a if variant == "A" else driver_b
+            orig_cdir = args.cache_dir_a if variant == "A" else cache_b
+            snap_src = snapshot_for[variant]
+            run_commit = commit if variant == "A" else commit_b
+            run_env = {**env_common, **(env_a if variant == "A" else env_b)}
+            if step["import_mib"] is not None:
+                run_env["APS5_HOST_IMPORT_MIB"] = str(step["import_mib"])
+            run_label = f"{args.name}-{arm.lower()}-{step['index']}"
+            safe_run_label = re.sub(r"[^A-Za-z0-9._-]+", "_", run_label).strip("_") or f"run-{step['index']}"
+            run_copy_dir = work_root / f"run-{safe_run_label}"
+            copy_cache_tree(
+                snap_src,
+                run_copy_dir,
+                min_free_bytes=min_free_bytes,
+                label=f"timed run {run_label}",
             )
-        if "A" in sampled_runs and "B" in sampled_runs:
-            libs_a = [args.base_libs, str(Path(args.driver_a).parent), args.runtime_dir]
-            libs_b = [args.base_libs, str(Path(driver_b).parent), args.runtime_dir]
-            sample_report = compare_sampled_runs(
-                sampled_runs["A"],
-                sampled_runs["B"],
-                symbolize_tool=args.symbolize_tool,
-                libs_a=libs_a,
-                libs_b=libs_b,
-                flag_growth_ms=args.sample_flag_ms,
+            print(f"[run] Starting {run_label} (arm={arm}, target_flip={args.target_flip}, shot_flips={shot_flips})...", flush=True)
+            try:
+                res = execute_single_run(
+                    run_name=run_label,
+                    arm=arm,
+                    commit=run_commit,
+                    prs=prs,
+                    game_dir=args.game_dir,
+                    libs_backup=args.libs_backup,
+                    base_libs=args.base_libs,
+                    driver_path=drv,
+                    runtime_dir=args.runtime_dir,
+                    cache_dir=run_copy_dir,
+                    out_root=args.out_root,
+                    lock_file=args.lock_file,
+                    guard_mib=args.guard_mib,
+                    soft_limit_mib=soft_limit,
+                    target_flip=args.target_flip,
+                    max_seconds=args.seconds,
+                    shot_flips=shot_flips,
+                    extra_env=run_env,
+                    lock_wait_minutes=args.lock_wait_minutes,
+                    is_warmup=False,
+                )
+            finally:
+                remove_tool_cache_dir(run_copy_dir, work_root, protected_originals)
+            res["cache_run_dir"] = str(run_copy_dir)
+            res["cache_dir"] = str(orig_cdir)
+            res["cache_snapshot_id"] = snapshot_id_for[variant]
+            if variant in cache_prep and cache_prep[variant].get("key_start") is None:
+                record_arm_key_start(cache_prep[variant], res.get("cache_key"), res.get("pipeline_journal"))
+            log_run_via_tool1(args.log_tool, args.log, res)
+            results.append(res)
+
+        if is_ab:
+            if args.tested_setting:
+                tested_settings = set(args.tested_setting)
+            elif Path(driver_b) == Path(args.driver_a) and env_a != env_b:
+                tested_settings = {k for k in (env_a.keys() | env_b.keys()) if env_a.get(k) != env_b.get(k)}
+            else:
+                tested_settings = set()
+            fairness = evaluate_fairness(
+                results,
+                tested_settings=tested_settings,
+                cache_prep=cache_prep,
+                gpu_clock_warn_mhz=args.gpu_clock_warn_mhz,
+                gpu_temp_warn_c=args.gpu_temp_warn_c,
             )
+
+        if args.sample_runs:
+            sample_target_flip = max(args.target_flip, args.sample_window_end)
+            sampled_runs = {}
+            sample_arms = [("A", args.driver_a, args.cache_dir_a, {**env_common, **env_a}, commit)]
+            if is_ab:
+                sample_arms.append(("B", driver_b, cache_b, {**env_common, **env_b}, commit_b))
+            for label, drv, orig_cdir, senv, scommit in sample_arms:
+                snap_src = snapshot_for[label]
+                sample_copy_dir = work_root / f"sample-{label.lower()}"
+                copy_cache_tree(
+                    snap_src,
+                    sample_copy_dir,
+                    min_free_bytes=min_free_bytes,
+                    label=f"sampled run {label}",
+                )
+                print(f"[sample] Running sampled profile for arm {label} (excluded from timing results)...", flush=True)
+                try:
+                    sampled_res = execute_single_run(
+                        run_name=f"{args.name}-sample-{label.lower()}",
+                        arm=f"sample-{label}",
+                        commit=scommit,
+                        prs=prs,
+                        game_dir=args.game_dir,
+                        libs_backup=args.libs_backup,
+                        base_libs=args.base_libs,
+                        driver_path=drv,
+                        runtime_dir=args.runtime_dir,
+                        cache_dir=sample_copy_dir,
+                        out_root=args.out_root,
+                        lock_file=args.lock_file,
+                        guard_mib=args.guard_mib,
+                        soft_limit_mib=soft_limit,
+                        target_flip=sample_target_flip,
+                        max_seconds=args.seconds,
+                        shot_flips=(),
+                        extra_env=senv,
+                        lock_wait_minutes=args.lock_wait_minutes,
+                        is_warmup=False,
+                        is_sampled=True,
+                        sample_window_start=args.sample_window_start,
+                        sample_window_end=args.sample_window_end,
+                        note=f"sampled run ({label}, excluded from timing results)",
+                    )
+                finally:
+                    remove_tool_cache_dir(sample_copy_dir, work_root, protected_originals)
+                sampled_res["cache_run_dir"] = str(sample_copy_dir)
+                sampled_res["cache_dir"] = str(orig_cdir)
+                sampled_res["cache_snapshot_id"] = snapshot_id_for[label]
+                sampled_runs[label] = sampled_res
+            if "A" in sampled_runs and "B" in sampled_runs:
+                libs_a = [args.base_libs, str(Path(args.driver_a).parent), args.runtime_dir]
+                libs_b = [args.base_libs, str(Path(driver_b).parent), args.runtime_dir]
+                sample_report = compare_sampled_runs(
+                    sampled_runs["A"],
+                    sampled_runs["B"],
+                    symbolize_tool=args.symbolize_tool,
+                    libs_a=libs_a,
+                    libs_b=libs_b,
+                    flag_growth_ms=args.sample_flag_ms,
+                )
+    except InsufficientDiskSpaceError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    finally:
+        if work_root is not None:
+            remove_tool_cache_dir(work_root, work_root, protected_originals)
 
     table = format_fixed_table(results, args.mode, fairness=fairness, sample_report=sample_report)
     print("\n" + table)
