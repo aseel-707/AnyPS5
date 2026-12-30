@@ -13,8 +13,6 @@
 
 namespace NKWebKit::WebCoreAbi {
 
-constexpr std::uint32_t NodeRefCountIncrement = 2;
-
 struct PendingNodeReleaseEntry {
     Node* node{nullptr};
     std::uint64_t count{0};
@@ -125,7 +123,7 @@ inline void PreflightSubNodeRefCount(Node* node, std::size_t count, const char* 
     const std::uint32_t current = ReadNodeRefCountUnlocked(node, function);
     const std::uint64_t need = static_cast<std::uint64_t>(count) * NodeRefCountIncrement;
     if (current < need) GuestFault_nid_no_patch(function);
-    if (current - need == 0) _ZN7WebCore4Node14removedLastRefEv();
+    if (current - need == 0) NotImplemented_nid_no_patch("_ZN7WebCore4Node14removedLastRefEv");
     RequireWritableNodeRefCountUnlocked(node, function);
 }
 
@@ -148,7 +146,7 @@ inline void SubNodeRefCount(Node* node, std::uint64_t count, bool allowZero, con
     if (delta > current) GuestFault_nid_no_patch(function);
     const std::uint32_t updated = current - static_cast<std::uint32_t>(delta);
     if (!allowZero && updated == 0) {
-        _ZN7WebCore4Node14removedLastRefEv();
+        NotImplemented_nid_no_patch("_ZN7WebCore4Node14removedLastRefEv");
         return;
     }
     WriteNodeRefCountUnlocked(node, updated, function);
@@ -221,7 +219,7 @@ inline void SwapNodeRefCount(Node* toAdd, Node* toSub, Publish&& publish, const 
         subCurrent = ReadNodeRefCountUnlocked(toSub, function);
         if (subCurrent < NodeRefCountIncrement) GuestFault_nid_no_patch(function);
         if (subCurrent - NodeRefCountIncrement == 0) {
-            _ZN7WebCore4Node14removedLastRefEv();
+            NotImplemented_nid_no_patch("_ZN7WebCore4Node14removedLastRefEv");
             return;
         }
         RequireWritableNodeRefCountUnlocked(toSub, function);
