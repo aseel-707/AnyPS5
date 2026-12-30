@@ -16,13 +16,18 @@ SAVES = [
     f"steps.toolchain.outputs.cache-hit != 'true' && {EVENT}",
     f"steps.seed-cache.outputs.cache-hit != 'true' && {EVENT}",
     f"steps.ffmpeg-cache.outputs.cache-hit != 'true' && {EVENT}",
+    f"${{{{ !cancelled() && {EVENT} && steps.curl-seed-cache.outputs.cache-hit != 'true' && hashFiles('curl-configure-seed.cmake') != '' }}}}",
     GRAPH,
+    f"steps.ffmpeg-cache.outputs.cache-hit != 'true' && {EVENT}",
 ]
-CCACHE_SAVE = "          save: ${{ github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && github.event_name == 'push') }}"
+CCACHE_SAVES = [
+    ["          save: ${{ github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && github.event_name == 'push') }}"],
+    ["          save: ${{ github.event_name == 'push' }}"],
+]
 ACTIONS = {"actions/cache/restore", "actions/cache/save", "actions/checkout", "actions/github-script",
            "actions/upload-artifact", "hendrikmuhs/ccache-action"}
-CACHING = ["area-labels.yml", "build-manual.yml", "build.yml", "input-mapper.yml", "pages.yml", "pr-overlap.yml", "release.yml",
-           "sanitizers.yml", "windows-msys2.yml"]
+CACHING = ["area-labels.yml", "build-manual.yml", "build.yml", "emscripten-libraries.yml", "input-mapper.yml", "pages.yml", "pr-overlap.yml", "release.yml",
+           "sanitizers.yml", "web-tests.yml", "windows-msys2.yml"]
 BUILD = ["name: Build", "on:", "permissions:", "concurrency:", "env:", "jobs:"]
 MANUAL = ["name: Manual build", "on:", "permissions:", "jobs:"]
 CALL = ["uses: ./.github/workflows/build.yml", "cache-mode: read", "permissions:", "with:"]
@@ -47,7 +52,7 @@ class BuildCacheSaveTests(unittest.TestCase):
 
     def test_a_manual_run_starts_only_through_the_read_only_caller(self):
         self.assertEqual(top(self.text), BUILD)
-        self.assertEqual(keys(self.text, "on", 2), ["push:", "pull_request:", "workflow_call:"])
+        self.assertEqual(keys(self.text, "on", 2), ["push:", "pull_request:", "schedule:", "workflow_call:"])
         self.assertNotIn("cache-mode", self.text)
         self.assertEqual([name for name, text in self.files.items() if "build.yml" in text],
                          ["build-manual.yml", "build.yml"])
@@ -69,8 +74,8 @@ class BuildCacheSaveTests(unittest.TestCase):
 
     def test_the_ccache_is_saved_only_by_push_builds_of_main(self):
         steps = [step for step in self.steps if "ccache-action" in step]
-        self.assertEqual([[line for line in step.splitlines() if "save" in line] for step in steps], [[CCACHE_SAVE]])
-        self.assertEqual(self.text.count("ccache-action"), 1)
+        self.assertEqual([[line for line in step.splitlines() if "save" in line] for step in steps], CCACHE_SAVES)
+        self.assertEqual(self.text.count("ccache-action"), len(CCACHE_SAVES))
 
 
 if __name__ == "__main__":
