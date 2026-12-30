@@ -4,6 +4,24 @@ The main benchmark is God of War Ragnarök (`PPSA08330`) on Windows, from start 
 
 ## Open
 
+### 2026-12-29: a cold indirect dispatch that stays empty makes the CPU wait for the GPU in every menu frame
+- Problem: `VulkanDevice::CheckColdIndirectArguments` (commit `3623d10af1c`) reads the arguments of a large indirect compute dispatch (32768 SPIR-V words or more) on the CPU while its pipeline is not built. In the menu the arguments stay empty, so the dispatch is skipped, the pipeline is never built and the wait returns in every frame.
+- Fix: #322 (draft), `APS5_COLD_INDIRECT_PREBUILD=1`, off by default. An empty result starts building the pipeline in the background; later dispatches use the GPU indirect path without the CPU wait.
+- Numbers (Claude, `da5465350b0` plus #322, one driver, only the switch differs, `experiment_runner.py --separate-warmup`, alternating runs, 8192 MiB import limit, 4608 MiB device-local budget, 99 to 169 shader misses per run, no crash). Median ms per flip:
+
+| Flips | Off | On |
+|---|---|---|
+| 180-200 | 601.5, 547.1 | 600.4, 545.6 |
+| 200-240 | 566.1, 504.1 | 464.5, 432.9 |
+| 240-300 | 522.6, 489.5 | 436.7, 440.6 |
+| 305-420 | 491.2, 499.6 | 428.3, 427.0 |
+
+- One sampled run each: the check took 87.1 ms per flip on queue worker 0x0 with the switch off and 0.0 with it on.
+- Not explained: with the switch on, single flips of 1.6 to 2.1 s appear at 181 to 193 (both runs) and at 288 and 294 (one run), so the mean of 180-200 is higher (792.2 and 716.9 against 656.8 and 583.5).
+- Do not compare runs that share one shader cache folder: once any run has built this pipeline, `pipelines.journal` keeps it and every later run is faster, with or without the switch. The pre-sync driver has the same wait: without the old journal it gave 504 ms per flip against 408 and 436 with it (one run against two), so most of the "slowdown after the Dec 25 sync" was a cache difference.
+- Not measured: other scenes, long runs, other GPUs.
+- Status: #322 draft; merging it and making it the default are the owner's call.
+
 ### 2026-12-27: every shadow map flush allocates and frees a 576 MiB save buffer
 - Problem: the draw committer stalls 144 to 164 ms once per flip in `GuestBuffer.UploadGpuWait`, mostly in `vkFreeMemory` in CPU samples of a build from before #344. A trace of `main` shows 6 buffer allocations and 6 frees, 3456 MiB each way, over 6 flips.
 - Cause: `StorageTexture::prepareStoredSave` makes a new host buffer as large as the whole image for each write-back that has an observer (the storage mirror of a depth plane), although a flush stores only a small part of it.
@@ -32,8 +50,18 @@ The main benchmark is God of War Ragnarök (`PPSA08330`) on Windows, from start 
 
 ### 2026-12-26: host-import budget refusals
 - Problem: `APS5_HOST_IMPORT_MIB=5120` was set in the test runs and stayed full (5120 of 5120 MiB) while Windows reported about 15.5 GB for host heap 1. Runs logged 633,807 to 1,008,030 refused imports and 615k to 844k remembered refusals (comment 8095131954).
-- Fix: none yet. Raising the default would use more RAM, so it must be checked against the memory guard.
-- Status: open, owner's call on whether to work on it next.
+- Cause of the slow menu: an import over the limit is refused, and the data is kept as a heap mirror in video memory instead. The limit came from the test tools, not from the driver, whose own default is higher on this PC.
+- Fix: `tools/experiment_runner.py` and `tools/bad_draw_finder.py` now set 8192. The driver default is unchanged; #349 (draft) works on that.
+- Numbers (Opus, 2026-12-28, driver `f2f85786de15`, 4608 MiB device-local budget, 24576 MiB guard, warm cache, `APS5_TRACE_MEMORY_BUDGET=1`, one run each in the order 5, 6, 8, 8, 6, 5 GB, flip 305, no crash):
+
+| Limit | ms per flip 200-240 | ms per flip 240-300 | Peak private MiB | Refused imports | Heap mirrors in video memory, mean MiB |
+|---|---|---|---|---|---|
+| 5 GB | 1116.0, 1570.8 | 1121.3, 1316.4 | 18112, 18309 | 607521, 875180 | 631, 807 |
+| 6 GB | 491.6, 521.5 | 478.0, 521.5 | 15968, 16137 | none logged | 16, 16 |
+| 8 GB | 491.6, 501.8 | 477.2, 493.0 | 16824, 16432 | none logged | 16, 16 |
+
+- Do not compare runs at 5120 with runs at 8192. The speed results of #355, #362 and #371 were measured at 5120 and need new runs.
+- Not measured: gameplay after the menu, a 16 GB PC, and `bad_draw_finder.py` replays at 8192.
 
 ### 2026-12-25: render thread waits on GPU depth writes (about 300 ms per frame)
 - Problem: the draw committer thread spends about 26% of its time (about 300 ms of a 1180 ms frame) waiting for depth writes.
@@ -67,6 +95,13 @@ The main benchmark is God of War Ragnarök (`PPSA08330`) on Windows, from start 
 - Do not change: a device buffer must never take a staging-shadow slab slot (a CodeRabbit Major on #247, fixed with the test `DeviceBufferSkipsStagingShadowSlabSlots`).
 
 ## Rejected
+
+### 2026-12-28: turning off the host check of cold indirect dispatches
+- Idea: `VulkanDevice::CheckColdIndirectArguments` was 15.8% of the samples of queue worker 0x0, all waiting for the GPU. `APS5_COLD_INDIRECT_CHECK_WORDS=1000000000` turns the check off without a code change.
+- Numbers (Opus, driver `f2f85786de15`, 8192 MiB import limit, 4608 MiB device-local budget, flips 240 to 400): check off 411.5 ms per flip; normal 438.2 and 418.4. The two normal runs differ by about 20 ms, so no gain is shown.
+- A second run with the check off stopped at flip 59 with a loading crash (`Wad Loading Thread`, `game.exe+0x4ab1ec`, write of 0x0). The same crash happened once on 2026-12-27 without this setting.
+- No code was changed, no PR.
+- Status: superseded by the 2026-12-29 entry on cold indirect dispatches under Open (#322). These runs shared one cache folder, so the pipeline built by a check-off run could also speed up the later normal run (418.4). With separate caches the wait costs about 68 ms per flip. The loading crash is not explained by this.
 
 ### 2026-12-26: hoisting `chunkAt` and gating memo-hit counters in `GuestMemory.cpp`
 - Gain under 5%, and the one pair measured showed no improvement because of heap-mirror noise. Rejected by Gemini, no PR (comment 8093155627).

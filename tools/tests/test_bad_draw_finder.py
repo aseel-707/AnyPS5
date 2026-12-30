@@ -15,6 +15,10 @@ import bad_draw_finder as finder
 
 
 class BadDrawFinderTests(unittest.TestCase):
+    def test_replays_use_the_same_host_import_limit_as_the_experiment_runner(self):
+        import experiment_runner
+        self.assertEqual(finder.DEFAULT_REPLAY_ENV["APS5_HOST_IMPORT_MIB"], experiment_runner.DEFAULT_ENV["APS5_HOST_IMPORT_MIB"])
+
     def test_parse_shaders_output_ignores_summary_and_deduplicates(self):
         sample = "\n".join(
             [
