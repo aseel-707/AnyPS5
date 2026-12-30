@@ -532,7 +532,13 @@ void AppendCheckedToGuestStream(TextStream* destination, std::size_t addLen, con
             if (cur.buffer) {
                 const auto bufImpl = ReadGuestValue(cur.buffer, caller);
                 if (requiredLen <= bufImpl.length) {
-                    RequireReadableGuestBytes(bufImpl.data, static_cast<std::size_t>(requiredLen) * elemSize, caller);
+                    if (!bufImpl.data)
+                        GuestFault_nid_no_patch(caller);
+                    auto* const destChars = static_cast<unsigned char*>(const_cast<void*>(bufImpl.data)) + static_cast<std::size_t>(currentLen) * elemSize;
+                    const std::size_t writeBytes = addLen * elemSize;
+                    const GuestArena::HostWrite charsWrite(destChars, writeBytes);
+                    if (!charsWrite.Open() || !GuestWritable_nid_no_patch(destChars, writeBytes))
+                        GuestFault_nid_no_patch(caller);
                 } else {
                     const std::uint64_t copyLen = std::max<std::uint64_t>(currentLen, bufImpl.length);
                     if (copyLen > 0)
