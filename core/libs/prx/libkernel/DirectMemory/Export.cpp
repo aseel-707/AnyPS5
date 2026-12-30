@@ -194,10 +194,10 @@ int NameVirtualRange(const void* addr, uint64_t len, std::string name) {
 }
 
 RangeNameEntry CallerRangeName(const void* returnAddress) {
- char name[32];
- std::snprintf(name, sizeof(name), "anon:%012llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(returnAddress)));
+ NamedRange value{0, {}};
+ std::snprintf(value.name.data(), value.name.size(), "anon:%012llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(returnAddress)));
  std::map<uintptr_t, NamedRange> entry;
- entry.emplace(0, NamedRange{0, name});
+ entry.emplace(0, value);
  return entry.extract(entry.begin());
 }
 
