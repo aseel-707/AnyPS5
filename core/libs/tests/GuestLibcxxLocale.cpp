@@ -206,6 +206,9 @@ GuestLocale::LibcxxLocaleId* const classicIds[] {
     &_ZNSt3__18messagesIcE2idE_nid_postfix,
     &_ZNSt3__18numpunctIcE2idE_nid_postfix,
     &_ZNSt3__18numpunctIwE2idE_nid_postfix,
+    &_ZNSt3__15ctypeIwE2idE_nid_postfix,
+    &_ZNSt3__17collateIwE2idE_nid_postfix,
+    &_ZNSt3__17num_putIwNS_19ostreambuf_iteratorIwNS_11char_traitsIwEEEEE2idE_nid_postfix,
 };
 
 GuestLocale::LibcxxLocaleId guestFacetId {};

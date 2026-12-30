@@ -699,6 +699,9 @@ LibcxxLocaleImp* MakeClassic() {
         {&_ZNSt3__18numpunctIwE2idE_nid_postfix, ClassicNumpunctWide},
         {&_ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix, ClassicTimePutChar},
         {&_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix, LibcxxNumPutFacet_nid_no_patch},
+        {&_ZNSt3__15ctypeIwE2idE_nid_postfix, [] { return GuestLocale::LibcxxClassicFacet_nid_no_patch(&_ZNSt3__15ctypeIwE2idE_nid_postfix); }},
+        {&_ZNSt3__17collateIwE2idE_nid_postfix, [] { return GuestLocale::LibcxxClassicFacet_nid_no_patch(&_ZNSt3__17collateIwE2idE_nid_postfix); }},
+        {&_ZNSt3__17num_putIwNS_19ostreambuf_iteratorIwNS_11char_traitsIwEEEEE2idE_nid_postfix, LibcxxWideNumPutFacet_nid_no_patch},
     };
     auto imp = std::make_unique<LibcxxLocaleImp>(0, std::vector<LibcxxFacet*>{}, "C");
     for (const ClassicEntry& entry : entries) {
