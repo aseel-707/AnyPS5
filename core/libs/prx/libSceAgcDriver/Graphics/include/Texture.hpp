@@ -626,6 +626,7 @@ public:
     VkImage Image() const { return image; }
     const GuestTextureResource& Descriptor() const { return descriptor; }
     std::size_t GuestCopyCapacity() const { return original.capacity(); }
+    std::size_t SaveBufferBytes() const;
     std::uint32_t ImageLayers() const { return geometry.imageLayers; }
     std::uint32_t ImageDepth() const { return geometry.imageDepth; }
     VkFormat ImageFormat() const { return imageFormat; }
@@ -762,9 +763,19 @@ private:
     // copied from its retile scratch into `savedBytes` behind the store and become `original` once
     // the batch completed (`savedTicket` names that write-back per unit; anything that replaces or
     // drops a unit's saved bytes first clears it).
-    std::vector<std::uint32_t> prepareStoredSave(const std::vector<bool>& layers, const std::vector<bool>& skippedLayer);
+    struct StoredSave {
+        struct Range {
+            std::uint64_t begin;
+            std::uint64_t end;
+            std::uint64_t position;
+        };
+        std::shared_ptr<Buffer> buffer;
+        std::vector<Range> ranges;
+        std::uint64_t Position(std::uint64_t offset, std::uint64_t bytes) const;
+    };
+    std::vector<std::uint32_t> prepareStoredSave(const std::vector<bool>& layers, const std::vector<bool>& skippedLayer, std::span<const std::pair<std::uint64_t, std::uint64_t>> stored);
     void commitStoredSave(const std::vector<std::uint32_t>& units, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& stored);
-    void applyStoredSave(std::uint64_t ticket, const std::vector<std::uint32_t>& units, const std::shared_ptr<Buffer>& bytes);
+    void applyStoredSave(std::uint64_t ticket, const std::vector<std::uint32_t>& units, const std::shared_ptr<const StoredSave>& save);
     void cancelStoredSave(std::uint32_t unit);
     void cancelStoredSaves();
     void releaseUnheldOriginal();
@@ -840,7 +851,7 @@ private:
     // The write-back retiles into the import's unit shadow where a slab takes the piece
     // (`shadowed` receives those guest ranges, `imported` the pieces written to the import).
     std::uint64_t uploadWindows(std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, bool discard = false);
-    std::uint64_t writeBackWindows(std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> keep, std::uint64_t firstStored, std::uint64_t lastStored, std::vector<ShadowedRange>& shadowed, std::vector<std::pair<std::uint64_t, std::uint64_t>>& imported, Buffer* save = nullptr);
+    std::uint64_t writeBackWindows(std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> keep, std::uint64_t firstStored, std::uint64_t lastStored, std::vector<ShadowedRange>& shadowed, std::vector<std::pair<std::uint64_t, std::uint64_t>>& imported, const StoredSave* save = nullptr);
     struct DrawnRect {
         std::uint32_t left = 0;
         std::uint32_t top = 0;
@@ -1105,7 +1116,7 @@ private:
     std::vector<bool> layerUnmapped;
     std::atomic<bool> anyUnmapped{false};
     std::map<std::uint64_t, std::uint64_t> keptAtUnwatch;
-    std::shared_ptr<Buffer> savedBytes;
+    std::shared_ptr<const StoredSave> savedBytes;
     std::vector<std::uint64_t> savedTicket;
     std::uint64_t lastSaveTicket = 0;
     std::vector<bool> baselineDue;
