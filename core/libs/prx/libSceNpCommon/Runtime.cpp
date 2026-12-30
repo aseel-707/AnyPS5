@@ -241,7 +241,6 @@ bool IsOnlineIdText(const char* text) {
 }
 
 constexpr int NP_ERROR_BUFFER_TOO_SMALL = static_cast<int>(0x80558008);
-constexpr int NP_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80558009);
 
 int ReadClock(RtcTick* time, int result) {
     if (result >= 0) return 0;
