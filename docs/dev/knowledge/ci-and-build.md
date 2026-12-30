@@ -11,7 +11,18 @@ Known CI failures on the fork, their causes and fixes, and what the CI timing is
 
 ### 2026-12-26: nightly Sanitizers workflow fails on `main`
 - The scheduled `Sanitizers` run on `main` fails in `address-undefined`. Earlier, `main` had two Linux readlink timeouts and one known failure (`guest_ampr_markers` is listed as a known AddressSanitizer failure since #225).
-- Status: open, not yet triaged after the Dec 25 sync.
+- Triaged on 2026-12-30 from run 52738519036 (job 163225584329): 9,869 tests, 15 failed, 1 of them known. Ten scheduled runs from Dec 19 on were compared to find when each failure began.
+- The fork's normal Build does not run the Linux tests (the `linux` job is skipped on forks and `linux-clang` only builds `libs`), so this nightly run is the only Linux test run. Most of the failures are Linux defects, not sanitizer findings.
+- Defects, fixed on the triage branch:
+  - `guest_file_timestamps` (since run 51935736274, sync #336): `sceKernelUnlink` followed the last link in its containment check and refused to remove a link that points outside.
+  - `guest_kernel_sys`, `guest_kernel_app_archive_archive` (same run): `openat` and `fstatat` on Linux skipped the guest path resolver that Windows uses, so mounts, letter case and `Missing/..` behaved differently. They now resolve first and keep the descriptor walk for paths below the directory.
+  - `patched_self_imports` (since run 52512894293, sync #360): libSceLibcInternal called its own `localeconv`, `strtod` and `strtof` exports through their NIDs.
+  - `guest_fault_copy`, `nkwebkit_jsc_clear_array_memset_full_range` (same run): libc initialised its own `cout` and `cerr` locales through the checked guest copy while the library was loading.
+  - `guest_direct_mapping_oom`, `guest_map_direct_memory2_oom` (same run): on Linux the write watch allocated while it committed a discard, so a failed allocation aborted the process. The nodes are now set aside before anything changes.
+  - `guest_np_common_pointer_faults` (intermittent): the test unmapped one page and expected it to stay unmapped while a new thread mapped memory. It now uses an address `mmap` does not hand out.
+- Sanitizer limits: `guest_siginfo_fault` needs `handle_sigbus=0`, because AddressSanitizer caught the SIGBUS that has to end the child. `guest_thread_stack_guard` is in `.github/sanitizer-known-failures.txt`: only 16 KiB of its stack is usable, and one frame grows from 336 to 5,600 bytes.
+- Time limits, raised only for sanitizer builds: `agc_pipeline_input_codec` 20 to 120 s (8.8 s on Windows CI without sanitizers); `guest_kernel_sys_paths_readlink_remounts` and `_patched` 60 to 300 s (20,000 calls through 31 links, never finished in a run that was checked). That 300 s is enough is an estimate, not a measurement.
+- Status: open until a Sanitizers run on Linux confirms the fixes. Only Windows compile checks and a comparison of the old and new write watch range code ran locally.
 
 ## Fixed
 
