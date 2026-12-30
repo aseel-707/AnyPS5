@@ -18,7 +18,7 @@ SAVES = [
     f"steps.ffmpeg-cache.outputs.cache-hit != 'true' && {EVENT}",
     GRAPH,
 ]
-CCACHE_SAVE = "          save: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}"
+CCACHE_SAVE = "          save: ${{ github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && github.event_name == 'push') }}"
 ACTIONS = {"actions/cache/restore", "actions/cache/save", "actions/checkout", "actions/github-script",
            "actions/upload-artifact", "hendrikmuhs/ccache-action"}
 CACHING = ["area-labels.yml", "build-manual.yml", "build.yml", "input-mapper.yml", "pages.yml", "pr-overlap.yml", "release.yml",
