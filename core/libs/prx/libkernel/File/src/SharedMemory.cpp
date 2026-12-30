@@ -489,6 +489,7 @@ int OpenNamedFile(const char* path, int flags, int mode) {
     const int nativeFlags = _O_BINARY | (readWrite ? _O_RDWR : _O_RDONLY);
     const int descriptor = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle), nativeFlags);
     if (descriptor >= 0) {
+        File::ResetPositionedTransfer(descriptor);
         File::TrackSharedMemoryDescriptor_nid_no_patch(descriptor, readWrite);
         errno = savedError;
         return descriptor;

@@ -234,6 +234,7 @@ void SetHostAppend(int fd, bool append, const char* function) {
     KeepStandardHandle_nid_no_patch(fd, standard);
     if (moved != 0)
         throw std::runtime_error(std::string(function) + ": cannot replace descriptor " + std::to_string(fd) + ", errno=" + std::to_string(error));
+    File::InvalidatePositionedCompanion(fd);
 }
 
 void ApplyHostStatus(int fd, Kind kind, int changed, int next, const char* function) {
@@ -726,6 +727,7 @@ void RememberDescriptor(int fd, int openFlags, bool fixedSizeWrites) {
     std::lock_guard lock(g_mutex);
     g_entries[fd] = Entry{.closeOnExec = (openFlags & OpenCloseOnExec) != 0, .status = std::make_shared<int>(openFlags & OpenStatusFlags), .fixedSizeWrites = fixedSizeWrites};
 #ifdef _WIN32
+    File::ResetPositionedTransfer(fd);
     GuestFileLockForget_nid_no_patch(fd);
 #endif
 }
@@ -771,6 +773,9 @@ void ShareDescriptor(int from, int to) {
 
 void ForgetDescriptor(int fd) {
     File::ForgetArchivedFile(fd);
+#ifdef _WIN32
+    File::ForgetPositionedTransfer(fd);
+#endif
     std::lock_guard lock(g_mutex);
     g_entries.erase(fd);
 }
