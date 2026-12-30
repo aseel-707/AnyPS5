@@ -24,6 +24,7 @@
 #include <new>
 
 #undef utext_close
+#undef utext_setup
 
 static_assert(sizeof(UText) == 144);
 static_assert(offsetof(UText, magic) == 0);
