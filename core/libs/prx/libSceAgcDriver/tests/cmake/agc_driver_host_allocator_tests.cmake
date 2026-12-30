@@ -6,4 +6,7 @@ if(BUILD_TESTING AND WIN32)
     add_test(NAME agc_driver_host_allocator COMMAND agc_driver_host_allocator_tests)
     set_tests_properties(agc_driver_host_allocator PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION
         "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    add_test(NAME agc_driver_host_allocator_traced COMMAND agc_driver_host_allocator_tests traced)
+    set_tests_properties(agc_driver_host_allocator_traced PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;APS5_TRACE_HOST_MEMORY=set:1")
 endif()

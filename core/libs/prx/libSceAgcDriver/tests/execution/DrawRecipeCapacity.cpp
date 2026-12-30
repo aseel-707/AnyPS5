@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/HeapOwners.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Recipe.hpp"
@@ -65,8 +66,10 @@ int main(int argc, char** argv) {
             Require(Driver::Get().DrawCacheSize().entries == 2, "the cache must start below the byte budget");
             DriverTestAccess::Attach(2, second, 4096);
             Require(Driver::Get().DrawCacheSize().entries == 1, "attachment did not evict the oldest entry over the byte budget");
+            Require(AgcDriver::HeapOwnerBytes(AgcDriver::HeapOwner::DrawCache).load() == Driver::Get().DrawCacheSize().variantBytes, "the heap owner report does not follow the draw cache through a byte eviction");
             DriverTestAccess::Erase(2);
             Require(Driver::Get().DrawCacheSize().variantBytes == 0, "an empty draw cache retains a recipe charge");
+            Require(AgcDriver::HeapOwnerBytes(AgcDriver::HeapOwner::DrawCache).load() == 0u, "the heap owner report still counts an empty draw cache");
             return 0;
         }
         Require(argc == 1, "unexpected draw recipe capacity test argument");
@@ -75,6 +78,7 @@ int main(int argc, char** argv) {
             const auto footprint = Driver::Get().DrawCacheSize();
             Require(footprint.entries == entries, "unexpected draw cache entry count");
             Require(footprint.variantBytes <= Driver::DrawCacheBytes(), "draw cache charges exceed the budget");
+            Require(AgcDriver::HeapOwnerBytes(AgcDriver::HeapOwner::DrawCache).load() == footprint.variantBytes, "the heap owner report does not count the draw cache as the cache does");
             return footprint.variantBytes;
         };
         const auto first = DriverTestAccess::Insert(1);

@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HeapOwners.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "Optimization/SrtWalker.hpp"
@@ -116,9 +117,11 @@ void Driver::accountVariant(const DispatchVariant& variant, bool added) {
     if (added) {
         ++dispatchCacheVariants;
         dispatchCacheVariantBytes += bytes;
+        HeapOwnerBytes(HeapOwner::DispatchCache).fetch_add(bytes, std::memory_order_relaxed);
     } else {
         --dispatchCacheVariants;
         dispatchCacheVariantBytes -= bytes;
+        HeapOwnerBytes(HeapOwner::DispatchCache).fetch_sub(bytes, std::memory_order_relaxed);
     }
 }
 
