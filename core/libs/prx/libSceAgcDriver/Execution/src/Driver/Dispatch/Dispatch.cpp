@@ -388,7 +388,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             const bool selectable = base.listTargets != 0u && !targets.empty() && targets.size() <= base.listTargets && std::ranges::all_of(targets, [&](const auto target) {
                 const auto part = SplitTableCallPartOf(split, target);
                 return part && parts[*part].result != nullptr;
-            });
+            }) && std::ranges::none_of(parts, [](const auto& part) { return part.result != nullptr && part.result->orderedWaves; });
             if (!selectable || round + 1u >= continuationRounds) continue;
             const auto rounds = std::min(gpuBatch, continuationRounds - round - 1u);
             const auto selected = targets;
@@ -718,6 +718,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         mix(0x4c494654u);
         for (const auto programCounter : request.context.liftedOffsets) mix(programCounter);
     }
+    if (request.target.orderedTurnReads != 0u) mix(0x4f525455u);
 
     static const bool keyHygiene = std::getenv("APS5_NO_DISPATCH_KEY_HYGIENE") == nullptr;
     if (keyHygiene) {

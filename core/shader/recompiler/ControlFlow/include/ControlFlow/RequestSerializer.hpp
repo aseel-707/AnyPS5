@@ -46,6 +46,7 @@ namespace ShaderRecompiler {
     };
 
     inline constexpr std::uint32_t DescriptorLimitsRequestVersion = 83u;
+    inline constexpr std::uint32_t OrderedTurnsRequestVersion = 85u;
     inline constexpr std::uint32_t SharedInt64AtomicsRequestVersion = 89u;
     inline constexpr std::uint32_t CoupledDenormsRequestVersion = 92u;
     inline constexpr std::uint32_t LiftedOffsetsRequestVersion = 112u;

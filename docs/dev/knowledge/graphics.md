@@ -19,6 +19,16 @@ Picture faults seen in God of War Ragnarök (`PPSA08330`) on Windows, mostly on 
 
 ## Fixed in drafts, waiting for a game test
 
+### 2026-12-27: coloured streaks and large coloured shapes across the menu
+- Problem: PPSA08330, Kratos menu. Orange, blue and green lines and large shapes cross the picture, different in every frame.
+- Cause: the particle compute program hands out output ranges with `ds_ordered_count`, which the console serves in launch order. The driver let the workgroups count in any order, so the first group of an emitter swapped out a wrong total, and draws read slots of other emitters. In two replays of one recording the draw count of one emitter was 36 and 1968.
+- Fix: #291 counts one workgroup at a time, #292 adds the GDS base from `M0`, #293 lets 16 waves take turns. Since 2026-12-28 (owner's decision) that is the default in #293: device creation checks with small dispatches whether the device can do it and falls back to one workgroup at a time if a wave misses its turn there; a turn missed later stops the driver with a message. `APS5_NO_ORDERED_TURNS=1` forces one workgroup at a time. The check took 81 ms (median; 59 to 218 ms) over 247 device creations with the validation layer (GTX 1660 SUPER) and passed every time; its small programs do not prove that a heavy title program always gets its turn. The new default was not run in the game. All three are drafts.
+- PRs: #291 (draft), #292 (draft), #293 (draft).
+- Numbers (measured before that change, when the switch `APS5_ORDERED_TURNS=1` turned the turns on): with the three drafts and the switch, 3 of 3 replays are clean and their 36 particle draw counts are identical. In the running game (one run of 420 s each, GTX 1660 SUPER) 0 of 23 screenshots have streaks, against at least 9 of 31 on `main` at `c39ab6a14af`.
+- Status: draft. The picture is checked in the game; the speed is not. The shader cache was cold in the run with the fix and warm on `main`, so its frame time and memory cannot be compared. One workgroup at a time was not run in the game after the merge with `main`, and 3 of 3 replays of it stopped at the 17,500 MiB memory guard.
+- Not fixed by this: the black patch on the hand (1 of 23 screenshots in the run with the fix, without #355) and the vertical stretched stripes at the waist.
+- Do not change: `ShaderDiskCache` `FormatVersion` is 128, 129 and 130 in the three drafts. `main` had reached the number #291 used while the stored layout differs, and git reports no conflict for that; check the number again at every merge.
+
 ### 2026-12-25: black patch on Kratos's hand
 - Cause: compute queue `0x24` waits on counters that queue 0 resets at the start of each frame. A `WAIT_REG_MEM` whose label already matched at submission was remembered as passed while another queue still had a store to that label pending, so four waits passed too early in nearly every menu frame.
 - Fix: #341 (draft) looks for unfinished stores to the label in every queue. #340 covers stores the recorder already holds; they do not touch the same code.

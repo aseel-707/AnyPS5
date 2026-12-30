@@ -1945,10 +1945,50 @@ void VerifyDescriptorLimits() {
     Require(serializer.Serialize(replay.request) == encoded);
 }
 
+void VerifyOrderedTurns() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const bool heap : {false, true}) {
+        for (const bool gcn : {false, true}) {
+            RecompileRequest request{};
+            request.shader.stage = ShaderStage::Compute;
+            request.context.compute.emplace();
+            request.target.bindlessImages = heap;
+            request.target.splitWaveGroups = true;
+            if (gcn) request.gcnGuestShaders = true;
+            const auto plain = serializer.Serialize(request);
+            Require(serializer.Deserialize(plain).request.target.orderedTurnReads == 0u);
+            request.target.orderedTurnReads = 1000000u;
+            const auto encoded = serializer.Serialize(request);
+            Require(RequestSerializer::Version(encoded) == OrderedTurnsRequestVersion);
+            const auto replay = serializer.Deserialize(encoded);
+            Require(replay.request.target.orderedTurnReads == 1000000u && replay.request.target.bindlessImages == heap && replay.request.target.splitWaveGroups && replay.request.gcnGuestShaders == request.gcnGuestShaders);
+            Require(serializer.Serialize(replay.request) == encoded);
+            auto withoutTurns = DecodeBase64(encoded);
+            withoutTurns.erase(withoutTurns.begin() + 4, withoutTurns.begin() + 12);
+            Require(EncodeBase64(withoutTurns) == plain);
+            auto nested = DecodeBase64(encoded);
+            nested[12] = OrderedTurnsRequestVersion;
+            auto zero = DecodeBase64(encoded);
+            std::fill(zero.begin() + 8, zero.begin() + 12, std::uint8_t{0});
+            for (const auto& invalid : {nested, zero}) {
+                bool rejected = false;
+                try {
+                    static_cast<void>(serializer.Deserialize(EncodeBase64(invalid)));
+                } catch (const std::runtime_error&) {
+                    rejected = true;
+                }
+                Require(rejected);
+            }
+        }
+    }
+}
+
 int main() {
     VerifyLiftedOffsets();
     VerifyLiftedOffsetsWithSplitState();
     VerifyCoupledF16F64Denorms();
+    VerifyOrderedTurns();
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();
     VerifyBindlessTargetFlags();

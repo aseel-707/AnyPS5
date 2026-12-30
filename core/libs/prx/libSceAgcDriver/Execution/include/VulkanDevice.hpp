@@ -156,6 +156,7 @@ public:
     std::uint64_t DeviceLocalBytes() const;
     std::uint32_t VendorId() const;
     ShaderRecompiler::SpirvTarget ComputeTarget(std::uint32_t waveSize) const;
+    bool SelectOrderedTurns(std::uint32_t turnReads);
     bool ComputeFullSubgroups() const;
     // Distinguishes this device from every earlier one in the process (a memo keyed by the device
     // cannot rely on the pointer, which a replacement may reuse).

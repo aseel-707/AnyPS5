@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OrderedTurnProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -22,9 +23,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -49,6 +52,8 @@ constexpr std::size_t OrderedFirstLaneLiteral = 9;
 constexpr std::size_t OrderedOperationLiteral = 10;
 constexpr std::uint32_t OrderedAdd = 0xd8fe0310u;
 constexpr std::uint32_t OrderedSwap = 0xd8fe1310u;
+constexpr std::uint32_t OrderedAddHeld = 0xd8fe0210u;
+constexpr std::uint32_t OrderedTurnReads = AgcDriver::OrderedTurnReads;
 alignas(256) std::array<std::uint32_t, MaxThreads * Results> Output{};
 alignas(16) std::array<std::uint32_t, Counters> CounterReadback{};
 
@@ -78,6 +83,38 @@ alignas(256) auto OrderedCode = std::to_array<std::uint32_t>({
     0xbefe04c1,
     0xbf8cc07f,
     0xe0702000, 0x80000503,
+    0xbf810000,
+});
+
+constexpr std::uint32_t OrderedGroups = 64;
+constexpr std::size_t OrderedGroupsOperationLiteral = 16;
+constexpr std::uint32_t ManyOrderedGroups = 2560;
+constexpr std::uint32_t EmitterGroups = 8;
+alignas(256) std::array<std::uint32_t, ManyOrderedGroups * MaxThreads * 2u> GroupOutput{};
+alignas(256) std::array<std::uint32_t, 64> GroupProgramCode{};
+alignas(16) std::array<std::uint32_t, 3> GroupArguments{OrderedGroups, 1, 1};
+
+alignas(256) auto OrderedGroupsCode = std::to_array<std::uint32_t>({
+    0x34060081,
+    0x8f058704,
+    0x4a060605,
+    0x80068104,
+    0x7e020206,
+    0xbe880304,
+    0x808704c0,
+    0x8f078a07,
+    0x93080708,
+    0x80080708,
+    0x80878107,
+    0xbf078007,
+    0xbf85fffb,
+    0x7e0c0208,
+    0xbefc0380,
+    0xbf8cc07f,
+    OrderedAdd, 0x05000001,
+    0xbf8cc07f,
+    0xe0702000, 0x80000503,
+    0xe0702004, 0x80000603,
     0xbf810000,
 });
 
@@ -151,6 +188,209 @@ void Run(AgcDriver::VulkanDevice& device, const Workgroup& workgroup, std::span<
     const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
+}
+
+int RunGroups(AgcDriver::VulkanDevice& device, std::uint32_t threads, bool indirect) {
+    GroupOutput.fill(0xdeadbeefu);
+    std::vector<std::uint32_t> userData(4, 0u);
+    const auto output = BufferDescriptor(GroupOutput.data(), static_cast<std::uint32_t>(GroupOutput.size()));
+    std::copy(output.begin(), output.end(), userData.begin());
+    const std::span<const std::uint32_t> code(OrderedGroupsCode);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{threads, 1, 1}, 0, {true, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {threads, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
+    Require(result.orderedWaves, "a program with ds_ordered_count is not marked as counting in wave order");
+    int reason = 0;
+    if (indirect) reason = device.DispatchIndirect(result, reinterpret_cast<std::uintptr_t>(GroupArguments.data()), {}, reinterpret_cast<std::uintptr_t>(code.data())).cpuReason;
+    else device.Dispatch(result, OrderedGroups, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+    return reason;
+}
+
+void CheckGroups(std::uint32_t threads, bool swap, bool indirect, const std::array<std::uint32_t, Counters>& counters) {
+    const auto what = "wave" + std::to_string(threads) + (indirect ? " indirect" : "") + " ds_ordered_count" + (swap ? " swap" : "") + " over " + std::to_string(OrderedGroups) + " workgroups";
+    auto expected = Starts[0];
+    for (std::uint32_t group = 0; group < OrderedGroups; ++group) {
+        for (std::uint32_t lane = 0; lane < threads; ++lane) {
+            const auto actual = GroupOutput[group * 128u + lane * 2u];
+            Require(actual == expected, what + ": lane " + std::to_string(lane) + " of workgroup " + std::to_string(group) + " returned " + std::to_string(actual) + ", expected " + std::to_string(expected));
+        }
+        expected = swap ? group + 1u : expected + group + 1u;
+    }
+    Require(counters[0] == expected, what + ": GDS counter 0 is " + std::to_string(counters[0]) + ", expected " + std::to_string(expected));
+}
+
+struct GroupJob {
+    std::string name;
+    std::uint32_t threads = 64;
+    std::uint32_t waveSize = 64;
+    std::array<std::uint32_t, 3> groups{OrderedGroups, 1, 1};
+    bool emitters = false;
+    bool idleEvenGroups = false;
+    std::uint32_t delayShift = 10;
+    std::uint32_t turnReads = 0;
+    std::uint32_t add = OrderedAdd;
+
+    std::uint32_t Groups() const { return groups[0] * groups[1] * groups[2]; }
+    std::uint32_t LaneShift() const { return threads > 64u ? 8u : 7u; }
+    std::string Name() const { return name + ", wave" + std::to_string(waveSize) + " with " + std::to_string(threads) + " threads" + (turnReads != 0u ? " taking turns" : ""); }
+};
+
+std::span<const std::uint32_t> BuildGroupProgram(const GroupJob& job) {
+    std::vector<std::uint32_t> code;
+    const auto add = [&](std::initializer_list<std::uint32_t> words) { code.insert(code.end(), words); };
+    if (job.groups[1] * job.groups[2] != 1u) add({0x93060006u | (0x80u + job.groups[1]) << 8u, 0x80050506u, 0x93050005u | (0x80u + job.groups[0]) << 8u, 0x80040504u});
+    add({0x34060081u, 0x8f050004u | (0x80u + job.LaneShift()) << 8u, 0x4a060605u, 0x80068104u, 0x7e020206u});
+    add({0xbe880304u, 0x8707bf04u, 0x808707c0u, 0x8f070007u | (0x80u + job.delayShift) << 8u, 0x93080708u, 0x80080708u, 0x80878107u, 0xbf078007u, 0xbf85fffbu, 0x7e0c0208u});
+    add({0xbefc0380u, 0xbf8cc07fu});
+    if (job.idleEvenGroups) add({0xbf0d8004u, 0x85fe80c1u});
+    if (job.emitters) add({0x87098704u, 0xbf068709u, 0xbf850003u, job.add, 0x05000001u, 0xbf820003u, 0x7e020280u, OrderedSwap, 0x05000001u});
+    else add({job.add, 0x05000001u});
+    if (job.idleEvenGroups) add({0xbefe04c1u});
+    add({0xbf8cc07fu, 0xe0702000u, 0x80000503u, 0xe0702004u, 0x80000603u, 0xbf810000u});
+    Require(code.size() <= GroupProgramCode.size(), "the workgroup program does not fit its buffer");
+    std::copy(code.begin(), code.end(), GroupProgramCode.begin());
+    return std::span<const std::uint32_t>(GroupProgramCode).first(code.size());
+}
+
+std::uint32_t CheckGroupJob(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& queue, const GroupJob& job) {
+    const auto code = BuildGroupProgram(job);
+    GroupOutput.fill(0xdeadbeefu);
+    SetCounters(queue);
+    std::vector<std::uint32_t> userData(4, 0u);
+    const auto output = BufferDescriptor(GroupOutput.data(), static_cast<std::uint32_t>(GroupOutput.size()));
+    std::copy(output.begin(), output.end(), userData.begin());
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const bool volume = job.groups[1] * job.groups[2] != 1u;
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{job.threads, 1, 1}, 0, {true, volume, volume}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {job.waveSize, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    request.target.orderedTurnReads = job.turnReads;
+    const auto result = ShaderRecompiler::Recompile(request);
+    Require(job.turnReads != 0u || result.orderedTurnWaves == 0u, job.Name() + ": the program takes turns without being asked to");
+    device.Dispatch(result, job.groups[0], job.groups[1], job.groups[2], {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+    const auto counters = ReadCounters(queue);
+    const auto waves = job.threads / job.waveSize;
+    auto counter = Starts[0];
+    for (std::uint32_t group = 0; group < job.Groups(); ++group) {
+        if (job.idleEvenGroups && group % 2u == 0u) continue;
+        const bool resets = job.emitters && group % EmitterGroups == EmitterGroups - 1u;
+        std::vector<std::uint32_t> expected(waves);
+        for (auto& value : expected) {
+            value = counter;
+            counter = resets ? 0u : counter + group + 1u;
+        }
+        std::vector<std::uint32_t> values(waves);
+        for (std::uint32_t lane = 0; lane < job.threads; ++lane) {
+            const auto actual = GroupOutput[(group << job.LaneShift()) + lane * 2u];
+            if (lane % job.waveSize == 0u) values[lane / job.waveSize] = actual;
+            Require(actual == values[lane / job.waveSize], job.Name() + ": the lanes of a wave of workgroup " + std::to_string(group) + " returned " + std::to_string(actual) + " and " + std::to_string(values[lane / job.waveSize]));
+        }
+        if (result.orderedTurnWaves == 0u) {
+            std::sort(expected.begin(), expected.end());
+            std::sort(values.begin(), values.end());
+        }
+        for (std::uint32_t wave = 0; wave < waves; ++wave) Require(values[wave] == expected[wave], job.Name() + ": workgroup " + std::to_string(group) + " returned " + std::to_string(values[wave]) + ", expected " + std::to_string(expected[wave]));
+    }
+    Require(counters[0] == counter, job.Name() + ": GDS counter 0 is " + std::to_string(counters[0]) + ", expected " + std::to_string(counter));
+    return result.orderedTurnWaves;
+}
+
+void CheckGroupJobs(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& queue) {
+    for (const std::uint32_t waveSize : {32u, 64u}) {
+        const std::array<GroupJob, 7> jobs{{
+            {.name = "one workgroup", .threads = waveSize, .waveSize = waveSize, .groups = {1, 1, 1}},
+            {.name = "emitters that reset the counter", .threads = waveSize, .waveSize = waveSize, .emitters = true},
+            {.name = "even workgroups without an active lane", .threads = waveSize, .waveSize = waveSize, .idleEvenGroups = true},
+            {.name = "5x3x2 workgroups", .threads = waveSize, .waveSize = waveSize, .groups = {5, 3, 2}},
+            {.name = "more workgroups than wave IDs", .threads = waveSize, .waveSize = waveSize, .groups = {ManyOrderedGroups, 1, 1}, .emitters = true, .delayShift = 5},
+            {.name = "workgroups of two waves", .threads = waveSize * 2u, .waveSize = waveSize, .groups = {32, 1, 1}},
+            {.name = "emitters of two-wave workgroups", .threads = waveSize * 2u, .waveSize = waveSize, .groups = {32, 1, 1}, .emitters = true},
+        }};
+        for (auto job : jobs) {
+            CheckGroupJob(device, queue, job);
+            job.turnReads = OrderedTurnReads;
+            const auto waves = CheckGroupJob(device, queue, job);
+            std::cout << job.Name() << ": " << waves << " waves per workgroup take turns" << std::endl;
+            Require(waves == job.threads / waveSize || device.Target().subgroupSize != 32u, job.Name() + ": " + std::to_string(waves) + " waves per workgroup take turns on a device with 32-lane subgroups");
+        }
+        Require(CheckGroupJob(device, queue, {.name = "waves that keep their turn", .threads = waveSize, .waveSize = waveSize, .turnReads = OrderedTurnReads, .add = OrderedAddHeld}) == 0u, "a program that does not release its wave takes turns");
+    }
+}
+
+void CheckMissedTurn(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& queue) {
+    GroupJob job{.name = "a missed turn", .threads = 32, .waveSize = 32, .delayShift = 12, .turnReads = 1};
+    std::string failure;
+    std::uint32_t waves = 0;
+    try {
+        waves = CheckGroupJob(device, queue, job);
+    } catch (const std::exception& error) {
+        failure = error.what();
+    }
+    if (failure.empty() && waves == 0u) return;
+    Require(failure.find("waited too long for its turn") != std::string::npos, "a wave that misses its turn does not stop the driver: " + (failure.empty() ? std::string("no error") : failure));
+    job.name = "a dispatch after a missed turn";
+    job.turnReads = OrderedTurnReads;
+    CheckGroupJob(device, queue, job);
+}
+
+void CheckSelectedMode(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& queue, bool turns, const std::string& what) {
+    for (const std::uint32_t waveSize : {32u, 64u}) {
+        const auto reads = device.ComputeTarget(waveSize).orderedTurnReads;
+        Require((reads != 0u) == turns, what + ": a wave" + std::to_string(waveSize) + " program is compiled with " + std::to_string(reads) + " turn reads");
+        CheckGroupJob(device, queue, {.name = what, .threads = waveSize, .waveSize = waveSize, .emitters = true, .turnReads = reads});
+    }
+}
+
+void CheckModeSelection(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& queue) {
+    const bool startup = device.ComputeTarget(32).orderedTurnReads != 0u;
+    std::cout << "the startup check selected " << (startup ? "16 waves at a time" : "one workgroup at a time") << std::endl;
+    CheckSelectedMode(device, queue, startup, "the mode of the startup check");
+    SetCounters(queue);
+    device.WaitIdle();
+    const auto* gds = reinterpret_cast<const std::uint8_t*>(AgcDriver::Pm4::GdsAddress());
+    const std::vector<std::uint8_t> before(gds, gds + AgcDriver::Pm4::GdsBytes);
+    Require(!device.SelectOrderedTurns(1), "a device whose waves miss their turn in the check is still selected to take turns");
+    Require(std::memcmp(before.data(), gds, before.size()) == 0, "the check changed the global data share");
+    CheckSelectedMode(device, queue, false, "a device that failed the check");
+    Require(device.SelectOrderedTurns(OrderedTurnReads) == startup, "a second check of the same device gives another result");
+    CheckSelectedMode(device, queue, startup, "a device checked again");
+}
+
+void CheckOrderedBase(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& queue, const Workgroup& workgroup, std::uint32_t operation) {
+    OrderedCode[OrderedWaveMaskLiteral] = workgroup.waveSize - 1u;
+    OrderedCode[OrderedFirstLaneLiteral] = 0;
+    for (std::uint32_t target = 0; target < Counters; ++target) {
+        for (const std::uint32_t offset : {0u, 4u}) {
+            const auto base = CounterOffset + target * 4u - offset;
+            const auto what = workgroup.Name() + " ds_ordered_count" + (operation == OrderedSwap ? " swap" : "") + " with GDS base " + std::to_string(base) + " and offset " + std::to_string(offset);
+            SetCounters(queue);
+            OrderedCode[OrderedM0Literal] = base << 16u | 7u;
+            OrderedCode[OrderedOperationLiteral] = (operation & ~0xffu) | offset;
+            Run(device, workgroup, OrderedCode);
+            const auto counters = ReadCounters(queue);
+            for (std::uint32_t counter = 0; counter < Counters; ++counter) {
+                Require((counters[counter] != Starts[counter]) == (counter == target), what + ": GDS counter " + std::to_string(counter) + " is " + std::to_string(counters[counter]) + " after starting at " + std::to_string(Starts[counter]) + ", but the program counts in counter " + std::to_string(target));
+            }
+            bool returned = false;
+            for (std::uint32_t lane = 0; lane < workgroup.threads; ++lane) returned |= Output[lane * Results] == Starts[target];
+            Require(returned, what + ": no wave got the counter's start value");
+        }
+    }
+    OrderedCode[OrderedM0Literal] = 0x0000ffffu;
 }
 
 class GuestBlock {
@@ -431,7 +671,7 @@ void Check(const Workgroup& workgroup, std::uint32_t pass, const std::array<std:
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -441,6 +681,11 @@ int main() {
             return VulkanTestSkipped;
         }
         AgcDriver::QueueState queue;
+        if (argc > 1 && std::string_view(argv[1]) == "--no-turns") {
+            CheckSelectedMode(*device, queue, false, "a device with APS5_NO_ORDERED_TURNS");
+            std::puts("gds append consume tests without ordered turns passed");
+            return 0;
+        }
         for (const auto& workgroup : Workgroups) {
             SetCounters(queue);
             Require(ReadCounters(queue) == Starts, workgroup.Name() + ": the GDS counters did not read back as set");
@@ -463,7 +708,22 @@ int main() {
                 Run(*device, workgroup, OrderedCode);
                 CheckOrderedSwap(workgroup, run.m0, firstLane, ReadCounters(queue));
             }
+            for (const auto operation : {OrderedAdd, OrderedSwap}) CheckOrderedBase(*device, queue, workgroup, operation);
         }
+        for (const std::uint32_t threads : {32u, 64u}) {
+            for (const auto operation : {OrderedAdd, OrderedSwap}) {
+                for (const bool indirect : {false, true}) {
+                    SetCounters(queue);
+                    OrderedGroupsCode[OrderedGroupsOperationLiteral] = operation;
+                    const auto reason = RunGroups(*device, threads, indirect);
+                    CheckGroups(threads, operation == OrderedSwap, indirect, ReadCounters(queue));
+                    Require(!indirect || reason != 0, "an indirect dispatch that counts in wave order left its workgroup count to the GPU");
+                }
+            }
+        }
+        CheckGroupJobs(*device, queue);
+        CheckMissedTurn(*device, queue);
+        CheckModeSelection(*device, queue);
         std::puts("gds append consume tests passed");
         return 0;
     } catch (const std::exception& error) {

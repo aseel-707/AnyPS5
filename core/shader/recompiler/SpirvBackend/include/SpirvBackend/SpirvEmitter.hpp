@@ -37,6 +37,7 @@ struct SpirvTargetOptions {
     std::uint32_t maxWorkgroupSharedMemoryBytes = 0;
     bool windowSelects = false;
     bool splitWaveGroups = false;
+    std::uint32_t orderedTurnReads = 0;
     bool robustBufferAccess2 = false;
     bool exactRobustLoads = false;
     bool float32FlushToZero = false;
@@ -76,6 +77,7 @@ struct SpirvEmitInfo {
     bool fullSubgroups = false;
     bool windowSelects = false;
     std::uint32_t groupMultiplier = 1;
+    std::uint32_t orderedTurnWaves = 0;
     bool functionLdsBuffer = false;
     bool meshWindowBuffer = false;
     std::uint32_t splitStateLanes = 0;

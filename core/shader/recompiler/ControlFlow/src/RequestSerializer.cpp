@@ -937,6 +937,10 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     const bool descriptorLimits = request.target.descriptorLimits.has_value() && PipelineSpecialization::RuntimeDescriptorFields(true);
     writer.WriteU32(0x41505335u);
     const bool extended = !request.context.splitState.empty();
+    if (request.target.orderedTurnReads != 0u) {
+        writer.WriteU32(OrderedTurnsRequestVersion);
+        writer.WriteU32(request.target.orderedTurnReads);
+    }
     const bool heapOptions = request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
     const bool gcnOption = request.gcnGuestShaders.has_value();
     const bool sharedInt64Atomics = request.target.sharedInt64Atomics;
@@ -1042,13 +1046,20 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     const std::string decoded = base64Decode(text);
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
-    const auto version = reader.ReadU32();
+    auto version = reader.ReadU32();
+    std::uint32_t orderedTurnReads = 0;
+    if (version == OrderedTurnsRequestVersion) {
+        orderedTurnReads = reader.ReadU32();
+        if (orderedTurnReads == 0u) throw std::runtime_error("RequestSerializer: a request with ordered turns has no turn reads");
+        version = reader.ReadU32();
+    }
     const bool numberedForm = version == SharedInt64AtomicsRequestVersion || version == CoupledDenormsRequestVersion || version == 95u || version == LiftedOffsetsRequestVersion;
     if (version < 1u || (version > 69u && version != 74u && version != 82u && version != DescriptorLimitsRequestVersion && !numberedForm) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
     result.request.target = readSpirvTarget(reader, result);
+    result.request.target.orderedTurnReads = orderedTurnReads;
     result.request.layout = readBindingLayout(reader);
     if (reader.ReadBool()) {
         result.graphicsStorage = std::make_unique<DeserializedGraphicsCompileContext>();
