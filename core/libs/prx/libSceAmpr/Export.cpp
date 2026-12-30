@@ -1296,7 +1296,6 @@ int APS5_VABI sceAmprAmmGetVirtualAddressRanges(std::uint64_t* start, std::uint6
 }
 
 int APS5_VABI sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(int threshold) {
-    const ErrnoGuard guard;
     return sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold(threshold);
 }
 

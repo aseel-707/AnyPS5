@@ -2938,18 +2938,13 @@ static void TestGuestPointerAndErrnoPreservation() {
     Require(sceAmprCommandBufferGetBufferBaseAddress(&buffer) == nullptr);
     Require(sceAmprAmmGetUsageStatsData(&stats) == 0);
     Require(errno == EILSEQ);
-    bool thresholdNotImplemented = false;
-    try {
-        sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(0);
-    } catch (const std::exception& error) {
-        thresholdNotImplemented = std::string(error.what()).find("not implemented") != std::string::npos;
-    }
-    Require(thresholdNotImplemented);
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(0) == 0);
     Require(errno == EILSEQ);
-    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(101) == invalidArgument);
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(101) == 0);
     Require(errno == EILSEQ);
     Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(-1) == invalidArgument);
-    Require(errno == EILSEQ);
+    Require(errno == EINVAL);
+    errno = EILSEQ;
 
     std::uint64_t gatherState = 0;
     std::uint64_t scatterState = 0;
@@ -3235,31 +3230,32 @@ void TestAmmOnQueueWorker() {
 }
 
 void TestAmmOccupancyNotificationThreshold() {
-    const auto expectNotImplemented = [](int threshold) {
+    const auto expectAccepted = [](int threshold) {
         errno = EILSEQ;
-        bool threw = false;
-        try {
-            sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(threshold);
-        } catch (const std::exception& error) {
-            threw = std::string(error.what()).find("not implemented") != std::string::npos;
-        }
-        Require(threw);
+        Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(threshold) == 0);
         Require(errno == EILSEQ);
     };
 
     errno = EILSEQ;
     Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(-1) == invalidArgument);
-    Require(errno == EILSEQ);
+    Require(errno == EINVAL);
+    errno = EILSEQ;
     Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(std::numeric_limits<int>::min()) == invalidArgument);
-    Require(errno == EILSEQ);
-    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(101) == invalidArgument);
+    Require(errno == EINVAL);
+    errno = EILSEQ;
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(101) == 0);
     Require(errno == EILSEQ);
     Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(std::numeric_limits<int>::max()) == invalidArgument);
-    Require(errno == EILSEQ);
-    expectNotImplemented(0);
-    expectNotImplemented(1);
-    expectNotImplemented(50);
-    expectNotImplemented(100);
+    Require(errno == EINVAL);
+    errno = EILSEQ;
+    expectAccepted(0);
+    expectAccepted(1);
+    expectAccepted(50);
+    expectAccepted(100);
+    expectAccepted(9827);
+    Require(sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(9828) == invalidArgument);
+    Require(errno == EINVAL);
+    errno = EILSEQ;
 
     std::uint64_t start = 0;
     std::uint64_t end = 0;
