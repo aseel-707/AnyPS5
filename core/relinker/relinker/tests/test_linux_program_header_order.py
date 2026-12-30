@@ -94,7 +94,7 @@ def check_empty_load_placement(convert):
     output = convert("empty-only-at-zero", image, "--linux-page-zero-alias", skipped_alias=True)
     assert not any(h[0] == PT_LOAD and h[3] == 0 for h in program_headers(output.read_bytes()))
     placements = (("distant", distant), ("aligned", aligned))
-    for options, cases in (((), placements), (("--lazy-binding",), placements),
+    for options, cases in (((), placements), (("--linux-fixed-base", "0x800000"), placements),
                            (("--linux-page-zero-alias",), (("zero", zero),))):
         control = convert("control", multi_load_fixture([TEXT, DATA]), *options).read_bytes()
         expected = [h for h in program_headers(control) if h[0] == PT_LOAD]

@@ -120,9 +120,8 @@ def main():
                     eager_run = subprocess.run([str(eager_out)], capture_output=True, timeout=20)
                     assert eager_run.returncode == 0xC0000005 and b"cannot protect RELRO pages" not in eager_run.stderr, (name, eager_run.returncode, eager_run.stderr)
                     lazy_res, lazy_out = relink(relinker, work, f"{name}-windows-lazy-write", write_image, ["--windows", "--lazy-binding"])
-                    assert lazy_res.returncode == 0, (name, lazy_res.stdout, lazy_res.stderr)
-                    lazy_run = subprocess.run([str(lazy_out)], capture_output=True, timeout=20)
-                    assert lazy_run.returncode == 42, (name, lazy_run.returncode, lazy_run.stderr)
+                    assert lazy_res.returncode != 0 and "unknown option: --lazy-binding" in lazy_res.stderr, (name, lazy_res.stdout, lazy_res.stderr)
+                    assert not lazy_out.exists()
             for lifecycle in (False, True):
                 for level in (0, 1, 2):
                     case = f"{name}-filter-{level}-{'lifecycle' if lifecycle else 'relocations'}"
@@ -165,8 +164,11 @@ def main():
         padded = [(PT_LOAD, 6, 0x1000, 0x1000, 0xb20, 0xb20, 0x1000), (PT_GNU_RELRO, 4, 0x1000, 0x1000, 0xb20, 0x1000, 0x1000)]
         padded_image = fixture(padded)
         padded_image[0x210:0x21d] = b"\xc6\x05" + struct.pack("<i", 0x1010 - 0x217) + b"\x01\xb8\x2a\x00\x00\x00\xc3"
+        removed, missing = relink(relinker, work, "padded-windows-lazy", padded_image, ["--windows", "--lazy-binding"])
+        assert removed.returncode != 0 and "unknown option: --lazy-binding" in removed.stderr, (removed.stdout, removed.stderr)
+        assert not missing.exists()
         for case_name, options, code in (("padded-windows", ["--windows"], 0xC0000005),
-                                         ("padded-windows-lazy", ["--windows", "--lazy-binding"], 42)):
+                                         ("padded-windows-fixed", ["--windows", "--windows-fixed-base", "0x140000000"], 0xC0000005)):
             result, output = relink(relinker, work, case_name, padded_image, options)
             assert result.returncode == 0, (case_name, result.stdout, result.stderr)
             if os.name == "nt":
