@@ -301,7 +301,7 @@ def digest_capture(path, window, *, include_batches=False):
     bounds = trace.frame_boundaries()
     if any(left >= right for left, right in zip(bounds, bounds[1:])):
         raise FrameWindowError(f"{path}: compared frames need strictly increasing present timestamps")
-    digested = trace_digest.digest(trace, None, None, 0, None)
+    digested = trace_digest.digest(trace, None, None, 0, None, include_programs=include_batches)
     frames = trace.frames(None)
     diag = capture_diagnostics(trace, frames) if frames else None
     return digested, selected, diag

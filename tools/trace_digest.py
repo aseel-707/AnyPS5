@@ -559,7 +559,7 @@ def slowest_frames(trace, frames, worst):
             for index, begin, end, present in ranked]
 
 
-def digest(trace, summary=None, stacks=None, worst=5, top=10):
+def digest(trace, summary=None, stacks=None, worst=5, top=10, *, include_programs=False):
     window_end = trace.summary_end(summary)
     if summary:
         validate_device_allocations(summary)
@@ -646,7 +646,7 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
         timed = set()
         classes = collections.defaultdict(lambda: [0, 0.0])
         for tid, ts, dur, name, batch in trace.batched:
-            if tid in gpu and batch in in_window and name != "batch" and not name.startswith("program "):
+            if tid in gpu and batch in in_window and name != "batch" and (include_programs or not name.startswith("program ")):
                 timed.add(batch)
                 classes[name][0] += 1
                 classes[name][1] += dur
