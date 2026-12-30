@@ -73,7 +73,10 @@ std::uint32_t SplitWaveCount(const SpirvEmitterState& state, const ShaderWorkgro
 // uniform across the barrier's scope: the host subgroup when it holds exactly one guest wave, or the
 // workgroup when the workgroup is a single wave.
 std::uint32_t WaveLdsScope(const IrProgram& program, const ShaderWorkgroupInputInfo* workgroup, std::uint32_t laneCount, bool spannedWave) {
-    if (program.Resources().stage != IrShaderStage::Compute || workgroup == nullptr) return 0;
+    const auto stage = program.Resources().stage;
+    if ((stage != IrShaderStage::Compute && stage != IrShaderStage::Mesh) || workgroup == nullptr) return 0;
+    static const bool meshUnordered = std::getenv("APS5_NO_MESH_WAVE_LDS") != nullptr;
+    if (stage == IrShaderStage::Mesh && meshUnordered) return 0;
     bool writes = false;
     for (const auto* block : program.BlockOrder()) {
         for (const auto* instruction : block->Instructions()) {
