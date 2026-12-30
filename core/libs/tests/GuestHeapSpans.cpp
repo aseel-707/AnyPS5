@@ -229,7 +229,35 @@ void RunBenchmark() {
 
 }
 
+// With APS5_HEAP_CACHE_MAX_AGE_MS a freed large block that stays in the cache past that age is released
+// at the next free; without it the cached block keeps its registered span.
+void TestLargeCacheMaxAge(bool expectReleased) {
+    Require(GuestArena::GuestArenaAvailable_nid_postfix(), "guest arena is required");
+    constexpr std::size_t FirstBytes = 128 * 1024;
+    constexpr std::size_t SecondBytes = 192 * 1024;
+    void* first = GuestHeap::GuestHeapAllocate_nid_postfix(FirstBytes);
+    const auto address = reinterpret_cast<std::uintptr_t>(first);
+    Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(address, false) != nullptr, "first large block span is not registered");
+    GuestHeap::GuestHeapFree_nid_postfix(first);
+    Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(address, false) != nullptr, "a freshly freed large block left the cache at once");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    void* second = GuestHeap::GuestHeapAllocate_nid_postfix(SecondBytes);
+    Require(second != nullptr, "second large block allocation failed");
+    GuestHeap::GuestHeapFree_nid_postfix(second);
+    const bool released = GuestAllocations::GuestAllocationsLookup_nid_postfix(address, false) == nullptr;
+    if (expectReleased) Require(released, "an aged cached large block was not released at the next free");
+    else Require(!released, "a cached large block was released by age without APS5_HEAP_CACHE_MAX_AGE_MS");
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--max-age") {
+        TestLargeCacheMaxAge(true);
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "--no-max-age") {
+        TestLargeCacheMaxAge(false);
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--eviction") {
         TestLargeCacheEvictionWaitsForLease();
         TestLargeCacheBypassReallocWaitsForLease();

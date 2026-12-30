@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -421,7 +422,7 @@ private:
                             same.reserve(same.capacity() ? same.capacity() * 2 : 8);
                         }
                         std::list<Entry> node;
-                        node.push_back({raw, bytes, same.size()});
+                        node.push_back({raw, bytes, same.size(), std::chrono::steady_clock::now()});
                         _order.splice(_order.end(), node);
                         same.push_back(std::prev(_order.end()));
                         _cachedBytes += bytes;
@@ -446,7 +447,9 @@ private:
                 std::size_t count = 0;
                 {
                     std::lock_guard lock(_lock);
-                    while (_cachedBytes > budget() && !_order.empty() && count < evicted.size()) {
+                    const auto now = std::chrono::steady_clock::now();
+                    const auto aged = [&] { return maxAge().count() != 0 && now - _order.front().put > maxAge(); };
+                    while (!_order.empty() && (_cachedBytes > budget() || aged()) && count < evicted.size()) {
                         const auto oldest = _order.front();
                         auto bucketIt = _bySize.find(oldest.bytes);
                         if (bucketIt != _bySize.end()) {
@@ -483,7 +486,20 @@ private:
             void* raw;
             std::size_t bytes;
             std::size_t slot;
+            std::chrono::steady_clock::time_point put;
         };
+
+        // APS5_HEAP_CACHE_MAX_AGE_MS: a freed large block kept this long without being taken again is
+        // released at the next free, so the cache stops holding up to its whole budget of private
+        // memory for sizes the title no longer asks for. 0 or unset keeps every block until the budget
+        // evicts it.
+        static std::chrono::milliseconds maxAge() {
+            static const std::chrono::milliseconds value = [] {
+                const char* text = std::getenv("APS5_HEAP_CACHE_MAX_AGE_MS");
+                return std::chrono::milliseconds(text ? static_cast<std::int64_t>(std::strtoull(text, nullptr, 10)) : 0);
+            }();
+            return value;
+        }
 
         static std::size_t budget() {
             static const std::size_t value = [] {
