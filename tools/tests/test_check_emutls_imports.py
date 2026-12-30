@@ -118,7 +118,7 @@ class PeModulesTests(unittest.TestCase):
             self.assertEqual([path.name for path in check_emutls_imports.pe_modules(root)], ["a.prx"])
 
     def test_fork_emutls_imports(self):
-        result = subprocess.CompletedProcess([], 0, stdout=IMPORTS.encode())
+        result = subprocess.CompletedProcess([], 0, stdout=IMPORTS.encode(), stderr=b"")
         with tempfile.TemporaryDirectory() as directory, patch.object(subprocess, "run", return_value=result), \
                 patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()) as errors:
             root = Path(directory)
