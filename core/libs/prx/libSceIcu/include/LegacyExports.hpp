@@ -253,7 +253,7 @@ int APS5_VABI sceIcuLegacyUnknown_90djDyTuFX0_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_91hioCaDqk8_nid_no_patch();
 int APS5_VABI _ZN6icu_6822SimpleLocaleKeyFactory16getStaticClassIDEv_nid_postfix();
 int APS5_VABI _ZNK6icu_686Locale13isRightToLeftEv_nid_postfix();
-int APS5_VABI _ZNK6icu_6813UnicodeString11moveIndex32Eii_nid_postfix();
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11moveIndex32Eii_nid_postfix(const void* self, std::int32_t offset, std::int32_t delta);
 std::int32_t APS5_VABI uprv_stableBinarySearch_nid_postfix(
     char* array, std::int32_t length, void* item, std::int32_t itemSize,
     std::int32_t (APS5_VABI* cmp)(const void*, const void*, const void*), const void* context);
@@ -1090,7 +1090,7 @@ int APS5_VABI _ZNK6icu_6813ResourceValue16getUnicodeStringER10UErrorCode_nid_pos
 int APS5_VABI _ZN6icu_6810Normalizer5resetEv_nid_postfix();
 int APS5_VABI _ZN6icu_6813UnicodeStringC2EaNS_14ConstChar16PtrEi_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_pNsA_minus_VDPPiw_nid_no_patch();
-int APS5_VABI _ZNK6icu_6813UnicodeString11countChar32Eii_nid_postfix();
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11countChar32Eii_nid_postfix(const void* self, std::int32_t start, std::int32_t size);
 int APS5_VABI _ZN6icu_6823StringCharacterIteratorD2Ev_nid_postfix();
 int APS5_VABI _ZNK6icu_686Locale17getDisplayVariantERNS_13UnicodeStringE_nid_postfix();
 int APS5_VABI _ZN6icu_6822RuleBasedBreakIterator4initER10UErrorCode_nid_postfix();
