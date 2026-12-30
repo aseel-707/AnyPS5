@@ -2300,6 +2300,7 @@ public:
             if (changed.empty()) changed.assign(unitGeneration.size(), false);
             changed[unit] = true;
         };
+        std::vector<bool> compareUnits;
         if (collected == 0u) {
             for (std::size_t unit = 0; unit < unitGeneration.size(); ++unit) {
                 const auto offset = unit * unitBytes;
@@ -2313,12 +2314,21 @@ public:
                     mark(unit);
                     continue;
                 }
+                bool refused = false;
                 constexpr std::uint64_t pageBytes = 4096u;
                 for (std::size_t page = 0; page < length;) {
                     const auto pageAddress = address + page;
                     const auto pageLength = static_cast<std::size_t>(std::min<std::uint64_t>(length - page, pageBytes - pageAddress % pageBytes));
-                    if (GuestMemory::CollectWritesUncached(pageAddress, pageLength) != 0u && unitGeneration[unit] != 0u && GuestMemory::WrittenSince(pageAddress, pageLength, unitGeneration[unit])) mark(unit);
+                    if (GuestMemory::CollectWritesUncached(pageAddress, pageLength) != 0u) {
+                        if (unitGeneration[unit] != 0u && GuestMemory::WrittenSince(pageAddress, pageLength, unitGeneration[unit])) mark(unit);
+                    } else {
+                        refused = true;
+                    }
                     page += pageLength;
+                }
+                if (refused && (changed.empty() || !changed[unit])) {
+                    if (compareUnits.empty()) compareUnits.assign(unitGeneration.size(), false);
+                    compareUnits[unit] = true;
                 }
             }
             generation = GuestMemory::TrackerGeneration();
@@ -2336,9 +2346,30 @@ public:
             }
         }
         if (collected == 0u) {
-            GuestMemory::FlushGpuWrites(resource.baseAddress, bytes);
-            Require(awaitGuestSnapshot(), "depth memory cannot be compared during its write-back completion");
-            observeComparedUnits(resource.baseAddress, bytes, changed, observed);
+            if (anyUnit(compareUnits)) {
+                for (std::size_t unit = 0; unit < compareUnits.size();) {
+                    if (!compareUnits[unit]) {
+                        ++unit;
+                        continue;
+                    }
+                    const auto first = unit;
+                    while (unit < compareUnits.size() && compareUnits[unit]) ++unit;
+                    const auto offset = first * unitBytes;
+                    const auto end = std::min<std::uint64_t>(bytes, unit * unitBytes);
+                    GuestMemory::FlushGpuWrites(resource.baseAddress + offset, static_cast<std::size_t>(end - offset));
+                }
+                Require(awaitGuestSnapshot(), "depth memory cannot be compared during its write-back completion");
+                observeComparedUnits(resource.baseAddress, bytes, compareUnits, changed, observed);
+            }
+            if (observed != nullptr && anyUnit(changed)) {
+                for (std::size_t unit = 0; unit < changed.size(); ++unit) {
+                    if (!changed[unit] || (unit < compareUnits.size() && compareUnits[unit])) continue;
+                    if (observed->empty()) *observed = guestSnapshot->bytes;
+                    const auto offset = static_cast<std::size_t>(unit * unitBytes);
+                    const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, bytes - offset));
+                    GuestMemory::ReadCommittedCheckedUnsynced(resource.baseAddress + offset, std::span(*observed).subspan(offset, length));
+                }
+            }
         } else if (observed != nullptr && anyUnit(changed)) {
             observed->resize(bytes);
             GuestMemory::ReadCommittedCheckedUnsynced(resource.baseAddress, *observed);
@@ -2750,7 +2781,7 @@ private:
         }
     }
 
-    void observeComparedUnits(std::uint64_t address, std::size_t bytes, std::vector<bool>& changed, std::vector<std::byte>* observed);
+    void observeComparedUnits(std::uint64_t address, std::size_t bytes, const std::vector<bool>& compareUnits, std::vector<bool>& changed, std::vector<std::byte>* observed);
 
     std::map<std::array<std::uint32_t, 13>, std::shared_ptr<Texture>> textures;
     struct FirstSampleTextures {
@@ -3371,9 +3402,10 @@ private:
     }
 };
 
-void DepthSurface::observeComparedUnits(std::uint64_t address, std::size_t bytes, std::vector<bool>& changed, std::vector<std::byte>* observed) {
+void DepthSurface::observeComparedUnits(std::uint64_t address, std::size_t bytes, const std::vector<bool>& compareUnits, std::vector<bool>& changed, std::vector<std::byte>* observed) {
     std::array<std::byte, 65536> current;
     for (std::size_t unit = 0; unit < unitGeneration.size(); ++unit) {
+        if (unit >= compareUnits.size() || !compareUnits[unit] || (!changed.empty() && changed[unit])) continue;
         const auto first = static_cast<std::size_t>(unit * unitBytes);
         const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, bytes - first));
         for (std::size_t done = 0; done < length;) {

@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -127,6 +128,108 @@ private:
     std::byte* memory = nullptr;
     HANDLE section = nullptr;
     bool shared = false;
+};
+
+class MixedDirectMemory {
+public:
+    MixedDirectMemory() {
+        memory = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * Bytes, Block));
+        Require(memory != nullptr, "cannot reserve mixed compared depth memory");
+        for (std::size_t unit = 0; unit < sections.size(); ++unit) {
+            sections[unit] = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, Block, nullptr);
+            if (sections[unit] == nullptr) {
+                cleanup();
+                Require(false, "cannot create mixed compared depth backing");
+            }
+            GuestArena::GuestArenaForgetSection_nid_postfix(sections[unit]);
+            GuestArena::GuestArenaMapDirect_nid_postfix(memory + unit * Block, Block, sections[unit], 0, PAGE_READWRITE);
+            mapped[unit] = true;
+            GuestAllocations::Mutation mutation;
+            mutation.Add(memory + unit * Block, Block, true, true, true);
+            mutation.NoteGpuMapping(memory + unit * Block, Block);
+        }
+    }
+
+    ~MixedDirectMemory() {
+        cleanup();
+    }
+
+    MixedDirectMemory(const MixedDirectMemory&) = delete;
+    MixedDirectMemory& operator=(const MixedDirectMemory&) = delete;
+
+    std::uint64_t Address() const { return reinterpret_cast<std::uint64_t>(memory); }
+
+    void ShareUnit(std::size_t unit) {
+        Require(unit < sections.size() && !shared[unit], "invalid mixed depth unit share");
+        GuestAllocations::Mutation mutation;
+        std::uintptr_t start = 0;
+        std::uintptr_t end = 0;
+        if (GuestArena::GuestArenaResidentSpan_nid_postfix(Address() + unit * Block, Block, &start, &end)) mutation.RequireUnpinned(reinterpret_cast<const void*>(start), end - start);
+        GuestArena::GuestArenaMapDirect_nid_postfix(memory + Bytes + unit * Block, Block, sections[unit], 0, PAGE_READWRITE);
+        mutation.Add(memory + Bytes + unit * Block, Block, true, true, true);
+        mutation.NoteGpuMapping(memory + Bytes + unit * Block, Block);
+        shared[unit] = true;
+    }
+
+    void FillUnit(std::size_t unit, float value, bool alias = false) {
+        auto* values = reinterpret_cast<float*>(memory + unit * Block + (alias && shared[unit] ? Bytes : 0));
+        std::fill_n(values, UnitTexels, value);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        RequireUnit(unit, value, "the original mixed depth mapping did not see the CPU store");
+    }
+
+    void RequireUnit(std::size_t unit, float value, const std::string& what) const {
+        const auto* original = reinterpret_cast<const float*>(memory + unit * Block);
+        Require(std::all_of(original, original + UnitTexels, [&](float held) { return held == value; }), what);
+    }
+
+    void CheckTracking(const std::string& what) const {
+        for (std::size_t unit = 0; unit < sections.size(); ++unit) {
+            const auto unitAddress = Address() + unit * Block;
+            MEMORY_BASIC_INFORMATION info{};
+            Require(VirtualQuery(memory + unit * Block, &info, sizeof(info)) == sizeof(info), what + ": cannot query the mixed depth unit");
+            const auto collected = AgcDriver::GuestMemory::CollectWritesUncached(unitAddress, Block);
+            if (!shared[unit]) {
+                Require(info.Type == MEM_PRIVATE && AgcDriver::GuestMemory::Watched(unitAddress, Block) && collected != 0, what + ": the private depth unit is not tracked resident memory");
+                continue;
+            }
+            std::array<void*, Block / Page> pages{};
+            auto count = pages.size();
+            GuestArena::GuestArenaComparedPages_nid_no_patch(unitAddress, Block, pages.data(), &count);
+            Require(info.Type == MEM_MAPPED && info.Protect == PAGE_READWRITE && collected == 0 && count == pages.size(), what + ": the shared depth unit is not compared memory");
+        }
+        if (shared[0] || shared[1]) {
+            Require(AgcDriver::GuestMemory::CollectWritesUncached(Address(), Bytes) == 0, what + ": the mixed depth plane did not refuse whole-plane write collection");
+        }
+    }
+
+private:
+    void cleanup() {
+        if (memory != nullptr) {
+            {
+                GuestAllocations::Mutation mutation;
+                for (std::size_t unit = 0; unit < sections.size(); ++unit) {
+                    if (shared[unit]) mutation.Remove(memory + Bytes + unit * Block);
+                    if (mapped[unit]) mutation.Remove(memory + unit * Block);
+                }
+            }
+            GuestArena::GuestArenaReset_nid_postfix(memory, 2 * Bytes);
+            GuestArena::GuestArenaRelease_nid_postfix(memory, 2 * Bytes);
+            memory = nullptr;
+        }
+        for (auto& section : sections) {
+            if (section != nullptr) {
+                GuestArena::GuestArenaForgetSection_nid_postfix(section);
+                CloseHandle(section);
+                section = nullptr;
+            }
+        }
+    }
+
+    std::byte* memory = nullptr;
+    std::array<HANDLE, 2> sections{};
+    std::array<bool, 2> mapped{};
+    std::array<bool, 2> shared{};
 };
 
 void ClearDepthImage(const Context& context, VkImageView view, float value) {
@@ -497,6 +600,98 @@ void WriteBackRecorder(const Context& context, DirectMemory& memory, std::string
     Require(matches, "write-back snapshot did not contain both depth units");
 }
 
+void NarrowRefusal(const Context& context) {
+    MixedDirectMemory memory;
+    memory.FillUnit(0, 0.5f);
+    memory.FillUnit(1, 0.75f);
+    Require(AgcDriver::GuestMemory::ImportWatched(memory.Address(), Bytes, [] { return true; }), "cannot prepare mixed depth memory for narrow refusal");
+    memory.ShareUnit(1);
+    memory.CheckTracking("narrow refusal mixed plane");
+    DepthTarget target{memory.Address(), 0, Extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0};
+    target.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+    Require(DepthSurfaceView(context, target, false) != VK_NULL_HANDLE, "cannot establish mixed depth baseline");
+    struct TraceState {
+        std::uint64_t base = 0;
+        void (*previousFlush)(std::uint64_t, std::size_t) = nullptr;
+        std::vector<std::pair<std::uint64_t, std::size_t>> flushes;
+        std::vector<std::pair<std::uint64_t, std::size_t>> reads;
+    };
+    static TraceState* activeTrace = nullptr;
+    TraceState trace{memory.Address(), AgcDriver::GuestMemory::CurrentFlushHook(), {}, {}};
+    struct TraceGuard {
+        TraceState* previous = nullptr;
+        void (*flush)(std::uint64_t, std::size_t) = nullptr;
+        ~TraceGuard() {
+            AgcDriver::GuestMemory::SetReadGuards(nullptr, nullptr);
+            AgcDriver::GuestMemory::SetFlushHook(flush);
+            activeTrace = previous;
+        }
+    } guard{activeTrace, trace.previousFlush};
+    activeTrace = &trace;
+    const auto overlaps = [](std::uint64_t base, std::uint64_t address, std::size_t bytes) {
+        return bytes != 0 && address < base + Bytes && address + bytes > base;
+    };
+    AgcDriver::GuestMemory::SetFlushHook([](std::uint64_t address, std::size_t bytes) {
+        auto* state = activeTrace;
+        if (state != nullptr && bytes != 0 && address < state->base + Bytes && address + bytes > state->base) {
+            state->flushes.emplace_back(address, bytes);
+        }
+        if (state != nullptr && state->previousFlush != nullptr) state->previousFlush(address, bytes);
+    });
+    AgcDriver::GuestMemory::SetReadGuards(nullptr, [](std::uint64_t address, std::size_t bytes) {
+        auto* state = activeTrace;
+        if (state != nullptr && bytes != 0 && address < state->base + Bytes && address + bytes > state->base) {
+            state->reads.emplace_back(address, bytes);
+        }
+    });
+    const auto base = memory.Address();
+    const auto clearTrace = [&] {
+        trace.flushes.clear();
+        trace.reads.clear();
+    };
+    clearTrace();
+    auto before = StorageTexture::OwnRefreshWork();
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(DepthSurfaceView(context, target, false) != VK_NULL_HANDLE, "unchanged mixed depth bind failed");
+    Require(StorageTexture::OwnRefreshWork() == before, "unchanged mixed depth bind triggered a refresh");
+    Require(trace.flushes.size() == 1 && trace.flushes.front().first == base + Block && trace.flushes.front().second == Block, "unchanged mixed depth bind did not flush only the refused unit");
+    Require(!trace.reads.empty() && std::all_of(trace.reads.begin(), trace.reads.end(), [&](const auto& range) { return range.first >= base + Block && range.first + range.second <= base + Bytes; }), "unchanged mixed depth bind read outside the refused unit");
+    clearTrace();
+    before = StorageTexture::OwnRefreshWork();
+    memory.FillUnit(1, 0.625f, true);
+    Require(DepthSurfaceView(context, target, false) != VK_NULL_HANDLE, "refused unit alias bind failed");
+    Require(StorageTexture::OwnRefreshWork() > before, "alias write to the refused depth unit did not refresh");
+    Require(!trace.flushes.empty() && trace.flushes.front().first == base + Block && trace.flushes.front().second == Block, "alias write to the refused depth unit did not flush only the refused unit first");
+    Require(!trace.reads.empty() && std::all_of(trace.reads.begin(), trace.reads.end(), [&](const auto& range) { return range.first >= base + Block && range.first + range.second <= base + Bytes; }), "alias write to the refused depth unit read outside the refused unit");
+    clearTrace();
+    before = StorageTexture::OwnRefreshWork();
+    memory.FillUnit(0, 0.25f);
+    Require(DepthSurfaceView(context, target, false) != VK_NULL_HANDLE, "private unit write bind failed");
+    Require(StorageTexture::OwnRefreshWork() > before, "CPU write to the watched private depth unit did not refresh");
+    Require(!trace.flushes.empty() && trace.flushes.front().first == base + Block && trace.flushes.front().second == Block, "private unit write did not narrow refusal flush to the refused unit");
+    Require(std::any_of(trace.reads.begin(), trace.reads.end(), [&](const auto& range) { return range.first == base && range.second == Block; }), "changed private depth unit was not read into the guest snapshot");
+    memory.ShareUnit(0);
+    memory.CheckTracking("narrow refusal full plane");
+    clearTrace();
+    before = StorageTexture::OwnRefreshWork();
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(DepthSurfaceView(context, target, false) != VK_NULL_HANDLE, "full-plane refusal unchanged bind failed");
+    Require(StorageTexture::OwnRefreshWork() == before, "changed private depth unit left a stale guestSnapshot->bytes entry");
+    Require(trace.flushes.size() == 1 && trace.flushes.front().first == base && trace.flushes.front().second == Bytes, "full-plane refusal did not flush the whole depth plane in one contiguous run");
+    Require(std::any_of(trace.reads.begin(), trace.reads.end(), [&](const auto& range) { return overlaps(base, range.first, range.second) && range.first < base + Block; }) &&
+        std::any_of(trace.reads.begin(), trace.reads.end(), [&](const auto& range) { return overlaps(base, range.first, range.second) && range.first + range.second > base + Block; }), "full-plane refusal did not compare both depth units");
+    before = StorageTexture::OwnRefreshWork();
+    memory.FillUnit(0, 0.125f, true);
+    memory.FillUnit(1, 0.875f, true);
+    Require(DepthSurfaceView(context, target, false) != VK_NULL_HANDLE, "full-plane refusal changed bind failed");
+    Require(StorageTexture::OwnRefreshWork() > before, "full-plane refusal did not refresh changed units");
+    const auto settled = StorageTexture::OwnRefreshWork();
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(DepthSurfaceView(context, target, false) != VK_NULL_HANDLE, "full-plane refusal settled bind failed");
+    Require(StorageTexture::OwnRefreshWork() == settled, "full-plane refusal did not commit updated guestSnapshot->bytes");
+    std::puts("narrow depth refusal flushes and compares only refused units");
+}
+
 }
 #endif
 
@@ -522,6 +717,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
         const std::string_view mode = argc == 2 ? argv[1] : "";
         if (mode == "--baseline-retry") {
             BaselineRetry(context, shared);
+            return 0;
+        }
+        if (mode == "--narrow-refusal") {
+            NarrowRefusal(context);
             return 0;
         }
         if (mode == "--writeback-device" || mode == "--writeback-discard" || mode == "--writeback-order") {
