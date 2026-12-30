@@ -329,6 +329,7 @@ function(add_shader_recompiler target runtimeTarget)
             ReadWholeFile
             RelocateVertexOutputs
             RetargetTableCallPointer
+            HostPhysicalMemoryBytes
             SamplerMaxLod
             SamplerMinLod
             SetDiagnosticSink

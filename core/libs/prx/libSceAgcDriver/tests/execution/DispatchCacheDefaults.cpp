@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "HostMemory.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -15,8 +16,7 @@ struct DriverTestAccess {
 
 namespace {
 
-constexpr std::uint64_t DefaultBytes = std::uint64_t{1} << 30u;
-constexpr std::size_t DefaultEntries = 262144;
+constexpr std::uint64_t GiB = std::uint64_t{1} << 30u;
 constexpr const char* BytesName = "APS5_DISPATCH_CACHE_BYTES";
 constexpr const char* EntriesName = "APS5_DISPATCH_CACHE_ENTRIES";
 constexpr const char* StampName = "APS5_DISPATCH_STAMP_VALIDATE";
@@ -33,6 +33,25 @@ std::uint64_t Number(const char* text, std::uint64_t fallback) {
     return text != nullptr && *text != '\0' ? std::strtoull(text, nullptr, 10) : fallback;
 }
 
+bool ScalesWithInstalledMemory() {
+    using AgcDriver::DriverDetail::Driver;
+    struct Case {
+        std::uint64_t physical;
+        std::uint64_t bytes;
+    };
+    constexpr Case cases[] = {
+        {0, GiB}, {4 * GiB, GiB / 4}, {16 * GiB - GiB / 8, GiB / 4}, {16 * GiB, GiB / 4}, {32 * GiB, GiB / 2}, {64 * GiB, GiB}, {256 * GiB, GiB},
+    };
+    for (const auto& [physical, expected] : cases) {
+        const auto bytes = Driver::DefaultDispatchCacheBytes(physical);
+        if (bytes == expected) continue;
+        std::fprintf(stderr, "with %llu bytes of memory the dispatch cache is %llu bytes, not %llu\n",
+                     static_cast<unsigned long long>(physical), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(expected));
+        return false;
+    }
+    return true;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -46,14 +65,15 @@ int main(int argc, char** argv) {
         Unset(EntriesName);
         Unset(StampName);
     }
-    const auto expectedBytes = expect ? Number(argv[2], 0) : DefaultBytes;
+    if (!ScalesWithInstalledMemory()) return 1;
+    const auto expectedBytes = expect ? Number(argv[2], 0) : AgcDriver::DriverDetail::Driver::DefaultDispatchCacheBytes(ShaderRecompiler::HostPhysicalMemoryBytes());
     const auto bytes = AgcDriver::DriverDetail::Driver::DispatchCacheBytes();
     if (bytes != expectedBytes) {
         std::fprintf(stderr, "the dispatch cache is %llu bytes, not %llu\n",
                      static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(expectedBytes));
         return 1;
     }
-    const auto expectedEntries = static_cast<std::size_t>(expect ? Number(argv[3], 0) : DefaultEntries);
+    const auto expectedEntries = static_cast<std::size_t>(expect ? Number(argv[3], 0) : expectedBytes / 4096u);
     const auto entries = AgcDriver::DriverDetail::DriverTestAccess::DispatchCacheEntries();
     if (entries != expectedEntries) {
         std::fprintf(stderr, "the dispatch cache holds %zu entries, not %zu\n", entries, expectedEntries);

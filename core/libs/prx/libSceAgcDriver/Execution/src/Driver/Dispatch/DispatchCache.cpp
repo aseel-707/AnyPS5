@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
+#include "HostMemory.hpp"
 #include "Optimization/SrtWalker.hpp"
 #include <algorithm>
 #include <cassert>
@@ -53,11 +54,17 @@ std::size_t Driver::dispatchCacheEntries() {
     return entries;
 }
 
+std::uint64_t Driver::DefaultDispatchCacheBytes(std::uint64_t physicalBytes) {
+    constexpr std::uint64_t Smallest = std::uint64_t{256} << 20u;
+    constexpr std::uint64_t Largest = std::uint64_t{1} << 30u;
+    return physicalBytes == 0 ? Largest : std::clamp(physicalBytes / 64u, Smallest, Largest);
+}
+
 std::uint64_t Driver::DispatchCacheBytes() {
     static const std::uint64_t bytes = [] {
         const char* text = std::getenv("APS5_DISPATCH_CACHE_BYTES");
         const auto parsed = text != nullptr ? std::strtoull(text, nullptr, 10) : 0ull;
-        return parsed != 0 ? static_cast<std::uint64_t>(parsed) : std::uint64_t{1} << 30u;
+        return parsed != 0 ? static_cast<std::uint64_t>(parsed) : DefaultDispatchCacheBytes(ShaderRecompiler::HostPhysicalMemoryBytes());
     }();
     return bytes;
 }
