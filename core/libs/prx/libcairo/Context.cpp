@@ -452,34 +452,8 @@ void CairoAppendPathAndMatrix_nid_no_patch(CairoContext* context, CairoContext* 
     aps5_cairo_path_destroy(path);
 }
 
-void CairoMoveTo_nid_no_patch(CairoContext* context, double x, double y) {
-    aps5_cairo_move_to(Backend(context), x, y);
-}
-
-void CairoLineTo_nid_no_patch(CairoContext* context, double x, double y) {
-    aps5_cairo_line_to(Backend(context), x, y);
-}
-
-void CairoCurveTo_nid_no_patch(CairoContext* context, double x1, double y1,
-                               double x2, double y2, double x3, double y3) {
-    aps5_cairo_curve_to(Backend(context), x1, y1, x2, y2, x3, y3);
-}
-
-void CairoClosePath_nid_no_patch(CairoContext* context) {
-    aps5_cairo_close_path(Backend(context));
-}
-
-bool CairoGetCurrentPoint_nid_no_patch(CairoContext* context, double& x, double& y) {
-    aps5_cairo_get_current_point(Backend(context), &x, &y);
-    return aps5_cairo_has_current_point(Backend(context));
-}
-
 void CairoGetPathExtents_nid_no_patch(CairoContext* context, double& x1, double& y1, double& x2, double& y2) {
     aps5_cairo_path_extents(Backend(context), &x1, &y1, &x2, &y2);
-}
-
-CairoPath* CairoCopyPath_nid_no_patch(CairoContext* context) {
-    return reinterpret_cast<CairoPath*>(aps5_cairo_copy_path(Backend(context)));
 }
 
 void CairoDestroyPath_nid_no_patch(CairoPath* path) {
@@ -563,10 +537,6 @@ CairoContext* CairoCreate_nid_no_patch(CairoSurface* target) {
 int CairoStatus_nid_no_patch(CairoContext* context) {
     if (!context) return CAIRO_STATUS_NULL_POINTER;
     return aps5_cairo_status(Backend(context));
-}
-
-void CairoDestroy_nid_no_patch(CairoContext* context) {
-    aps5_cairo_destroy(Backend(context));
 }
 
 void CairoRectangle_nid_no_patch(CairoContext* context, double x, double y, double width, double height) {

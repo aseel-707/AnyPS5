@@ -76,5 +76,4 @@ void CairoRectangle_nid_no_patch(CairoContext* context, double x, double y,
 
 
 CairoContext* CairoReference_nid_no_patch(CairoContext* context);
-void CairoDestroy_nid_no_patch(CairoContext* context);
 }
