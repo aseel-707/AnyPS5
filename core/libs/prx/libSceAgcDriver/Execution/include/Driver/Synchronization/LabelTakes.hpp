@@ -26,12 +26,17 @@ public:
     }
 
     void Take(std::uint32_t queue, std::uint64_t dword) {
-        const auto key = queueDword(queue, dword);
-        const auto found = entries.find(key);
-        if (found == entries.end() || found->second.passed == 0) return;
-        found->second.taken = found->second.passed;
-        found->second.passed = 0;
-        passCounts[slot(key)].fetch_sub(1, std::memory_order_relaxed);
+        takeKey(queueDword(queue, dword));
+    }
+
+    void TakeRange(std::uint32_t queue, std::uint64_t first, std::uint64_t bytes) {
+        const auto queued = passes.find(queue);
+        if (queued == passes.end()) return;
+        const auto begin = queueDword(queue, first);
+        for (const auto& pass : queued->second) {
+            const auto key = pass.second;
+            if (key >= begin && key - begin < bytes) takeKey(key);
+        }
     }
 
     std::uint64_t Taken(std::uint32_t queue, std::uint64_t dword) const {
@@ -63,6 +68,14 @@ public:
     }
 
 private:
+    void takeKey(std::uint64_t key) {
+        const auto found = entries.find(key);
+        if (found == entries.end() || found->second.passed == 0) return;
+        found->second.taken = found->second.passed;
+        found->second.passed = 0;
+        passCounts[slot(key)].fetch_sub(1, std::memory_order_relaxed);
+    }
+
     struct Entry {
         std::uint64_t passed = 0;
         std::uint64_t taken = 0;

@@ -38,6 +38,12 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_small_copy_sync PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_wide_label_take COMMAND agc_driver_tests --wide-label-take)
+    set_tests_properties(agc_driver_wide_label_take PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_property(TEST agc_driver_wide_label_take APPEND PROPERTY ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     agc_add_default_test(agc_driver_tests)
     set_tests_properties(agc_driver_draw_pipeline_trace PROPERTIES
             ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_PIPELINED_DRAWS=8;APS5_TRACE_FRAMES=0:1;APS5_TRACE_EVENTS=64" TIMEOUT 30)
