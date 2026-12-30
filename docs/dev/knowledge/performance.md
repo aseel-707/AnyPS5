@@ -22,6 +22,11 @@ The main benchmark is God of War Ragnarök (`PPSA08330`) on Windows, from start 
 - Not measured: other scenes, long runs, other GPUs.
 - Status: #322 draft; merging it and making it the default are the owner's call.
 
+### 2026-12-28: semaphore acquire and decoupled present blit retirement (#364)
+- Problem: `VulkanDevice::AcquireImage` blocked the flip thread on `vkWaitForFences(acquireFence)` before blit recording, `VulkanDevice::RetirePresents` held `presentMutex` across blocking `WaitPresentFence` waits, and `Driver::Present` unconditionally called `FinishPresent()` on `trailing`, neutralizing `APS5_FLIP_INFLIGHT=1`.
+- Fix: replaced `state->acquireFence` with per-slot `PresentSlot::acquire` semaphores waited on by `VulkanDevice::present`, added safe unconsumed-acquire discard and deferred `DestroyRetiredSwapchains()` until all slots targeting the old swapchain retire, released `presentMutex` across `WaitPresentFence` in `RetirePresents`, and updated `Driver::Present` to wait on the recorded guest work epoch via `waitRecordedWork` when `trailing` and `!syncFlip` (preserving `FinishPresent()` for `APS5_SYNC_FLIP`, `APS5_FLIP_INFLIGHT=0`, shared-upload paths, and teardown).
+- Status: implemented and verified with Linux unit/execution tests; Windows warm-cache alternating `tools/experiment_runner.py` / `tools/trace_digest.py` comparison against `main` pending desktop GPU run.
+
 ### 2026-12-26: menu frames 180 to 240 take 2 to 3 s on main after the Dec 25 sync
 - Problem: on `main` (`f4c4aef40f4`) plus draft #341, frames 180 to 240 take 1.9 to 3.9 s, then settle near 1.1 to 1.2 s from frame 240.
 - Cause: the heap-mirror working set grows to about 800 MiB. Each 16 MiB slab the device refuses makes `shrinkHeapMirrorBudget()` cut `heapMirrorMemoryLimit` by 256 MiB, which brings evict and rebuild bursts and copies over 64 MiB. This code came from upstream with the Dec 25 sync (#336); Sonnet checked that commits `1743177ae4a` and `89e32920720` are on `main` and not in `1d4bc90530c` (comment 8093707739). Not caused by shader compilation: three of the runs had no shader misses.
