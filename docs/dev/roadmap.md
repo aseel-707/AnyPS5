@@ -103,7 +103,7 @@ Work is ordered strictly by the project's priority hierarchy. Higher-priority ti
 - **Known pre-existing CI and test issues to resolve after PR #154**:
   - `tools/tests/` isolated subprocess fixtures: scripts copied into temporary directories fail when sibling module `tools/cpp_lexer.py` is not copied alongside them, and `tools/tests/test_package_release.py` (`B.bin` / `b.bin` case-collision test) fails on case-insensitive filesystems.
   - `.github/workflows/web-tests.yml`: contains a duplicate `push:` trigger key (lines 15–32), silently shadowing the first `push` path filter.
-  - Upstream `pull_request_target` workflows (`.github/workflows/conflict-label-pr.yml`, `conventions.yml`, `pr-intake.yml`, `pr-labels.yml`): keep security review and SHA-pinning hygiene intact during upstream syncs (PR #145).
+  - Upstream `pull_request_target` workflows (`.github/workflows/conflict-label-pr.yml`, `pr-intake.yml`, `pr-labels.yml`): keep security review and SHA-pinning hygiene intact during upstream syncs (PR #145).
   - `.github/workflows/build.yml` (lines 1028–1057): the `Unregister the lavapipe ICD` step runs with `if: ${{ !cancelled() && github.event_name != 'pull_request' }}` and removes the registry value unconditionally, creating a host-runner side-effect when prior steps fail before registration or when other steps depend on ICD state.
 
 ### 2. Correctness Bugs
