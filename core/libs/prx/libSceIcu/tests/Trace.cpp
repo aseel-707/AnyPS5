@@ -12,6 +12,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace {
 
@@ -108,15 +109,22 @@ void CheckFormat() {
     }
 }
 
+struct GuestSysVVaList {
+    std::uint32_t gp_offset;
+    std::uint32_t fp_offset;
+    void* overflow_arg_area;
+    void* reg_save_area;
+};
+
 void CheckArguments() {
     std::array<std::uint64_t, 6> registers{0, 0, 0, 0, 0xffffffff00000005, 6};
     std::array<std::uint64_t, 2> overflow{7, 8};
-    VaList list{32, 48, overflow.data(), registers.data()};
+    GuestSysVVaList list{32, 48, overflow.data(), registers.data()};
     std::array<char, 64> buffer{};
-    Require(utrace_vformat_nid_postfix(buffer.data(), 64, 0, "%b%b%b", &list) == 7);
+    Require(utrace_vformat_nid_postfix(buffer.data(), 64, 0, "%b%b%b", reinterpret_cast<std::decay_t<Icu::TraceVaList>>(&list)) == 7);
     Require(std::strcmp(buffer.data(), "050607") == 0);
     Require(list.gp_offset == 48 && list.fp_offset == 48 && list.overflow_arg_area == overflow.data() + 1 && list.reg_save_area == registers.data());
-    Require(utrace_vformat_nid_postfix(buffer.data(), 64, 0, "%b", &list) == 3);
+    Require(utrace_vformat_nid_postfix(buffer.data(), 64, 0, "%b", reinterpret_cast<std::decay_t<Icu::TraceVaList>>(&list)) == 3);
     Require(std::strcmp(buffer.data(), "08") == 0);
     Require(utrace_vformat_nid_postfix(buffer.data(), 64, 0, "no argument", nullptr) == 12);
 }
@@ -125,7 +133,7 @@ struct Calls {
     std::string text;
 };
 
-void Record(const void* context, const char* kind, std::int32_t function, const char* format, VaList* arguments) {
+void Record(const void* context, const char* kind, std::int32_t function, const char* format, Icu::TraceVaList arguments) {
     auto& text = static_cast<Calls*>(const_cast<void*>(context))->text;
     text += std::string(kind) + " " + std::to_string(function);
     if (format) {
@@ -140,11 +148,11 @@ void APS5_VABI Entry_nid_no_patch(const void* context, std::int32_t function) {
     Record(context, "entry", function, nullptr, nullptr);
 }
 
-void APS5_VABI Exit_nid_no_patch(const void* context, std::int32_t function, const char* format, VaList* arguments) {
+void APS5_VABI Exit_nid_no_patch(const void* context, std::int32_t function, const char* format, Icu::TraceVaList arguments) {
     Record(context, "exit", function, format, arguments);
 }
 
-void APS5_VABI Data_nid_no_patch(const void* context, std::int32_t function, std::int32_t level, const char* format, VaList* arguments) {
+void APS5_VABI Data_nid_no_patch(const void* context, std::int32_t function, std::int32_t level, const char* format, Icu::TraceVaList arguments) {
     Record(context, level == UTRACE_WARNING ? "warning" : "data", function, format, arguments);
 }
 
