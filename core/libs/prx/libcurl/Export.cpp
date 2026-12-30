@@ -574,7 +574,7 @@ curl_httppost* HostFormFromGuest(const guest_curl_httppost* guest, HostForm& for
         host.userp = node.userp;
     }
     host.contentlen = node.contentlen;
-    return host;
+    return &host;
 }
 
 curl_httppost* CloneHostFormNode(const curl_httppost* source, HostForm& copy, EasyContext* context) {
