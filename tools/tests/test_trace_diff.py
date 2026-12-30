@@ -363,5 +363,195 @@ class MarkdownTests(unittest.TestCase):
         self.assertTrue(text.endswith("\n"))
 
 
+class GpuProgramsAndWarningsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def batched(self, tid, name, ts, dur, batch):
+        return {"name": name, "ph": "X", "ts": ts, "dur": dur, "pid": 7, "tid": tid, "args": {"batch": batch}}
+
+    def write_summary(self, directory, name, records):
+        path = Path(directory) / name
+        with path.open("w", encoding="utf-8") as handle:
+            for record in records:
+                handle.write(json.dumps(record) + "\n")
+        return path
+
+    def gpu_events(self, frame_us, program_us, *, include_extra_program=False, include_ranges=True):
+        items = [
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 1, "args": {"name": "queue worker 0x0"}},
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 2, "args": {"name": "presenter"}},
+            {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 3, "args": {"name": "gpu"}},
+            {"name": "present", "ph": "i", "ts": 0, "pid": 7, "tid": 2, "s": "g", "args": {"present": 100, "first_batch": 1}},
+            {"name": "present", "ph": "i", "ts": frame_us, "pid": 7, "tid": 2, "s": "g", "args": {"present": 101, "first_batch": 2}},
+            complete(1, "Driver.Packet", 0, frame_us),
+        ]
+        if include_ranges:
+            items.append(self.batched(3, "batch", 0, frame_us, 1))
+            items.append(self.batched(3, "draw", 0, 4000, 1))
+            for index, dur in enumerate(program_us):
+                items.append(self.batched(3, f"program 0x{index + 1:04x}", index * 100, dur, 1))
+            if include_extra_program:
+                items.append(self.batched(3, "program 0xonlyb", 2000, 3000, 1))
+                items.append(self.batched(3, "program 0xonlyb", 5000, 1000, 1))
+        return items
+
+    def test_gpu_programs_compares_all_programs_without_top_cap(self):
+        a_durations = [1000] * 15
+        b_durations = [1000 + (index + 1) * 100 for index in range(15)]
+        a = write_trace(self.tmp.name, "a.json.gz", self.gpu_events(20000, a_durations))
+        b = write_trace(self.tmp.name, "b.json.gz", self.gpu_events(20000, b_durations, include_extra_program=True))
+
+        plain = trace_diff.compare(a, b, top=0)
+        self.assertNotIn("gpu_programs", plain)
+
+        done = subprocess.run([sys.executable, trace_diff.__file__, a, b, "--gpu-programs", "--top", "0", "--json"],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result = json.loads(done.stdout)
+        gpu = result["gpu_programs"]
+        self.assertEqual(gpu["timed_presents"], {"a": 1, "b": 1})
+        self.assertEqual(len(gpu["classes"]), 1)
+        self.assertEqual(gpu["classes"][0]["name"], "draw")
+        self.assertEqual(len(gpu["programs"]), 16)
+        self.assertEqual(gpu["programs"][0]["name"], "0xonlyb")
+        self.assertEqual(gpu["programs"][0]["a_ms_per_present"], 0.0)
+        self.assertEqual(gpu["programs"][0]["b_ms_per_present"], 4.0)
+        self.assertEqual(gpu["programs"][0]["delta_ms_per_present"], 4.0)
+        self.assertEqual(gpu["programs"][0]["a_calls_per_present"], 0.0)
+        self.assertEqual(gpu["programs"][0]["b_calls_per_present"], 2.0)
+        self.assertIsNone(gpu["programs"][0]["a_ms_per_call"])
+        self.assertEqual(gpu["programs"][0]["b_ms_per_call"], 2.0)
+        p15 = next(row for row in gpu["programs"] if row["name"] == "0x000f")
+        self.assertAlmostEqual(p15["a_ms_per_present"], 1.0)
+        self.assertAlmostEqual(p15["b_ms_per_present"], 2.5)
+        self.assertAlmostEqual(p15["delta_ms_per_present"], 1.5)
+
+        md = trace_diff.markdown(result)
+        self.assertIn("GPU timed presents: A 1, B 1", md)
+        self.assertIn("| GPU class | A ms/present | B ms/present | delta | A calls/present | B calls/present | A ms/call | B ms/call |", md)
+        self.assertIn("| GPU program | A ms/present | B ms/present | delta | A calls/present | B calls/present | A ms/call | B ms/call |", md)
+        self.assertIn("| 0xonlyb | 0.000 | 4.000 | +4.000 | 0.000 | 2.000 | - | 2.000 |", md)
+
+    def test_gpu_programs_handles_missing_gpu_batches(self):
+        a = write_trace(self.tmp.name, "a.json.gz", events(10000))
+        b = write_trace(self.tmp.name, "b.json.gz", events(10000))
+        result = trace_diff.compare(a, b, gpu_programs=True)
+        self.assertEqual(result["gpu_programs"], {"timed_presents": {"a": 0, "b": 0}, "classes": [], "programs": []})
+        self.assertIn("No GPU class or program ranges recorded.", trace_diff.markdown(result))
+
+    def test_unaccounted_frame_time_warns_even_when_worker_wait_fills_gap(self):
+        def make_items(frame_us, packet_us):
+            return [
+                {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 1, "args": {"name": "queue worker 0x0"}},
+                {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 2, "args": {"name": "queue worker 0x2c"}},
+                {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 3, "args": {"name": "presenter"}},
+                complete(1, "Driver.Packet", 0, packet_us),
+                complete(2, "Driver.WorkerWait.dequeue_order", 0, frame_us),
+                {"name": "present", "ph": "i", "ts": 0, "pid": 7, "tid": 3, "s": "g", "args": {"present": 1}},
+                {"name": "present", "ph": "i", "ts": frame_us, "pid": 7, "tid": 3, "s": "g", "args": {"present": 2}},
+            ]
+
+        a = write_trace(self.tmp.name, "a.json.gz", make_items(20000, 10000))
+        b_gap = write_trace(self.tmp.name, "b_gap.json.gz", make_items(50000, 10000))
+        b_traced = write_trace(self.tmp.name, "b_traced.json.gz", make_items(50000, 40000))
+
+        gap_result = trace_diff.compare(a, b_gap)
+        unaccounted = [w for w in gap_result.get("warnings", []) if w["kind"] == "unaccounted_frame_time"]
+        self.assertEqual(len(unaccounted), 1)
+        self.assertAlmostEqual(unaccounted[0]["a_unaccounted_ms"], 10.0)
+        self.assertAlmostEqual(unaccounted[0]["b_unaccounted_ms"], 40.0)
+        self.assertAlmostEqual(unaccounted[0]["unaccounted_delta_ms"], 30.0)
+        self.assertIn("Warnings:", trace_diff.markdown(gap_result))
+
+        traced_result = trace_diff.compare(a, b_traced)
+        self.assertNotIn("warnings", traced_result)
+
+    def test_unaccounted_slice_time_warns_for_container_self_growth(self):
+        def make_items(parent_us, child_us):
+            return [
+                {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 1, "args": {"name": "queue worker 0x0"}},
+                {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 2, "args": {"name": "presenter"}},
+                complete(1, "Driver.Packet|pipe", 0, parent_us),
+                complete(1, "Vulkan.Dispatch", 1000, child_us),
+                {"name": "present", "ph": "i", "ts": 0, "pid": 7, "tid": 2, "s": "g", "args": {"present": 1}},
+                {"name": "present", "ph": "i", "ts": max(parent_us, 50000), "pid": 7, "tid": 2, "s": "g", "args": {"present": 2}},
+            ]
+
+        a = write_trace(self.tmp.name, "a.json.gz", make_items(10000, 8000))
+        b = write_trace(self.tmp.name, "b.json.gz", make_items(40000, 8000))
+        result = trace_diff.compare(a, b)
+        slice_warnings = [w for w in result.get("warnings", []) if w["kind"] == "unaccounted_slice_time"]
+        self.assertEqual(len(slice_warnings), 1)
+        self.assertEqual(slice_warnings[0]["slice"], "Driver.Packet|pipe")
+        self.assertAlmostEqual(slice_warnings[0]["a_self_ms_per_frame"], 2.0)
+        self.assertAlmostEqual(slice_warnings[0]["b_self_ms_per_frame"], 32.0)
+        self.assertAlmostEqual(slice_warnings[0]["self_delta_ms_per_frame"], 30.0)
+        self.assertIn("Driver.Packet&#124;pipe", trace_diff.markdown(result))
+
+    def test_gpu_write_waits_warning_from_sibling_summary(self):
+        a_dir = Path(self.tmp.name) / "a"
+        b_dir = Path(self.tmp.name) / "b"
+        a_dir.mkdir()
+        b_dir.mkdir()
+        a = write_trace(a_dir, "a.json.gz", events(10000))
+        b = write_trace(b_dir, "b.json.gz", events(10000))
+        self.write_summary(a_dir, "aps5-summary.jsonl", [
+            {"trace": "a.json.gz", "gpu_write_waits_per_present": {"count": 6.0, "ms": 18.05}},
+        ])
+        self.write_summary(b_dir, "aps5-summary.jsonl", [
+            {"trace": "b.json.gz", "gpu_write_waits_per_present": {"count": 8.0, "ms": 65.35}},
+        ])
+
+        result = trace_diff.compare(a, b)
+        gpu_waits = [w for w in result["warnings"] if w["kind"] == "gpu_write_waits"]
+        self.assertEqual(len(gpu_waits), 1)
+        self.assertAlmostEqual(gpu_waits[0]["delta_ms_per_present"], 47.30)
+        self.assertAlmostEqual(gpu_waits[0]["a_unattributed_ms_per_present"], 18.05)
+        self.assertAlmostEqual(gpu_waits[0]["b_unattributed_ms_per_present"], 65.35)
+        self.assertIn("unattributed outside traced GPU-write wait slices", gpu_waits[0]["message"])
+
+        windowed = trace_diff.compare(a, b, a_frames=(0, 1))
+        windowed_wait = [w for w in windowed["warnings"] if w["kind"] == "gpu_write_waits"][0]
+        self.assertTrue(windowed_wait["windowed"])
+        self.assertIn("whole-capture summary", windowed_wait["message"])
+
+    def test_gpu_write_waits_credits_traced_sync_through_and_explicit_summary_errors(self):
+        a = write_trace(self.tmp.name, "a.json.gz", events(10000) + [complete(1, "Recorder.SyncThrough.wait.indirect-args", 0, 10000)])
+        b = write_trace(self.tmp.name, "b.json.gz", events(10000) + [complete(1, "Recorder.Batch.wait.unlocked", 0, 15000)])
+        a_sum = self.write_summary(self.tmp.name, "sum_a.jsonl", [
+            {"trace": "a.json.gz", "gpu_write_waits_per_present": {"count": 1.0, "ms": 10.0}},
+        ])
+        b_sum = self.write_summary(self.tmp.name, "sum_b.jsonl", [
+            {"trace": "b.json.gz", "gpu_write_waits_per_present": {"count": 1.0, "ms": 15.0}},
+        ])
+
+        done = subprocess.run([sys.executable, trace_diff.__file__, a, b, "--a-summary", a_sum, "--b-summary", b_sum, "--json"],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        gpu_wait = [w for w in json.loads(done.stdout)["warnings"] if w["kind"] == "gpu_write_waits"][0]
+        self.assertAlmostEqual(gpu_wait["a_unattributed_ms_per_present"], 0.0)
+        self.assertAlmostEqual(gpu_wait["b_unattributed_ms_per_present"], 0.0)
+        self.assertNotIn("unattributed outside traced GPU-write wait slices", gpu_wait["message"])
+
+        zero_sum = self.write_summary(self.tmp.name, "zero.jsonl", [
+            {"trace": "a.json.gz", "gpu_write_waits_per_present": {"count": 0.0, "ms": 0.0}},
+            {"trace": "b.json.gz", "gpu_write_waits_per_present": {"count": 0.0, "ms": 0.0}},
+        ])
+        zero_result = trace_diff.compare(a, b, a_summary=zero_sum, b_summary=zero_sum)
+        self.assertEqual([w for w in zero_result.get("warnings", []) if w["kind"] == "gpu_write_waits"], [])
+
+        missing = subprocess.run([sys.executable, trace_diff.__file__, a, b, "--a-summary", Path(self.tmp.name) / "nope.jsonl"],
+                                 capture_output=True, text=True)
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("summary file not found", missing.stderr)
+
+        unmatched = subprocess.run([sys.executable, trace_diff.__file__, a, b, "--a-summary", b_sum],
+                                   capture_output=True, text=True)
+        self.assertEqual(unmatched.returncode, 2)
+        self.assertIn("no summary record", unmatched.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
