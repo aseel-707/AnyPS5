@@ -76,7 +76,7 @@ void CheckFailedUtf8Clone() {
     std::int32_t status = 0;
     alignas(16) std::uint8_t input[StructSize], output[StructSize];
     auto* source = utext_openUTF8_nid_postfix(Prepare(input), bytes.data(), bytes.size(), &status);
-    auto* destination = utext_openUChars_nid_postfix(Prepare(output), u"abc", 3, &status);
+    auto* destination = utext_openUChars(Prepare(output), u"abc", 3, &status);
     Require(source && destination && !status, "UTF-8 failed clone fixture");
     const auto* original = destination->pFuncs;
     auto functions = *original;
@@ -232,7 +232,7 @@ void CheckUtf8() {
     status = 0;
     Require(utext_replace_nid_postfix(text, 0, 1, u"B", 1, &status) == 0 && status == NoWritePermission, "UTF-8 replace");
     status = 0;
-    Require(utext_openUChars_nid_postfix(text, u"K", 1, &status) == text && utext_next32_nid_postfix(text) == 'K', "UTF-8 provider reuse");
+    Require(utext_openUChars(text, u"K", 1, &status) == text && utext_next32_nid_postfix(text) == 'K', "UTF-8 provider reuse");
     bytes[0] = 'B';
     Require(utext_char32At_nid_postfix(owned, 0) == 'A' && !utext_close(owned), "UTF-8 clone lifetime");
 
@@ -454,7 +454,7 @@ void IteratorText() {
     }
     Require(threw && !clones, "release the iterator after a failed seek");
     char16_t existing[] = u"old";
-    auto* destination = utext_openUChars_nid_postfix(nullptr, existing, 3, &status);
+    auto* destination = utext_openUChars(nullptr, existing, 3, &status);
     Require(destination && status == 0, "allocate a reusable handle");
     tracked = destination;
     released = false;
