@@ -300,6 +300,21 @@ def parse_kv_list(items):
     return parsed
 
 
+def parse_metric_window(raw):
+    text = str(raw).strip()
+    parts = text.split(":")
+    if len(parts) != 2:
+        raise ValueError(f"--metric-window must be START:END with 0 <= START < END, got {raw!r}")
+    try:
+        start = int(parts[0].strip())
+        end = int(parts[1].strip())
+    except ValueError:
+        raise ValueError(f"--metric-window must be START:END with 0 <= START < END, got {raw!r}") from None
+    if start < 0 or end <= start:
+        raise ValueError(f"--metric-window must be START:END with 0 <= START < END, got {raw!r}")
+    return start, end
+
+
 def parse_int_csv(raw, name, minimum=1):
     values = []
     for part in str(raw).split(","):
@@ -1814,6 +1829,7 @@ def execute_single_run(
     is_sampled=False,
     sample_window_start=DEFAULT_SAMPLE_WINDOW_START,
     sample_window_end=DEFAULT_SAMPLE_WINDOW_END,
+    metric_window=None,
     note=None,
 ):
     game = Path(game_dir)
@@ -2090,6 +2106,18 @@ def execute_single_run(
     import_mib = int(settings["APS5_HOST_IMPORT_MIB"]) if settings.get("APS5_HOST_IMPORT_MIB", "").isdigit() else None
     vram_mib = int(settings["APS5_DEVICE_LOCAL_BUDGET_MIB"]) if settings.get("APS5_DEVICE_LOCAL_BUDGET_MIB", "").isdigit() else None
 
+    ms_per_flip = {
+        "180_200": span_ms_per_flip(flips_map, 180, 200),
+        "200_240": span_ms_per_flip(flips_map, 200, 240),
+        "240_300": span_ms_per_flip(flips_map, 240, 300),
+    }
+    extra_metric_text = ""
+    if metric_window is not None:
+        mw_start, mw_end = metric_window
+        mw_key = f"{mw_start}_{mw_end}"
+        ms_per_flip[mw_key] = span_ms_per_flip(flips_map, mw_start, mw_end)
+        if mw_key not in ("180_200", "200_240", "240_300"):
+            extra_metric_text = f", {mw_start}-{mw_end} {ms_per_flip[mw_key]}"
     result = {
         "run": run_dir.name,
         "run_dir": str(run_dir),
@@ -2111,11 +2139,7 @@ def execute_single_run(
         "cap_mib": guard_mib,
         "import_limit_mib": import_mib,
         "vram_budget_mib": vram_mib,
-        "ms_per_flip": {
-            "180_200": span_ms_per_flip(flips_map, 180, 200),
-            "200_240": span_ms_per_flip(flips_map, 200, 240),
-            "240_300": span_ms_per_flip(flips_map, 240, 300),
-        },
+        "ms_per_flip": ms_per_flip,
         "peak_mib": {
             "100": peak_up_to_flip(mem_rows, 100),
             "150": peak_up_to_flip(mem_rows, 150),
@@ -2160,7 +2184,7 @@ def execute_single_run(
         f"screenshots: {shot_count} (flips {result['shot_flips_captured']}, minimized {iconic_restores})",
         f"free commit before {free_before} MiB, peak private {overall_peak} MiB, headroom {result['headroom_mib']} MiB, lowest COMMIT_HEAD {min_head} MiB",
         f"last flip {result['last_flip']}, stopped by {stop_reason}, exit {exit_code}, {round(elapsed_s)} s",
-        f"ms per flip: 180-200 {result['ms_per_flip']['180_200']}, 200-240 {result['ms_per_flip']['200_240']}, 240-300 {result['ms_per_flip']['240_300']}",
+        f"ms per flip: 180-200 {result['ms_per_flip']['180_200']}, 200-240 {result['ms_per_flip']['200_240']}, 240-300 {result['ms_per_flip']['240_300']}{extra_metric_text}",
         f"commit: {fmt_unknown(commit)}",
         f"cache dir: {cache_dir}; cache key: {fmt_unknown(result['cache_key'])}",
         f"pipeline journal: pipelines={fmt_unknown(pipeline_journal['pipelines'])}, modules={fmt_unknown(pipeline_journal['modules'])}",
@@ -2219,6 +2243,7 @@ def build_parser():
     parser.add_argument("--stop-before-guard-mib", type=int, default=1024, help="Headroom MiB before guard to stop cleanly in import-sweep mode (default 1024)")
     parser.add_argument("--import-limits-gb", default="5,6,8", help="Comma-separated host-import limits in GB for import-sweep mode (default 5,6,8)")
     parser.add_argument("--target-flip", type=int, default=305, help="Target flip number to stop at (default 305)")
+    parser.add_argument("--metric-window", help="Optional extra flip span START:END (e.g. 305:420) added to ms_per_flip")
     parser.add_argument("--seconds", type=int, default=600, help="Per-run timeout in seconds (default 600)")
     parser.add_argument("--shot-flips", default="190,210,230,260,290", help="Fixed flip numbers at which to capture screenshots")
     parser.add_argument("--env-common", action="append", default=[], help="KEY=VALUE applied to all runs")
@@ -2263,6 +2288,7 @@ def main(argv=None):
         env_common = parse_kv_list(args.env_common)
         env_a = parse_kv_list(args.env_a)
         env_b = parse_kv_list(args.env_b)
+        metric_window = parse_metric_window(args.metric_window) if args.metric_window else None
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -2485,6 +2511,7 @@ def main(argv=None):
                     extra_env=run_env,
                     lock_wait_minutes=args.lock_wait_minutes,
                     is_warmup=False,
+                    **({"metric_window": metric_window} if metric_window is not None else {}),
                 )
                 run_key = res.get("cache_key")
                 if run_key not in (None, "", "unknown"):

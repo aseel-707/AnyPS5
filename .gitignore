@@ -107,6 +107,7 @@ downloads/
 !/cmake/IcuDataFilter.json
 !tools/titles.json
 !tools/cause_switches.json
+!tools/tests/fixtures/find_cause_menu_frame.json
 !tools/input-mapper/package.json
 
 !/assets/*.jpg
