@@ -5726,6 +5726,7 @@ MirrorStats MirrorCounters() {
         stats.heapMirrors += mirror->heap ? 1 : 0;
         stats.rangeMirrors += mirror->heap ? 0 : 1;
     }
+    stats.refreshes = state.refreshes;
     return stats;
 }
 
@@ -8051,17 +8052,19 @@ bool GuestBufferMemory::takeSpace(std::shared_ptr<const AddressSpace> current) {
         if (epochMirrors()) noteEpochMirrors(false, *space);
     }
     mirrorPublishes.clear();
-    struct PublishingScope {
-        explicit PublishingScope(std::vector<MirrorPublishEntry>& entries) { publishing = &entries; }
-        ~PublishingScope() { publishing = nullptr; }
-    };
-    const PublishingScope publishingScope(mirrorPublishes);
-    const auto checked = refreshHeapRuns(*space, blocks);
-    compareBlocks(blocks);
-    for (const auto& [run, collected] : checked) space->verified[run].store(collected, std::memory_order_relaxed);
-    if (!reuse && epoch != 0) {
-        space->refreshedEpoch.store(epoch, std::memory_order_relaxed);
-        space->refreshedProof.store(proof, std::memory_order_relaxed);
+    if (!reuse) {
+        struct PublishingScope {
+            explicit PublishingScope(std::vector<MirrorPublishEntry>& entries) { publishing = &entries; }
+            ~PublishingScope() { publishing = nullptr; }
+        };
+        const PublishingScope publishingScope(mirrorPublishes);
+        const auto checked = refreshHeapRuns(*space, blocks);
+        compareBlocks(blocks);
+        for (const auto& [run, collected] : checked) space->verified[run].store(collected, std::memory_order_relaxed);
+        if (epoch != 0) {
+            space->refreshedEpoch.store(epoch, std::memory_order_relaxed);
+            space->refreshedProof.store(proof, std::memory_order_relaxed);
+        }
     }
     {
         auto& state = Imports();
