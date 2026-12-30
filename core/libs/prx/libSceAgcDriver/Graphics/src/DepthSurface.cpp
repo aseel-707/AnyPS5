@@ -2121,6 +2121,7 @@ public:
         unitsTracked = false;
         unitGeneration.assign(count, 0);
         unitDrawn.assign(count, 0);
+        compareUnits.assign(count, false);
         guestSnapshot = std::make_shared<GuestSnapshot>();
         unitBacking.assign(count, 0);
         backingGeneration = 0;
@@ -2300,8 +2301,9 @@ public:
             if (changed.empty()) changed.assign(unitGeneration.size(), false);
             changed[unit] = true;
         };
-        std::vector<bool> compareUnits;
+        bool hasCompareUnits = false;
         if (collected == 0u) {
+            std::fill(compareUnits.begin(), compareUnits.end(), false);
             for (std::size_t unit = 0; unit < unitGeneration.size(); ++unit) {
                 const auto offset = unit * unitBytes;
                 const auto address = resource.baseAddress + offset;
@@ -2327,8 +2329,8 @@ public:
                     page += pageLength;
                 }
                 if (refused && (changed.empty() || !changed[unit])) {
-                    if (compareUnits.empty()) compareUnits.assign(unitGeneration.size(), false);
                     compareUnits[unit] = true;
+                    hasCompareUnits = true;
                 }
             }
             generation = GuestMemory::TrackerGeneration();
@@ -2346,7 +2348,7 @@ public:
             }
         }
         if (collected == 0u) {
-            if (anyUnit(compareUnits)) {
+            if (hasCompareUnits) {
                 for (std::size_t unit = 0; unit < compareUnits.size();) {
                     if (!compareUnits[unit]) {
                         ++unit;
@@ -2363,7 +2365,7 @@ public:
             }
             if (observed != nullptr && anyUnit(changed)) {
                 for (std::size_t unit = 0; unit < changed.size(); ++unit) {
-                    if (!changed[unit] || (unit < compareUnits.size() && compareUnits[unit])) continue;
+                    if (!changed[unit] || (hasCompareUnits && unit < compareUnits.size() && compareUnits[unit])) continue;
                     if (observed->empty()) *observed = guestSnapshot->bytes;
                     const auto offset = static_cast<std::size_t>(unit * unitBytes);
                     const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, bytes - offset));
@@ -2544,6 +2546,7 @@ public:
     std::uint64_t backingGeneration = 0;
     std::vector<std::uint64_t> unitGeneration;
     std::vector<std::uint64_t> unitDrawn;
+    std::vector<bool> compareUnits;
     std::uint64_t unitBytes = 0;
     std::uint64_t planeBytes = 0;
     std::uint64_t settledZeroMarks = 0;
