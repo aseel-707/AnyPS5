@@ -810,7 +810,7 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
 
 static FileStream* OpenStreamInternal(const char* filename, const char* mode, std::uint64_t* identityOut, bool requireSeekableRegular) {
     if (identityOut) *identityOut = 0;
-    if (!mode) throw std::runtime_error(std::string("fopen_nid_postfix: ") + FOPEN_MSG_NULL_ARG);
+    if (!mode) GuestFault_nid_no_patch("fopen_nid_postfix");
     [[maybe_unused]] const int callerErrno = errno;
     char first = 0;
     const bool readable = GuestCopyIn_nid_no_patch(&first, mode, sizeof(first));
