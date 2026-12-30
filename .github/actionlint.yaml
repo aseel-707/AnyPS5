@@ -1,3 +1,13 @@
 self-hosted-runner:
   labels:
     - anyps5
+paths:
+  .github/workflows/release.yml:
+    ignore:
+      - '^unexpected key "cache-mode" for "workflow" section\.'
+  .github/workflows/build-manual.yml:
+    ignore:
+      - '^unexpected key "cache-mode" for "job" section\.'
+  .github/workflows/build-closed-pr.yml:
+    ignore:
+      - '^constant expression "false" in condition\. remove the if: section$'
