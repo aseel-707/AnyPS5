@@ -995,6 +995,8 @@ int main() {
     {
         PadInput shared;
         Require(controllerSubsystemLive());
+        Require(SDL_GetHintBoolean(SDL_HINT_JOYSTICK_HIDAPI_PS4_RUMBLE, SDL_FALSE) == SDL_TRUE);
+        Require(SDL_GetHintBoolean(SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE, SDL_FALSE) == SDL_TRUE);
     }
     Require(controllerSubsystemLive());
 
