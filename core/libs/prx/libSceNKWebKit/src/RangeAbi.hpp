@@ -9,9 +9,7 @@
 
 namespace NKWebKit::WebCoreAbi {
 
-constexpr std::uint32_t NodeFlagIsCharacterData = 1u << 0;
 constexpr std::uint32_t NodeFlagIsTextNode = 1u << 1;
-constexpr std::uint32_t NodeFlagIsDocumentNode = 1u << 8;
 
 constexpr std::int32_t NodeTypeElement = 1;
 constexpr std::int32_t NodeTypeText = 3;
@@ -38,10 +36,6 @@ constexpr std::int16_t RangeCompareNodeAfter = 1;
 constexpr std::int16_t RangeCompareNodeBeforeAndAfter = 2;
 constexpr std::int16_t RangeCompareNodeInside = 3;
 
-struct CharacterData : Node {
-    NKWebKit::WtfAbi::StringImpl* data;
-};
-
 struct OptionalUnsigned {
     bool engaged;
     std::uint32_t value;
@@ -65,7 +59,7 @@ struct RangeException {
     NKWebKit::WtfAbi::StringImpl* message;
 };
 
-struct ExceptionOrVoid {
+struct RangeExceptionOrVoid {
     union {
         RangeException exception;
     };
@@ -119,11 +113,11 @@ static_assert(alignof(RangeException) == 8);
 static_assert(offsetof(RangeException, code) == 0);
 static_assert(offsetof(RangeException, message) == 8);
 
-static_assert(sizeof(ExceptionOrVoid) == 24);
-static_assert(alignof(ExceptionOrVoid) == 8);
-static_assert(offsetof(ExceptionOrVoid, exception) == 0);
-static_assert(offsetof(ExceptionOrVoid, hasValue) == 16);
-static_assert(std::is_trivially_copyable_v<ExceptionOrVoid>);
+static_assert(sizeof(RangeExceptionOrVoid) == 24);
+static_assert(alignof(RangeExceptionOrVoid) == 8);
+static_assert(offsetof(RangeExceptionOrVoid, exception) == 0);
+static_assert(offsetof(RangeExceptionOrVoid, hasValue) == 16);
+static_assert(std::is_trivially_copyable_v<RangeExceptionOrVoid>);
 
 static_assert(sizeof(ExceptionOrInt16) == 24);
 static_assert(alignof(ExceptionOrInt16) == 8);

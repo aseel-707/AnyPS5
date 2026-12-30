@@ -36,7 +36,7 @@ using NKWebKit::WebCoreAbi::ExceptionCodeNotSupportedError;
 using NKWebKit::WebCoreAbi::ExceptionCodeWrongDocumentError;
 using NKWebKit::WebCoreAbi::ExceptionOrBool;
 using NKWebKit::WebCoreAbi::ExceptionOrInt16;
-using NKWebKit::WebCoreAbi::ExceptionOrVoid;
+using NKWebKit::WebCoreAbi::RangeExceptionOrVoid;
 using NKWebKit::WebCoreAbi::Node;
 using NKWebKit::WebCoreAbi::NodeFlagIsCharacterData;
 using NKWebKit::WebCoreAbi::NodeFlagIsContainerNode;
@@ -321,7 +321,7 @@ void TestLifecycleAndClone() {
 
         _ZN7WebCore5Range6detachEv(range.ptr);
 
-        ExceptionOrVoid ex{};
+        RangeExceptionOrVoid ex{};
         Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&ex, range.ptr, t1) == &ex);
         Require(ex.hasValue);
 
@@ -359,7 +359,7 @@ void TestSetStartEndCollapseAndSelection() {
     DomFixture::Append(otherDoc, otherText);
 
     ScopedRange range(doc);
-    ExceptionOrVoid ex{};
+    RangeExceptionOrVoid ex{};
 
     t1->refCountAndParentBit += OneRef;
     Node* refStart = t1;
@@ -501,7 +501,7 @@ void TestComparisonsAndPredicates() {
     ScopedRange rInner(doc);
     ScopedRange rOther(otherDoc);
 
-    ExceptionOrVoid voidEx{};
+    RangeExceptionOrVoid voidEx{};
     Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&voidEx, rOuter.ptr, root) == &voidEx && voidEx.hasValue);
     Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&voidEx, rInner.ptr, mid) == &voidEx && voidEx.hasValue);
     Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&voidEx, rOther.ptr, otherEl) == &voidEx && voidEx.hasValue);
@@ -628,7 +628,7 @@ void TestToString() {
     Require(str != nullptr && str->length == 0);
     Release(str);
 
-    ExceptionOrVoid ex{};
+    RangeExceptionOrVoid ex{};
     t1->refCountAndParentBit += OneRef;
     Node* s = t1;
     Require(_ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(&ex, range.ptr, &s, 1) == &ex && ex.hasValue);
@@ -720,7 +720,7 @@ void TestLargeChildListValidation() {
     }
 
     ScopedRange range(doc);
-    ExceptionOrVoid ex{};
+    RangeExceptionOrVoid ex{};
     parent->refCountAndParentBit += OneRef;
     Node* startRef = parent;
     Require(_ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(&ex, range.ptr, &startRef, 0) == &ex);
@@ -752,7 +752,7 @@ void TestConcurrency() {
                     _ZNK7WebCore5Range8toStringEv(&emptyStr, r.ptr);
                     if (!emptyStr || emptyStr->length != 0) failed.store(true);
                     Release(emptyStr);
-                    ExceptionOrVoid ex{};
+                    RangeExceptionOrVoid ex{};
                     _ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&ex, r.ptr, txt);
                     if (!ex.hasValue) failed.store(true);
                     StringImpl* str = nullptr;
@@ -780,13 +780,13 @@ void TestGuestFaultsAndUnimplementedStubs() {
     auto* unmappedNode = reinterpret_cast<Node*>(std::uintptr_t{0x20});
     ReadOnlyPage roPage;
     auto* roRangePtr = reinterpret_cast<Range**>(roPage.Address());
-    auto* roVoidEx = reinterpret_cast<ExceptionOrVoid*>(roPage.Address());
+    auto* roVoidEx = reinterpret_cast<RangeExceptionOrVoid*>(roPage.Address());
     auto* roIntEx = reinterpret_cast<ExceptionOrInt16*>(roPage.Address());
     auto* roBoolEx = reinterpret_cast<ExceptionOrBool*>(roPage.Address());
     auto* roStr = reinterpret_cast<StringImpl**>(roPage.Address());
 
     Range* outRange = nullptr;
-    ExceptionOrVoid voidEx{};
+    RangeExceptionOrVoid voidEx{};
     ExceptionOrInt16 intEx{};
     ExceptionOrBool boolEx{};
     StringImpl* strOut = nullptr;
@@ -900,7 +900,7 @@ ReentrantCallbackState gReentrantState{};
 std::int32_t APS5_VABI ReentrantNodeType(const Node*) {
     if (gReentrantState.calls == 0) {
         ++gReentrantState.calls;
-        ExceptionOrVoid innerEx{};
+        RangeExceptionOrVoid innerEx{};
         if (gReentrantState.otherRange && gReentrantState.targetNode) {
             Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&innerEx, gReentrantState.otherRange, gReentrantState.targetNode) == &innerEx);
             Require(innerEx.hasValue);
@@ -929,7 +929,7 @@ void TestReentrantNodeTypeCallback() {
     ScopedRange rangeB(doc);
 
     gReentrantState = ReentrantCallbackState{rangeB.ptr, rangeA.ptr, el2, 0};
-    ExceptionOrVoid ex{};
+    RangeExceptionOrVoid ex{};
     Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&ex, rangeA.ptr, el1) == &ex && ex.hasValue);
     Require(gReentrantState.calls == 1);
     Require(rangeB.ptr->start.containerNode == el2 && rangeB.ptr->end.containerNode == el2);
@@ -960,7 +960,7 @@ void TestConcurrentRangeAndTreeWalkerRefCounts() {
     std::atomic<bool> failed{false};
     std::thread rangeThread([&] {
         for (int i = 0; i < 400; ++i) {
-            ExceptionOrVoid ex{};
+            RangeExceptionOrVoid ex{};
             Node* target = (i % 2 == 0) ? shared : other;
             if (_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&ex, range.ptr, target) != &ex || !ex.hasValue) {
                 failed.store(true);
@@ -979,7 +979,7 @@ void TestConcurrentRangeAndTreeWalkerRefCounts() {
     Require(!failed.load());
 
     _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker, doc);
-    ExceptionOrVoid resetEx{};
+    RangeExceptionOrVoid resetEx{};
     Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&resetEx, range.ptr, doc) == &resetEx && resetEx.hasValue);
     _ZN7WebCore5Range8collapseEb(range.ptr, true);
     Require(shared->refCountAndParentBit == initialSharedRef);
@@ -1018,7 +1018,7 @@ void TestConcurrentRangeToStringAndStorageMapRetain() {
     DomFixture::Append(doc, text);
 
     ScopedRange range(doc);
-    ExceptionOrVoid ex{};
+    RangeExceptionOrVoid ex{};
     Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&ex, range.ptr, text) == &ex && ex.hasValue);
 
     StringImpl* str = nullptr;
@@ -1079,7 +1079,7 @@ void TestConcurrentRangeToStringJsonAndIcuRetain() {
     DomFixture::Append(doc, text);
 
     ScopedRange range(doc);
-    ExceptionOrVoid ex{};
+    RangeExceptionOrVoid ex{};
     Require(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(&ex, range.ptr, text) == &ex && ex.hasValue);
 
     StringImpl* str = nullptr;
