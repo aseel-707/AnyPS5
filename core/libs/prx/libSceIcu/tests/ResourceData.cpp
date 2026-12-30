@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/Identified.hpp"
+#include "prx/libSceIcu/DataInfo.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <array>
@@ -21,31 +22,47 @@
 #include <unistd.h>
 #endif
 
+struct ResourceData {
+    void* data;
+    const std::int32_t* pRoot;
+    const std::uint16_t* p16BitUnits;
+    const char* poolBundleKeys;
+    std::uint32_t rootRes;
+    std::int32_t localKeyLimit;
+    const std::uint16_t* poolBundleStrings;
+    std::int32_t poolStringIndexLimit;
+    std::int32_t poolStringIndex16Limit;
+    std::int8_t noFallback;
+    std::int8_t isPoolBundle;
+    std::int8_t usesPoolBundle;
+    std::int8_t useNativeStrcmp;
+};
+
 namespace {
 
 constexpr std::uint32_t BogusResource = 0xffffffffu;
 constexpr std::int32_t InvalidFormatError = 3;
 
 static_assert(std::is_same_v<decltype(&res_read_nid_postfix),
-    void (APS5_VABI*)(Icu::ResourceData*, const Icu::DataInfo*, const void*, std::int32_t, std::int32_t*)>);
+    void (APS5_VABI*)(ResourceData*, const void*, const void*, std::int32_t, std::int32_t*)>);
 static_assert(std::is_same_v<decltype(&res_countArrayItems_nid_postfix),
-    std::int32_t (APS5_VABI*)(const Icu::ResourceData*, std::uint32_t)>);
+    std::int32_t (APS5_VABI*)(const ResourceData*, std::uint32_t)>);
 static_assert(std::is_same_v<decltype(&res_getArrayItem_nid_postfix),
-    std::uint32_t (APS5_VABI*)(const Icu::ResourceData*, std::uint32_t, std::int32_t)>);
+    std::uint32_t (APS5_VABI*)(const ResourceData*, std::uint32_t, std::int32_t)>);
 static_assert(std::is_same_v<decltype(&res_getTableItemByIndex_nid_postfix),
-    std::uint32_t (APS5_VABI*)(const Icu::ResourceData*, std::uint32_t, std::int32_t, const char**)>);
+    std::uint32_t (APS5_VABI*)(const ResourceData*, std::uint32_t, std::int32_t, const char**)>);
 static_assert(std::is_same_v<decltype(&res_getTableItemByKey_nid_postfix),
-    std::uint32_t (APS5_VABI*)(const Icu::ResourceData*, std::uint32_t, std::int32_t*, const char**)>);
+    std::uint32_t (APS5_VABI*)(const ResourceData*, std::uint32_t, std::int32_t*, const char**)>);
 static_assert(std::is_same_v<decltype(&res_getResource_nid_postfix),
-    std::uint32_t (APS5_VABI*)(const Icu::ResourceData*, const char*)>);
+    std::uint32_t (APS5_VABI*)(const ResourceData*, const char*)>);
 static_assert(std::is_same_v<decltype(&res_getStringNoTrace_nid_postfix),
-    const char16_t* (APS5_VABI*)(const Icu::ResourceData*, std::uint32_t, std::int32_t*)>);
+    const char16_t* (APS5_VABI*)(const ResourceData*, std::uint32_t, std::int32_t*)>);
 static_assert(std::is_same_v<decltype(&res_getAlias_nid_postfix),
-    const char16_t* (APS5_VABI*)(const Icu::ResourceData*, std::uint32_t, std::int32_t*)>);
+    const char16_t* (APS5_VABI*)(const ResourceData*, std::uint32_t, std::int32_t*)>);
 static_assert(std::is_same_v<decltype(&res_getBinaryNoTrace_nid_postfix),
-    const std::uint8_t* (APS5_VABI*)(const Icu::ResourceData*, std::uint32_t, std::int32_t*)>);
+    const std::uint8_t* (APS5_VABI*)(const ResourceData*, std::uint32_t, std::int32_t*)>);
 static_assert(std::is_same_v<decltype(&res_getIntVectorNoTrace_nid_postfix),
-    const std::int32_t* (APS5_VABI*)(const Icu::ResourceData*, std::uint32_t, std::int32_t*)>);
+    const std::int32_t* (APS5_VABI*)(const ResourceData*, std::uint32_t, std::int32_t*)>);
 
 [[noreturn]] void Fail(const char* message) {
     std::fprintf(stderr, "libSceIcu ResourceData: %s\n", message);
@@ -201,7 +218,7 @@ void PutU16String(std::int32_t* root, std::size_t wordOffset, const char16_t* te
 struct BundleFixture {
     MappedPage page;
     std::int32_t* root = nullptr;
-    Icu::ResourceData* resData = nullptr;
+    ResourceData* resData = nullptr;
     Icu::DataInfo* info = nullptr;
     std::int32_t* status = nullptr;
     std::int32_t* lengthOut = nullptr;
@@ -224,7 +241,7 @@ struct BundleFixture {
 
     BundleFixture() {
         root = page.At<std::int32_t>(0);
-        resData = page.At<Icu::ResourceData>(2048);
+        resData = page.At<ResourceData>(2048);
         info = page.At<Icu::DataInfo>(2240);
         status = page.At<std::int32_t>(2304);
         lengthOut = page.At<std::int32_t>(2320);
@@ -443,7 +460,7 @@ void TestGuestPointersAndHostWrite() {
     auto* roLen = roPage.At<std::int32_t>(0);
     *roLen = 77;
     roPage.SetReadOnly();
-    auto* scratchResData = fx.page.At<Icu::ResourceData>(2560);
+    auto* scratchResData = fx.page.At<ResourceData>(2560);
     RequireThrows([&] { res_read_nid_postfix(nullptr, fx.info, fx.root, 140 * 4, fx.status); }, "null pResData faults");
     RequireThrows([&] { res_read_nid_postfix(scratchResData, fx.info, fx.root, 140 * 4, nullptr); }, "null errorCode faults");
     RequireThrows([&] { res_countArrayItems_nid_postfix(nullptr, fx.resArray); }, "null pResData count faults");
@@ -525,8 +542,8 @@ void TestBoundaryPageFaults() {
     Require(*fx.status == InvalidFormatError,
         "res_read returns U_INVALID_FORMAT_ERROR when length < bundleTop * 4 before guard page");
 
-    auto* badData = fx.page.At<Icu::ResourceData>(2688);
-    *badData = Icu::ResourceData{};
+    auto* badData = fx.page.At<ResourceData>(2688);
+    *badData = ResourceData{};
     badData->pRoot = gp.GuardStart<std::int32_t>();
     badData->p16BitUnits = gp.GuardStart<std::uint16_t>();
     badData->poolBundleStrings = gp.GuardStart<std::uint16_t>();
@@ -555,7 +572,7 @@ void TestBoundaryPageFaults() {
     auto* unterminatedU16 = gp.EndMinus<char16_t>(4);
     unterminatedU16[0] = u'A';
     unterminatedU16[1] = u'B';
-    *badData = Icu::ResourceData{};
+    *badData = ResourceData{};
     badData->p16BitUnits = reinterpret_cast<const std::uint16_t*>(unterminatedU16);
     RequireThrows([&] {
         res_getStringNoTrace_nid_postfix(badData, MakeRes(6, 0), fx.lengthOut);
@@ -576,7 +593,7 @@ void TestBoundaryPageFaults() {
 
     auto* tailArr = gp.EndMinus<std::int32_t>(4);
     *tailArr = 2;
-    *badData = Icu::ResourceData{};
+    *badData = ResourceData{};
     badData->pRoot = tailArr - 1;
     RequireThrows([&] {
         res_getArrayItem_nid_postfix(badData, MakeRes(8, 1), 0);
@@ -613,7 +630,7 @@ void TestBoundaryPageFaults() {
     poolTable16[0] = 1;
     poolTable16[1] = 0;
     poolTable16[2] = 1;
-    *badData = Icu::ResourceData{};
+    *badData = ResourceData{};
     badData->p16BitUnits = poolTable16;
     badData->poolBundleKeys = unterminatedKey;
     badData->localKeyLimit = 0;
