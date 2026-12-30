@@ -464,6 +464,10 @@ if(BUILD_TESTING)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set_tests_properties(guest_kernel_sys_paths_readlink_remounts guest_kernel_sys_paths_readlink_remounts_patched
             PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+        if(ANYPS5_ENABLE_ASAN)
+            set_tests_properties(guest_kernel_sys_paths_readlink_remounts guest_kernel_sys_paths_readlink_remounts_patched
+                PROPERTIES TIMEOUT 300)
+        endif()
     endif()
 
     add_test_executable(guest_kernel_mapper_export_parity_tests tests/GuestKernelMapperExportParity.cpp)

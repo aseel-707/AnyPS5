@@ -78,14 +78,12 @@ struct GuardRegion {
         unmapped = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE, PAGE_NOACCESS));
         Require(unmapped != nullptr, "Windows reserve-only unmapped page");
 #else
-        void* mapped = mmap(nullptr, pageSize * 5, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         Require(mapped != MAP_FAILED, "POSIX mmap");
         base = static_cast<std::uint8_t*>(mapped);
         Require(mprotect(base + pageSize, pageSize, PROT_NONE) == 0, "POSIX guard page");
         Require(mprotect(base + pageSize * 2, pageSize, PROT_READ) == 0, "POSIX read-only page");
-        Require(mprotect(base + pageSize * 4, pageSize, PROT_NONE) == 0, "POSIX sentinel page");
-        Require(munmap(base + pageSize * 3, pageSize) == 0, "POSIX unmapped page");
-        unmapped = base + pageSize * 3;
+        unmapped = reinterpret_cast<std::uint8_t*>(pageSize);
 #endif
     }
 
@@ -94,10 +92,7 @@ struct GuardRegion {
         if (unmapped != nullptr) VirtualFree(unmapped, 0, MEM_RELEASE);
         if (base != nullptr) VirtualFree(base, 0, MEM_RELEASE);
 #else
-        if (base != nullptr) {
-            munmap(base, pageSize * 3);
-            munmap(base + pageSize * 4, pageSize);
-        }
+        if (base != nullptr) munmap(base, pageSize * 3);
 #endif
     }
 
