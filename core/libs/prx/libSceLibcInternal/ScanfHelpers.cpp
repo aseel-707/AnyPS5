@@ -257,13 +257,13 @@ int StoreFloatFromToken(DinkumScanfState& state, const std::string& token, const
     if (state.noconv == '\0') {
         void* dest = PopGuestVaPointer(state.va, func);
         if (state.qual == 'l') {
-            const double value = strtod_nid_postfix(token.c_str(), nullptr);
+            const double value = strtod_nid_no_patch(token.c_str(), nullptr);
             WriteGuest(dest, value, func);
         } else if (state.qual == 'L') {
             const long double value = strtold_nid_postfix(token.c_str(), nullptr);
             WriteGuest(dest, value, func);
         } else {
-            const float value = strtof_nid_postfix(token.c_str(), nullptr);
+            const float value = strtof_nid_no_patch(token.c_str(), nullptr);
             WriteGuest(dest, value, func);
         }
         state.stored = 1;

@@ -77,7 +77,7 @@ void StoreState(DinkumPrintfState* px, const DinkumPrintfState& state, const cha
 }
 
 char LocaleDecimalPoint() {
-    const auto* conv = localeconv_nid_postfix();
+    const auto* conv = localeconv_nid_no_patch();
     if (conv == nullptr || conv->decimal_point == nullptr || conv->decimal_point[0] == '\0') {
         return '.';
     }
