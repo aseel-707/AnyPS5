@@ -135,6 +135,7 @@ void Driver::completeSubmission(std::uint64_t serial, std::uint64_t received, st
                 driver.queue0Deferred.erase(serial);
                 driver.markCompleted(serial);
                 driver.forgetUnfinishedWrites(driver.workers.at(0), labelWrites);
+                driver.retireLabelStores(0, labelWrites);
                 const auto found = std::find(driver.queue0Uncommitted.begin(), driver.queue0Uncommitted.end(), received);
                 if (found != driver.queue0Uncommitted.end()) driver.queue0Uncommitted.erase(found);
                 notify = driver.idleWaiters != 0 || driver.orderHolders.load(std::memory_order_acquire) != 0 || completionsPending();
@@ -428,6 +429,7 @@ void Driver::run(std::uint32_t id) noexcept {
                     }
                     markCompleted(submission.serial);
                     forgetUnfinishedWrites(worker, submission);
+                    retireLabelStores(id, submission.labelWrites);
                 }
                 workers.at(id).executing = false;
                 if (id == 0) queue0Executing = 0;

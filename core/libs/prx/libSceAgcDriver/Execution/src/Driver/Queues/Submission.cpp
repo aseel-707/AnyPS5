@@ -532,17 +532,22 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
     std::ranges::stable_sort(segments, {}, &Submission::IndirectSegment::start);
     submission.indirectSegments = std::move(segments);
     std::set<std::uint64_t> written;
+    std::vector<std::uint64_t> stores;
     for (std::size_t cursor = 0; cursor < expanded.commands.size(); cursor += Pm4::FillerPacket(expanded.commands[cursor]) ? 1u : Pm4::PacketWords(expanded.commands[cursor])) {
         if (Pm4::FillerPacket(expanded.commands[cursor])) continue;
-        collectLabelDwords(std::span<const std::uint32_t>(expanded.commands).subspan(cursor, std::min<std::size_t>(Pm4::PacketWords(expanded.commands[cursor]), expanded.commands.size() - cursor)), written);
+        std::set<std::uint64_t> packetDwords;
+        collectLabelDwords(std::span<const std::uint32_t>(expanded.commands).subspan(cursor, std::min<std::size_t>(Pm4::PacketWords(expanded.commands[cursor]), expanded.commands.size() - cursor)), packetDwords);
+        stores.insert(stores.end(), packetDwords.begin(), packetDwords.end());
+        written.merge(packetDwords);
     }
     if (!written.empty()) {
         std::lock_guard lock(mutex);
         auto& worker = workers[submission.queue];
-        for (const auto dword : written) {
+        for (const auto dword : stores) {
             submission.labelWrites.push_back(dword);
             ++worker.unfinishedWrites[dword];
         }
+        scheduleLabelStores(submission.queue, stores);
         const auto after = segment.start + expanded.commands.size();
         std::erase_if(submission.heldAtSubmit, [&](std::size_t cursor) { return cursor >= after && awaitsAny(submission.commands, cursor, written); });
         for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written); });
@@ -1143,11 +1148,14 @@ void Driver::executeCommandsAt(Submission& stalled, PerformanceTimer& timing, bo
         checkStopping();
         auto& worker = workers.at(tail.queue);
         if (rewritten) {
-            forgetUnfinishedWrites(worker, std::exchange(stalled.labelWrites, {}));
+            const auto replaced = std::exchange(stalled.labelWrites, {});
+            forgetUnfinishedWrites(worker, replaced);
+            retireLabelStores(tail.queue, replaced);
             tail.progress = stalled.progress;
         }
         reserveOutputs(tail, nullptr, rewritten ? &stalled.rootWaits : nullptr);
         for (const auto dword : tail.labelWrites) ++worker.unfinishedWrites[dword];
+        scheduleLabelStores(tail.queue, tail.labelWrites);
         const std::set<std::uint64_t> written(tail.labelWrites.begin(), tail.labelWrites.end());
         if (!written.empty()) {
             for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written); });
@@ -1544,6 +1552,7 @@ void Driver::enqueue(Submission submission) {
     }
     auto& worker = workers[queue];
     for (const auto dword : submission.labelWrites) ++worker.unfinishedWrites[dword];
+    scheduleLabelStores(queue, submission.labelWrites);
     worker.pending.push_back(std::move(submission));
     worker.queued.fetch_add(1, std::memory_order_acq_rel);
     if (!worker.thread.joinable()) worker.thread = Libc::StartHostThread([this, queue] {
@@ -1589,8 +1598,10 @@ void Driver::noteHeldAtSubmit(Submission& submission, std::size_t cursor) {
         if (std::find(submission.labelWrites.begin(), submission.labelWrites.end(), dword) != submission.labelWrites.end()) return;
         if (worker != workers.end() && worker->second.unfinishedWrites.contains(dword)) return;
     }
-    if (!Pm4::WaitComparesValue(packet, Pm4::LoadLabel(address, bytes))) return;
+    const auto satisfied = [&] { return Pm4::WaitComparesValue(packet, Pm4::LoadLabel(address, bytes)); };
+    if (!satisfied()) return;
     if (std::any_of(submission.storedRanges.begin(), submission.storedRanges.end(), [&](const auto& range) { return range.first < address + bytes && address < range.second; })) return;
+    if (crossQueueLabelWaits() && (labelStoreAhead(packet, address, bytes) || !satisfied())) return;
     submission.heldAtSubmit.insert(cursor);
 }
 

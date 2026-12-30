@@ -38,6 +38,16 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_small_copy_sync PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_cross_queue_label_waits COMMAND agc_driver_tests --cross-queue-label-waits)
+    set_tests_properties(agc_driver_cross_queue_label_waits PROPERTIES TIMEOUT 60 ENVIRONMENT "APS5_CROSS_QUEUE_LABEL_WAITS=1")
+    add_test(NAME agc_driver_unlanded_label_reset COMMAND agc_driver_tests --unlanded-label-reset)
+    add_test(NAME agc_driver_label_waits_enabled COMMAND agc_driver_tests)
+    set_tests_properties(agc_driver_unlanded_label_reset agc_driver_label_waits_enabled PROPERTIES TIMEOUT 120
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_CROSS_QUEUE_LABEL_WAITS=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_cross_queue_label_waits agc_driver_unlanded_label_reset agc_driver_label_waits_enabled PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     agc_add_default_test(agc_driver_tests)
     set_tests_properties(agc_driver_draw_pipeline_trace PROPERTIES
             ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_PIPELINED_DRAWS=8;APS5_TRACE_FRAMES=0:1;APS5_TRACE_EVENTS=64" TIMEOUT 30)

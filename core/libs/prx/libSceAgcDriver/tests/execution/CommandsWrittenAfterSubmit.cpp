@@ -44,6 +44,11 @@ struct DriverTestAccess {
         std::lock_guard lock(driver.mutex);
         return driver.idleWaiters != 0;
     }
+    static bool NoLabelStoresAhead() {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.labelStoresMutex);
+        return driver.labelStoresAhead.Empty();
+    }
 };
 
 }
@@ -732,7 +737,7 @@ int RunAll(std::string& failure) {
         {"a first rendering wait a dispatch wrote for a buffer a later submission flips", 2, false, true, true, {}},
         {"the next rendering wait a dispatch wrote for that buffer", 2, false, true, true, {1}},
     }};
-    const std::array<std::function<void()>, 23> waits{
+    const std::array<std::function<void()>, 24> waits{
         [&] { RunComputeWait(programs[cases.size()], memory); },
         [&] { RunLaterWait(&programs[cases.size() + 1], memory, false); },
         [&] { RunLaterWait(&programs[cases.size() + 2], memory, true); },
@@ -755,6 +760,10 @@ int RunAll(std::string& failure) {
         [&] { RunRewrittenFlip(programs[cases.size() + 11], memory, output, true); },
         [&] { RunRewrittenFlip(programs[cases.size() + 12], memory, output, false); },
         [&] { RunStoreOfSubmissionBefore(memory, false); },
+        [] {
+            AgcDriverWaitIdle_nid_postfix();
+            if (!AgcDriver::DriverDetail::DriverTestAccess::NoLabelStoresAhead()) throw std::runtime_error("completed submissions left label stores counted");
+        },
         [&] { RunUnmappedRoot(memory, failure); },
     };
     for (const auto& run : waits) {

@@ -58,6 +58,17 @@ struct DriverTestAccess {
         const auto slot = queue == 0 ? 0 : queue - 0x20 + 1;
         return driver.awaitedSlots[slot].address.load(std::memory_order_acquire);
     }
+    static bool NewestLabelStoreIs(const volatile std::uint32_t* address, std::uint32_t value) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.labelStoresMutex);
+        const auto found = driver.labelStores.find(reinterpret_cast<std::uintptr_t>(address));
+        return found != driver.labelStores.end() && found->second.front().value == value;
+    }
+    static bool NoLabelStoresAhead() {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.labelStoresMutex);
+        return driver.labelStoresAhead.Empty();
+    }
 };
 
 }
@@ -488,6 +499,122 @@ void testLabelHeldAtSubmission() {
     AgcDriverWaitIdle_nid_postfix();
 }
 
+std::uint32_t loadHost(const volatile std::uint32_t* address) {
+    return std::atomic_ref(*const_cast<std::uint32_t*>(address)).load(std::memory_order_acquire);
+}
+
+void storeHost(volatile std::uint32_t* address, std::uint32_t value) {
+    std::atomic_ref(*const_cast<std::uint32_t*>(address)).store(value, std::memory_order_release);
+}
+
+void checkWaitBlocks(std::uint32_t queue, const volatile std::uint32_t* label, const volatile std::uint32_t* done, const char* message) {
+    const auto start = std::chrono::steady_clock::now();
+    while (AgcDriver::DriverDetail::DriverTestAccess::AwaitedAddress(queue) != reinterpret_cast<std::uintptr_t>(label)) {
+        check(loadHost(done) == 0, message);
+        check(std::chrono::steady_clock::now() - start < std::chrono::seconds(10), "the consumer never reached its label wait");
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    check(loadHost(done) == 0, message);
+}
+
+void testLabelStoresAheadCounts() {
+    AgcDriver::DriverDetail::LabelStoresAhead ahead;
+    ahead.Schedule(0, 0x1000);
+    ahead.Schedule(0, 0x1000);
+    ahead.Execute(0x20, 0x1000);
+    ahead.Execute(0, 0x1000);
+    check(ahead.Unexecuted(0x1000) && !ahead.Unexecuted(0x1004), "the second of two stores to a label was not counted");
+    ahead.Execute(0, 0x1000);
+    check(!ahead.Unexecuted(0x1000) && !ahead.Empty(), "executed stores still count as unexecuted");
+    ahead.Schedule(0x20, 0x1000);
+    check(ahead.Unexecuted(0x1000), "a second queue's store was not counted");
+    ahead.Retire(0, 0x1000);
+    ahead.Retire(0, 0x1000);
+    check(ahead.Unexecuted(0x1000), "retiring one queue dropped another queue's store");
+    ahead.Retire(0x20, 0x1000);
+    check(!ahead.Unexecuted(0x1000) && ahead.Empty(), "a retired store that was skipped still counts");
+    ahead.Schedule(0, 0x1000);
+    ahead.Schedule(0, 0x1000);
+    ahead.Retire(0, 0x1000);
+    check(ahead.Unexecuted(0x1000), "a skipped store of a retired submission hid the next submission's store");
+    ahead.Execute(0, 0x1000);
+    check(!ahead.Unexecuted(0x1000), "a skipped store of a retired submission outlived it");
+}
+
+void testEarlierFrameValueBehindPendingReset(std::size_t resetWord, bool wide) {
+    alignas(64) static volatile std::uint32_t producerGate = 0, consumerGate = 0, reset = 0, done = 0;
+    alignas(64) static volatile std::uint32_t label[2] = {0, 0};
+    for (auto* word : {&producerGate, &consumerGate, &reset, &done, &label[0], &label[1]}) storeHost(word, 0);
+    auto* const word = &label[resetWord];
+    submit(0, commands(writeData(word, 1)));
+    AgcDriverWaitIdle_nid_postfix();
+    check(loadHost(word) == 1, "the earlier frame's store never landed");
+    submit(0, commands(waitEqual(&producerGate, 1), writeData(word, 0), writeData(&reset, 1)));
+    if (wide) submit(0x20, commands(waitEqual(&consumerGate, 1), waitEqual64(label, 1ull << (resetWord * 32u), ~0ull), writeData(&done, 1)));
+    else submit(0x20, commands(waitEqual(&consumerGate, 1), waitEqual(word, 1), writeData(&done, 1)));
+    storeHost(&producerGate, 1);
+    waitFor(&reset, 1, "queue 0 never reset the label");
+    waitFor(word, 0, "the label reset never landed");
+    storeHost(&consumerGate, 1);
+    checkWaitBlocks(0x20, wide ? label : word, &done, "a wait passed on an earlier frame's value while another queue's reset was pending");
+    submit(0, commands(writeData(word, 1)));
+    waitFor(&done, 1, "the consumer did not resume after the label's new store");
+    AgcDriverWaitIdle_nid_postfix();
+}
+
+void testEarlierFrameStoreBehindPendingStore() {
+    alignas(64) static volatile std::uint32_t producerGate = 0, consumerGate = 0, label = 0, done = 0;
+    submit(0, commands(writeData(&label, 1)));
+    AgcDriverWaitIdle_nid_postfix();
+    submit(0, commands(waitEqual(&producerGate, 1), writeData(&label, 1)));
+    submit(0x20, commands(waitEqual(&consumerGate, 1), waitEqual(&label, 1), writeData(&done, 1)));
+    storeHost(&label, 0);
+    storeHost(&consumerGate, 1);
+    checkWaitBlocks(0x20, &label, &done, "a wait passed on another queue's store from an earlier frame while its next store was pending");
+    storeHost(&producerGate, 1);
+    waitFor(&done, 1, "the consumer did not resume after the pending store");
+    AgcDriverWaitIdle_nid_postfix();
+}
+
+void testExecutedStoreOfBusySubmission() {
+    alignas(64) static volatile std::uint32_t producerGate = 0, consumerGate = 0, label = 0, stored = 0, done = 0;
+    submit(0, commands(writeData(&label, 1), writeData(&stored, 1), waitEqual(&producerGate, 1)));
+    waitFor(&stored, 1, "the producer never stored the label");
+    submit(0x20, commands(waitEqual(&consumerGate, 1), waitEqual(&label, 1), writeData(&done, 1)));
+    storeHost(&label, 0);
+    storeHost(&consumerGate, 1);
+    check(waitFor(&done, 1, "a label another queue had already stored did not satisfy the wait") < std::chrono::milliseconds(500), "a label another queue had already stored did not satisfy the wait at once");
+    storeHost(&producerGate, 1);
+    AgcDriverWaitIdle_nid_postfix();
+}
+
+void testResetBehindExecutedStore() {
+    alignas(64) static volatile std::uint32_t producerGate = 0, consumerGate = 0, label = 0, stored = 0, reset = 0, done = 0;
+    submit(0, commands(writeData(&label, 1), writeData(&stored, 1), waitEqual(&producerGate, 1), writeData(&label, 0), writeData(&reset, 1)));
+    waitFor(&stored, 1, "the producer never stored the label");
+    submit(0x20, commands(waitEqual(&consumerGate, 1), waitEqual(&label, 1), writeData(&done, 1)));
+    storeHost(&producerGate, 1);
+    waitFor(&reset, 1, "the producer never reset the label");
+    waitFor(&label, 0, "the label reset never landed");
+    storeHost(&consumerGate, 1);
+    checkWaitBlocks(0x20, &label, &done, "a wait passed while the submission that had stored its label was still going to reset it");
+    submit(0, commands(writeData(&label, 1)));
+    waitFor(&done, 1, "the consumer did not resume after the label's new store");
+    AgcDriverWaitIdle_nid_postfix();
+}
+
+void testCrossQueueLabelWaits() {
+    testLabelStoresAheadCounts();
+    testExecutedStoreOfBusySubmission();
+    testEarlierFrameValueBehindPendingReset(0, false);
+    testEarlierFrameValueBehindPendingReset(0, true);
+    testEarlierFrameValueBehindPendingReset(1, true);
+    testEarlierFrameStoreBehindPendingStore();
+    testResetBehindExecutedStore();
+    check(AgcDriver::DriverDetail::DriverTestAccess::NoLabelStoresAhead(), "completed submissions left label stores counted");
+}
+
 void testLabelTakenAndResetInOneSubmission() {
     alignas(64) static volatile std::uint32_t gate = 0, label = 0, first = 0, waiting = 0, second = 0;
     submit(0x20, commands(waitEqual(&gate, 1), waitEqual(&label, 1), writeData(&label, 0), writeData(&first, 1), writeData(&waiting, 1), waitEqual(&label, 1), writeData(&second, 1)));
@@ -812,6 +939,49 @@ void testLabelResetByItsQueueBeforeItLanded() {
 void testWideLabelPartlyResetByItsQueueBeforeItLanded() {
     labelResetByItsQueueBeforeItLanded(true, 0);
     labelResetByItsQueueBeforeItLanded(true, 1);
+}
+
+void testExecutedResetBeforeItLanded() {
+    alignas(64) static volatile std::uint32_t consumerGate = 0, done = 0;
+    constexpr std::uint32_t fillBytes = 4u << 20u, blockBytes = fillBytes + (1u << 20u);
+    auto* block = static_cast<std::uint32_t*>(GuestHeap::GuestHeapAlignForGpu_nid_postfix(65536, blockBytes));
+    auto* label = static_cast<volatile std::uint32_t*>(block + (fillBytes + 65536) / 4);
+    submit(0x21, commands(dataFill(block, 0, blockBytes)));
+    AgcDriverWaitIdle_nid_postfix();
+    int unlanded = 0;
+    for (int round = 0; round < 8; ++round) {
+        storeHost(&consumerGate, 0);
+        storeHost(&done, 0);
+        submit(0x21, commands(writeData(label, 1)));
+        AgcDriverWaitIdle_nid_postfix();
+        waitFor(label, 1, "the producer label never landed");
+        std::vector<std::uint32_t> producer;
+        for (std::uint32_t fill = 0; fill < 128; ++fill) {
+            const auto packet = dataFill(block, 0x5a5a5a00u + fill, fillBytes);
+            producer.insert(producer.end(), packet.begin(), packet.end());
+        }
+        const auto labelReset = writeData(label, 0);
+        producer.insert(producer.end(), labelReset.begin(), labelReset.end());
+        const auto gpuLabelsBefore = AgcDriver::DriverDetail::gpuLabels.load();
+        submit(0x21, producer);
+        const auto start = std::chrono::steady_clock::now();
+        while (!AgcDriver::DriverDetail::DriverTestAccess::NewestLabelStoreIs(label, 0)) {
+            check(std::chrono::steady_clock::now() - start < std::chrono::seconds(10), "the label reset was never recorded");
+            std::this_thread::yield();
+        }
+        submit(0x20, commands(waitEqual(&consumerGate, 1), waitEqual(label, 1), writeData(&done, 1)));
+        if (loadHost(label) == 1) ++unlanded;
+        waitFor(label, 0, "the label reset never landed");
+        check(AgcDriver::DriverDetail::gpuLabels.load() > gpuLabelsBefore, "the label reset was not stored on the GPU behind the fills");
+        storeHost(&consumerGate, 1);
+        checkWaitBlocks(0x20, label, &done, "a wait passed on the value a recorded reset of another queue had not replaced yet");
+        submit(0x21, commands(writeData(label, 1)));
+        waitFor(&done, 1, "the consumer did not resume after the label's new store");
+        AgcDriverWaitIdle_nid_postfix();
+    }
+    std::printf("%d of 8 waits were submitted before the recorded reset landed\n", unlanded);
+    check(unlanded != 0, "no wait was submitted before a recorded reset landed");
+    GuestHeap::GuestHeapFree_nid_postfix(block);
 }
 
 void testCopyIntoHostMemory() {
@@ -1317,8 +1487,22 @@ int main(int argc, char** argv) {
             std::puts("AGC wait producer chain test passed");
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--cross-queue-label-waits") {
+            testCrossQueueLabelWaits();
+            LibcRunShutdown_nid_postfix();
+            std::puts("Waits behind another queue's label stores passed");
+            return 0;
+        }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 2 && std::string_view(argv[1]) == "--unlanded-label-reset") {
+            testHeaderWithoutProgramAddress();
+            testExecutedResetBeforeItLanded();
+            check(AgcDriver::DriverDetail::DriverTestAccess::NoLabelStoresAhead(), "completed submissions left label stores counted");
+            LibcRunShutdown_nid_postfix();
+            std::puts("Waits behind another queue's unlanded label reset passed");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--small-copy-sync") {
             testHeaderWithoutProgramAddress();
             testSmallCopyBehindPendingSource();
@@ -1442,6 +1626,8 @@ int main(int argc, char** argv) {
         testRegisteredFloatMode();
         testDispatchFloatMode();
         testReadOnlyResummarize();
+        AgcDriverWaitIdle_nid_postfix();
+        check(AgcDriver::DriverDetail::DriverTestAccess::NoLabelStoresAhead(), "completed submissions left label stores counted");
         testWorkerFailure();
         check(expectFailure([] { LibcRunShutdown_nid_postfix(); }).find("required shader register") != std::string::npos, "shutdown lost worker failure");
         std::puts("AGC driver submit tests passed");

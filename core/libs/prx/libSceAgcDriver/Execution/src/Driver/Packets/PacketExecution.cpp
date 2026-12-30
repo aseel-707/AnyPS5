@@ -788,6 +788,7 @@ void Driver::execute(Submission& submission) {
         auto& costs = submissionCosts(submission.queue);
         if (!submitAtEnd && submission.rewindTail == nullptr && submission.queue == 0 && workerQueued() != nullptr && workerQueued()->load(std::memory_order_acquire) != 0) {
             ++costs.endSkipped;
+            if (crossQueueLabelWaits()) recordQueuedLabelsBeforeRead(submission.queue);
             flipHold.Finish();
             return;
         }
