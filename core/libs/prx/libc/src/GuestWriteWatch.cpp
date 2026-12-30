@@ -8,10 +8,12 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <span>
 #include <type_traits>
@@ -229,6 +231,85 @@ constexpr std::uintptr_t PageBytes = 4096;
 
 char g_unavailableReason[192];
 thread_local char t_registrationFailure[192];
+
+class DiscardSpares {
+public:
+    static constexpr std::size_t BlockBytes = 56;
+
+    DiscardSpares() = default;
+    DiscardSpares(const DiscardSpares&) = delete;
+    DiscardSpares& operator=(const DiscardSpares&) = delete;
+    ~DiscardSpares() {
+        while (void* block = Take()) ::operator delete(block);
+    }
+
+    void Add(std::size_t count) {
+        for (; count != 0; --count) Give(::operator new(BlockBytes));
+    }
+
+    void* Take() noexcept {
+        if (_free == nullptr) return nullptr;
+        return std::exchange(_free, _free->next);
+    }
+
+    void Give(void* block) noexcept {
+        _free = ::new (block) FreeBlock{_free};
+    }
+
+private:
+    struct FreeBlock {
+        FreeBlock* next;
+    };
+
+    FreeBlock* _free = nullptr;
+};
+
+thread_local DiscardSpares* t_discardSpares = nullptr;
+
+class UseDiscardSpares {
+public:
+    explicit UseDiscardSpares(DiscardSpares* spares) noexcept : _previous(std::exchange(t_discardSpares, spares)) {}
+    ~UseDiscardSpares() { t_discardSpares = _previous; }
+    UseDiscardSpares(const UseDiscardSpares&) = delete;
+    UseDiscardSpares& operator=(const UseDiscardSpares&) = delete;
+
+private:
+    DiscardSpares* _previous;
+};
+
+template <typename TNode>
+struct SpareNodeAllocator {
+    using value_type = TNode;
+
+    SpareNodeAllocator() = default;
+    template <typename TOther>
+    SpareNodeAllocator(const SpareNodeAllocator<TOther>&) noexcept {}
+
+    TNode* allocate(std::size_t count) {
+        static_assert(sizeof(TNode) <= DiscardSpares::BlockBytes && alignof(TNode) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
+        if (count != 1) throw std::bad_alloc();
+        if (t_discardSpares != nullptr) {
+            if (void* block = t_discardSpares->Take()) return static_cast<TNode*>(block);
+        }
+        return static_cast<TNode*>(::operator new(DiscardSpares::BlockBytes));
+    }
+
+    void deallocate(TNode* node, std::size_t) noexcept {
+        if (t_discardSpares != nullptr) t_discardSpares->Give(node);
+        else ::operator delete(node);
+    }
+
+    template <typename TOther>
+    bool operator==(const SpareNodeAllocator<TOther>&) const noexcept { return true; }
+};
+
+template <typename TValue>
+using SpareMap = std::map<std::uintptr_t, TValue, std::less<std::uintptr_t>, SpareNodeAllocator<std::pair<const std::uintptr_t, TValue>>>;
+
+template <typename TValue>
+void GrowCapacity(std::vector<TValue>& values, std::size_t count) {
+    if (values.capacity() < count) values.reserve(std::max(count, 2 * values.capacity()));
+}
 
 void noteReadTrapProtectionChange(std::uintptr_t begin, std::uintptr_t end) noexcept;
 bool beginReadTrapPublication(std::uintptr_t begin, std::uintptr_t end) noexcept;
@@ -567,6 +648,18 @@ public:
         return true;
     }
 
+    std::size_t PrepareCut(const std::uintptr_t* starts, const std::uintptr_t* ends, std::size_t count) {
+        if (!Available()) return 0;
+        std::unique_lock lock(_lock);
+        std::size_t hits = 0;
+        for (std::size_t index = 0; index < count; ++index) {
+            forEachCut(starts[index], ends[index], [&](Links::iterator) { ++hits; });
+        }
+        GrowCapacity(_cutHit, 3 * hits);
+        GrowCapacity(_cutKept, 3 * hits);
+        return 2 * hits;
+    }
+
     std::uint64_t Topology() const {
         return _topology.load(std::memory_order_acquire);
     }
@@ -765,6 +858,8 @@ private:
         std::uintptr_t partner;
     };
 
+    using Links = std::multimap<std::uintptr_t, Link, std::less<std::uintptr_t>, SpareNodeAllocator<std::pair<const std::uintptr_t, Link>>>;
+
     AliasPlan aliasPlan(std::uintptr_t begin, std::uintptr_t end) {
         std::shared_lock lock(_lock);
         return aliasPlanLocked(begin, end);
@@ -813,21 +908,28 @@ private:
         _topology.fetch_add(1, std::memory_order_release);
     }
 
-    void cut(std::uintptr_t begin, std::uintptr_t end) {
-        if (_links.empty()) return;
-        std::vector<decltype(_links)::iterator> hit;
+    template <typename TFunction>
+    void forEachCut(std::uintptr_t begin, std::uintptr_t end, TFunction function) {
         for (auto it = _links.lower_bound(begin > _linkBytes ? begin - _linkBytes : 0); it != _links.end() && it->first < end; ++it) {
             const auto bytes = it->second.end - it->first;
             if (!(begin < it->first + bytes)) continue;
-            hit.push_back(it);
+            function(it);
             const auto [first, last] = _links.equal_range(it->second.partner);
             for (auto mirror = first; mirror != last; ++mirror) {
-                if (mirror->second.end - mirror->first == bytes && mirror->second.partner == it->first) hit.push_back(mirror);
+                if (mirror->second.end - mirror->first == bytes && mirror->second.partner == it->first) function(mirror);
             }
         }
+    }
+
+    void cut(std::uintptr_t begin, std::uintptr_t end) {
+        if (_links.empty()) return;
+        auto& hit = _cutHit;
+        auto& kept = _cutKept;
+        hit.clear();
+        kept.clear();
+        forEachCut(begin, end, [&](Links::iterator it) { hit.push_back(it); });
         std::sort(hit.begin(), hit.end(), [](const auto& left, const auto& right) { return &*left < &*right; });
         hit.erase(std::unique(hit.begin(), hit.end()), hit.end());
-        std::vector<std::pair<std::uintptr_t, Link>> kept;
         for (const auto it : hit) {
             const auto from = it->first;
             const auto bytes = it->second.end - from;
@@ -835,19 +937,22 @@ private:
             _links.erase(it);
             _linkVersion.fetch_add(1, std::memory_order_release);
             _topology.fetch_add(1, std::memory_order_release);
-            std::vector<std::pair<std::uintptr_t, std::uintptr_t>> pieces{{0, bytes}};
+            std::array<std::pair<std::uintptr_t, std::uintptr_t>, 4> pieces{{{0, bytes}}};
+            std::size_t pieceCount = 1;
             for (const auto base : {from, partner}) {
                 const auto low = std::min(bytes, begin > base ? begin - base : 0);
                 const auto high = std::min(bytes, end > base ? end - base : 0);
                 if (low >= high) continue;
-                std::vector<std::pair<std::uintptr_t, std::uintptr_t>> remaining;
-                for (const auto& [left, right] : pieces) {
-                    if (left < low) remaining.emplace_back(left, std::min(right, low));
-                    if (right > high) remaining.emplace_back(std::max(left, high), right);
+                std::array<std::pair<std::uintptr_t, std::uintptr_t>, 4> remaining{};
+                std::size_t remainingCount = 0;
+                for (const auto& [left, right] : std::span(pieces).first(pieceCount)) {
+                    if (left < low) remaining[remainingCount++] = {left, std::min(right, low)};
+                    if (right > high) remaining[remainingCount++] = {std::max(left, high), right};
                 }
-                pieces = std::move(remaining);
+                pieces = remaining;
+                pieceCount = remainingCount;
             }
-            for (const auto& [left, right] : pieces) kept.emplace_back(from + left, Link{from + right, partner + left});
+            for (const auto& [left, right] : std::span(pieces).first(pieceCount)) kept.emplace_back(from + left, Link{from + right, partner + left});
         }
         for (const auto& [from, piece] : kept) _links.emplace(from, piece);
     }
@@ -1196,7 +1301,7 @@ private:
         return next != _fresh.begin() && std::prev(next)->second > page;
     }
 
-    static void insert(std::map<std::uintptr_t, std::uintptr_t>& ranges, std::uintptr_t begin, std::uintptr_t end) {
+    static void insert(SpareMap<std::uintptr_t>& ranges, std::uintptr_t begin, std::uintptr_t end) {
         auto next = ranges.upper_bound(begin);
         if (next != ranges.begin() && std::prev(next)->second == begin) {
             begin = std::prev(next)->first;
@@ -1209,7 +1314,7 @@ private:
         ranges.emplace(begin, end);
     }
 
-    static bool remove(std::map<std::uintptr_t, std::uintptr_t>& ranges, std::uintptr_t begin, std::uintptr_t end) {
+    static bool remove(SpareMap<std::uintptr_t>& ranges, std::uintptr_t begin, std::uintptr_t end) {
         bool removed = false;
         auto it = ranges.upper_bound(begin);
         if (it != ranges.begin()) --it;
@@ -1231,9 +1336,11 @@ private:
     int _uffd = -1;
     int _pagemap = -1;
     std::shared_mutex _lock;
-    std::map<std::uintptr_t, std::uintptr_t> _ranges;
-    std::map<std::uintptr_t, std::uintptr_t> _fresh;
-    std::multimap<std::uintptr_t, Link> _links;
+    SpareMap<std::uintptr_t> _ranges;
+    SpareMap<std::uintptr_t> _fresh;
+    Links _links;
+    std::vector<Links::iterator> _cutHit;
+    std::vector<std::pair<std::uintptr_t, Link>> _cutKept;
     std::uintptr_t _linkBytes = 0;
     PublicationLock _publicationState;
     sem_t _recoveryWake{};
@@ -1399,7 +1506,8 @@ public:
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
         const std::lock_guard lock(_lock);
-        std::vector<Trap> dropped;
+        auto& dropped = _discarded;
+        dropped.clear();
         const auto startIt = std::upper_bound(_traps.begin(), _traps.end(), first, [](std::uintptr_t address, const Trap& trap) {
             return address < trap.maxLast;
         });
@@ -1430,6 +1538,7 @@ public:
         }
         for (const auto& trap : dropped) restoreExcluding(trap, first, last, newProtection);
         if (!dropped.empty()) _dropped.fetch_add(1, std::memory_order_release);
+        dropped.clear();
         eraseProtections(begin, end);
         cut(_unlearned, begin, end);
     }
@@ -1493,6 +1602,9 @@ public:
         if (ForEachOverlapping(_hostWrites, first, last, [](const HostWrite&) { return true; })) return false;
         if (!protectionIs(first, last, PROT_READ | PROT_WRITE)) return false;
         if (ForEachOverlapping(_traps, first, last, [](const Trap& existing) { return existing.owner != 0; })) return false;
+        GrowCapacity(_traps, _traps.size() + 1);
+        GrowCapacity(_discarded, _traps.size() + 1);
+        GrowCapacity(_overlapping, _traps.size() + 1);
         if (::mprotect(reinterpret_cast<void*>(first), last - first, PROT_NONE) != 0) return false;
         InsertSortedTrap(_traps, std::move(trap));
         _activeTraps.fetch_add(1, std::memory_order_release);
@@ -1799,7 +1911,7 @@ private:
         return (next != _unlearned.begin() && std::prev(next)->second > begin) || (next != _unlearned.end() && next->first < end);
     }
 
-    static void cut(std::map<std::uintptr_t, std::uintptr_t>& ranges, std::uintptr_t begin, std::uintptr_t end) {
+    static void cut(SpareMap<std::uintptr_t>& ranges, std::uintptr_t begin, std::uintptr_t end) {
         auto it = ranges.upper_bound(begin);
         if (it != ranges.begin()) --it;
         while (it != ranges.end() && it->first < end) {
@@ -2018,7 +2130,8 @@ private:
     }
 
     void restoreExcluding(const Trap& removed, std::uintptr_t skipBegin, std::uintptr_t skipEnd, int replacementProtection = -1) {
-        std::vector<const Trap*> overlapping;
+        auto& overlapping = _overlapping;
+        overlapping.clear();
         ForEachOverlapping(_traps, removed.first, removed.last, [&](const Trap& trap) {
             overlapping.push_back(&trap);
             return false;
@@ -2108,9 +2221,11 @@ private:
     std::uintptr_t _publicationBegin = 0;
     std::uintptr_t _publicationEnd = 0;
     std::vector<Trap> _traps;
+    std::vector<Trap> _discarded;
+    std::vector<const Trap*> _overlapping;
     std::atomic<std::uint64_t> _dropped{1};
-    std::map<std::uintptr_t, Protection> _protections;
-    std::map<std::uintptr_t, std::uintptr_t> _unlearned;
+    SpareMap<Protection> _protections;
+    SpareMap<std::uintptr_t> _unlearned;
     std::uint64_t _protects = 0;
     std::vector<HostWrite> _hostWrites;
     std::uint64_t _generation = 0;
@@ -4109,6 +4224,15 @@ private:
 };
 #endif
 
+#if defined(APS5_LINUX_READ_TRAPS)
+DiscardSpares* PrepareDiscardSpares(const std::uintptr_t* starts, const std::uintptr_t* ends, std::size_t count) {
+    constexpr std::size_t SplitMaps = 4;
+    auto spares = std::make_unique<DiscardSpares>();
+    spares->Add(SplitMaps * count + Watch::Get().PrepareCut(starts, ends, count));
+    return spares.release();
+}
+#endif
+
 }
 
 bool GuestWriteWatchAvailable_nid_postfix() {
@@ -4194,6 +4318,10 @@ void* GuestWriteWatchPrepareDiscard_nid_no_patch(const void* pointer, std::size_
 #if defined(__APPLE__)
     const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
     return Watch::Get().PrepareDiscard(begin, begin + bytes);
+#elif defined(APS5_LINUX_READ_TRAPS)
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+    const auto end = begin + bytes;
+    return PrepareDiscardSpares(&begin, &end, 1);
 #else
     static_cast<void>(pointer);
     static_cast<void>(bytes);
@@ -4208,7 +4336,11 @@ bool GuestWriteWatchCommitDiscard_nid_no_patch(void* preparedDiscard, void* repl
     if (replaceGuard != nullptr) return Watch::Get().DiscardLockedNoexcept(prepared, begin, begin + bytes, newProtection);
     return Watch::Get().DiscardNoexcept(prepared, begin, begin + bytes, newProtection);
 #else
+#if defined(APS5_LINUX_READ_TRAPS)
+    const UseDiscardSpares spares(static_cast<DiscardSpares*>(preparedDiscard));
+#else
     static_cast<void>(preparedDiscard);
+#endif
     try {
         if (replaceGuard != nullptr) return GuestWriteWatchDiscardReplacing_nid_no_patch(replaceGuard, pointer, bytes, newProtection);
         return GuestWriteWatchDiscard_nid_no_patch(pointer, bytes, newProtection);
@@ -4225,6 +4357,8 @@ bool GuestWriteWatchCommitDiscard_nid_no_patch(void* preparedDiscard, void* repl
 void GuestWriteWatchDestroyPreparedDiscard_nid_no_patch(void* preparedDiscard) noexcept {
 #if defined(__APPLE__)
     delete static_cast<Watch::PreparedDiscard*>(preparedDiscard);
+#elif defined(APS5_LINUX_READ_TRAPS)
+    delete static_cast<DiscardSpares*>(preparedDiscard);
 #else
     static_cast<void>(preparedDiscard);
 #endif
@@ -4233,6 +4367,9 @@ void GuestWriteWatchDestroyPreparedDiscard_nid_no_patch(void* preparedDiscard) n
 void* GuestWriteWatchPrepareDiscardRanges_nid_no_patch(const std::uintptr_t* starts, const std::uintptr_t* ends, std::size_t count, bool forUnmap) {
 #if defined(__APPLE__)
     return Watch::Get().PrepareDiscardRanges(starts, ends, count, forUnmap);
+#elif defined(APS5_LINUX_READ_TRAPS)
+    static_cast<void>(forUnmap);
+    return PrepareDiscardSpares(starts, ends, count);
 #else
     static_cast<void>(starts);
     static_cast<void>(ends);
@@ -4249,7 +4386,11 @@ bool GuestWriteWatchCommitDiscardRange_nid_no_patch(void* preparedBatch, void* r
     if (replaceGuard != nullptr) return Watch::Get().DiscardBatchLockedNoexcept(batch, begin, begin + bytes, newProtection);
     return Watch::Get().DiscardBatchNoexcept(batch, begin, begin + bytes, newProtection);
 #else
+#if defined(APS5_LINUX_READ_TRAPS)
+    const UseDiscardSpares spares(static_cast<DiscardSpares*>(preparedBatch));
+#else
     static_cast<void>(preparedBatch);
+#endif
     try {
         if (replaceGuard != nullptr) return GuestWriteWatchDiscardReplacing_nid_no_patch(replaceGuard, pointer, bytes, newProtection);
         return GuestWriteWatchDiscard_nid_no_patch(pointer, bytes, newProtection);
@@ -4266,6 +4407,8 @@ bool GuestWriteWatchCommitDiscardRange_nid_no_patch(void* preparedBatch, void* r
 void GuestWriteWatchDestroyPreparedDiscardRanges_nid_no_patch(void* preparedBatch) noexcept {
 #if defined(__APPLE__)
     delete static_cast<Watch::PreparedDiscardBatch*>(preparedBatch);
+#elif defined(APS5_LINUX_READ_TRAPS)
+    delete static_cast<DiscardSpares*>(preparedBatch);
 #else
     static_cast<void>(preparedBatch);
 #endif
