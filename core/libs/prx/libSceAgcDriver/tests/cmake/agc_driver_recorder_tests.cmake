@@ -536,6 +536,10 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(agc_storage_writeback_blocks PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        add_test(NAME agc_storage_writeback_blocks_fewer_map_locks COMMAND agc_driver_recorder_tests --writeback-blocks-only)
+        set_tests_properties(agc_storage_writeback_blocks_fewer_map_locks PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30
+            ENVIRONMENT "APS5_PIN_WAIT_MS=3000;APS5_FEWER_MAP_LOCKS=1"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_storage_import_segment_memo COMMAND agc_driver_recorder_tests --import-segment-memo-only)
     set_tests_properties(agc_storage_import_segment_memo PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 ENVIRONMENT "APS5_PIN_WAIT_MS=3000")

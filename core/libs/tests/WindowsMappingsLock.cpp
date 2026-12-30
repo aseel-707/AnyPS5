@@ -328,8 +328,84 @@ static void CheckStoreBeforeChainedImports() {
     CloseHandle(section);
 }
 
+static std::atomic<bool> lockHeld{false};
+static std::atomic<bool> lockReleased{false};
+
+static bool HoldLockInGate() {
+    lockHeld.store(true, std::memory_order_release);
+    while (!lockReleased.load(std::memory_order_acquire)) Sleep(1);
+    return false;
+}
+
+static bool Becomes(const std::atomic<bool>& value, std::chrono::milliseconds limit) {
+    const auto until = std::chrono::steady_clock::now() + limit;
+    while (!value.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until) Sleep(1);
+    return value.load(std::memory_order_acquire);
+}
+
+static void CheckKnownZeroAskedBesideTheLock() {
+    constexpr std::size_t page = 4096;
+    constexpr std::size_t bytes = 2 * 1024 * 1024;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    auto* memory = static_cast<unsigned char*>(mappings.Reserve(nullptr, bytes));
+    Require(memory != nullptr);
+    const auto address = reinterpret_cast<std::uintptr_t>(memory);
+    Require(!mappings.MayKnowZero(address, bytes));
+    mappings.Commit(memory, bytes, PAGE_READWRITE, bytes, true);
+    Require(mappings.MayKnowZero(address, bytes));
+    Require(mappings.MayKnowZero(address + bytes - 1, 1));
+    Require(!mappings.MayKnowZero(address, 0));
+    Require(!mappings.MayKnowZero(UINTPTR_MAX - 8, 64));
+    constexpr auto limit = GuestArena::WindowsMappings::ZeroAskBytes;
+    Require(!mappings.MayKnowZero(address + bytes, limit));
+    Require(mappings.MayKnowZero(address + bytes, limit + 1));
+    Require(mappings.MayKnowZero(address + bytes, std::size_t{1} << 46));
+    mappings.ForgetKnownZero(address + 3 * page + 100, 8);
+    Require(!mappings.MayKnowZero(address + 3 * page, page));
+    Require(!mappings.MayKnowZero(address + 4 * page - 1, 1));
+    Require(mappings.MayKnowZero(address + 3 * page - 1, 2));
+    Require(mappings.MayKnowZero(address + 4 * page - 1, 2));
+
+    lockHeld.store(false, std::memory_order_release);
+    lockReleased.store(false, std::memory_order_release);
+    GuestArena::WindowsMappings::SetArmGate(HoldLockInGate);
+    std::thread holder([&] {
+        std::vector<void*> pages(bytes / page + 1);
+        std::size_t count = pages.size();
+        mappings.Collect(address, bytes, pages.data(), &count, true);
+    });
+    const auto held = Becomes(lockHeld, std::chrono::seconds(10));
+    std::atomic<bool> answered{false};
+    std::atomic<bool> right{false};
+    std::atomic<bool> forgotten{false};
+    std::thread asking([&] {
+        right.store(mappings.MayKnowZero(address, bytes) && !mappings.MayKnowZero(address + 3 * page, page), std::memory_order_release);
+        answered.store(true, std::memory_order_release);
+    });
+    std::thread forgetting([&] {
+        mappings.ForgetKnownZero(address + 5 * page, page);
+        forgotten.store(true, std::memory_order_release);
+    });
+    const auto beside = Becomes(answered, std::chrono::seconds(10));
+    const auto early = Becomes(forgotten, std::chrono::milliseconds(100));
+    lockReleased.store(true, std::memory_order_release);
+    holder.join();
+    asking.join();
+    forgetting.join();
+    GuestArena::WindowsMappings::SetArmGate(nullptr);
+    Require(held);
+    Require(beside && right.load(std::memory_order_acquire));
+    Require(!early);
+    Require(!mappings.MayKnowZero(address + 5 * page, page));
+    Require(mappings.MayKnowZero(address + 6 * page, page));
+    mappings.Reset(memory, bytes);
+    Require(!mappings.MayKnowZero(address, bytes));
+    Require(VirtualFree(memory, 0, MEM_RELEASE));
+}
+
 int main() {
     try {
+        CheckKnownZeroAskedBesideTheLock();
         CheckConcurrentCollect();
         CheckPointerImportsAgainstStores();
         CheckStoreBeforeChainedImports();

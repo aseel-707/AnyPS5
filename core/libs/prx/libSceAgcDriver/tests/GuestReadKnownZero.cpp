@@ -1,7 +1,10 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -25,6 +28,8 @@
 namespace {
 
 using namespace AgcDriver::GuestMemory;
+using AgcDriver::Graphics::RuntimeSwitch;
+namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
 
 constexpr std::size_t Page = 4096;
 constexpr std::size_t Block = 65536;
@@ -123,6 +128,117 @@ void CheckStoresRacingAReadAreReported(Arena& arena) {
     }
 }
 
+std::vector<bool> KnownZeroPages(const Arena& arena) {
+    struct Found {
+        std::vector<bool> pages;
+        std::uint64_t base;
+    } found{std::vector<bool>(Bytes / Page), arena.At(0)};
+    GuestArena::GuestArenaKnownZero_nid_no_patch(static_cast<std::uintptr_t>(arena.At(0)), Bytes, [](void* context, std::uintptr_t begin, std::uintptr_t end) {
+        auto& result = *static_cast<Found*>(context);
+        for (auto at = begin; at < end; at += Page) result.pages[(at - result.base) / Page] = true;
+    }, &found);
+    return found.pages;
+}
+
+struct FewerMapLocks {
+    explicit FewerMapLocks(bool set) : before(RuntimeSwitches::Set(RuntimeSwitch::FewerMapLocks)) {
+        RuntimeSwitches::Assign(RuntimeSwitch::FewerMapLocks, set);
+    }
+    ~FewerMapLocks() { RuntimeSwitches::Assign(RuntimeSwitch::FewerMapLocks, before); }
+    FewerMapLocks(const FewerMapLocks&) = delete;
+    FewerMapLocks& operator=(const FewerMapLocks&) = delete;
+
+private:
+    bool before;
+};
+
+void CheckWritesForgetKnownZeroPages(const Arena& arena, bool fewerLocks) {
+    const FewerMapLocks locks(fewerLocks);
+    const std::string with = fewerLocks ? " with fewer map locks" : " with every map lock";
+    arena.Recommit();
+    std::vector<bool> expected(Bytes / Page, true);
+    const auto forgotten = [&](std::size_t first, std::size_t pages) { std::fill_n(expected.begin() + static_cast<std::ptrdiff_t>(first), pages, false); };
+    Require(KnownZeroPages(arena) == expected, "a fresh commit is not known zero" + with);
+    MarkWritten(arena.At(5 * Page + 100), 8);
+    forgotten(5, 1);
+    MarkPossiblyWritten(arena.At(9 * Page - 1), 2);
+    forgotten(8, 2);
+    std::uint64_t order = 0;
+    MarkPossiblyWritten(arena.At(20 * Page), 3 * Page, order);
+    forgotten(20, 3);
+    ForgetKnownZero(arena.At(40 * Page + 1), Page);
+    forgotten(40, 2);
+    Require(KnownZeroPages(arena) == expected, "a noted write left its pages known zero or changed their neighbours" + with);
+    MarkWritten(arena.At(5 * Page), Page);
+    ForgetKnownZero(arena.At(8 * Page), 2 * Page);
+    ForgetKnownZero(arena.At(0), 0);
+    Require(KnownZeroPages(arena) == expected, "a second write over forgotten pages changed their neighbours" + with);
+    ForgetKnownZero(arena.At(4 * Page), 38 * Page);
+    forgotten(4, 38);
+    Require(KnownZeroPages(arena) == expected, "a write over forgotten and known zero pages left some known zero" + with);
+    ForgetKnownZero(arena.At(0), Bytes);
+    Require(KnownZeroPages(arena) == std::vector<bool>(Bytes / Page), "a write over the whole range left pages known zero" + with);
+    arena.Recommit();
+    Require(KnownZeroPages(arena) == std::vector<bool>(Bytes / Page, true), "memory committed again is not known zero" + with);
+}
+
+std::atomic<bool> lockHeld{false};
+std::atomic<bool> lockReleased{false};
+
+bool HoldMapLock() {
+    lockHeld.store(true);
+    while (!lockReleased.load()) std::this_thread::yield();
+    return false;
+}
+
+bool Becomes(const std::atomic<bool>& value, std::chrono::milliseconds limit) {
+    const auto until = std::chrono::steady_clock::now() + limit;
+    while (!value.load() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return value.load();
+}
+
+bool ForgetsBesideTheMapLock(const Arena& arena, std::size_t page, std::chrono::milliseconds limit) {
+    lockHeld.store(false);
+    lockReleased.store(false);
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(&HoldMapLock);
+    std::thread holder([&] {
+        std::array<void*, 64> pages{};
+        std::size_t count = pages.size();
+        GuestArena::GuestArenaCollectWrites_nid_postfix(static_cast<std::uintptr_t>(arena.At(0)), Bytes, pages.data(), &count, true);
+    });
+    const auto held = Becomes(lockHeld, std::chrono::seconds(10));
+    std::atomic<bool> done{false};
+    std::thread writer([&] {
+        ForgetKnownZero(arena.At(page * Page), Page);
+        done.store(true);
+    });
+    const auto beside = Becomes(done, limit);
+    lockReleased.store(true);
+    holder.join();
+    writer.join();
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
+    Require(held, "the collect never held the lock of the memory map");
+    return beside;
+}
+
+void CheckWritesOverWrittenPagesSkipTheMapLock(const Arena& arena) {
+    constexpr auto Long = std::chrono::seconds(10);
+    constexpr auto Short = std::chrono::milliseconds(100);
+    arena.Recommit();
+    ForgetKnownZero(arena.At(5 * Page), Page);
+    {
+        const FewerMapLocks locks(false);
+        Require(!ForgetsBesideTheMapLock(arena, 5, Short), "the control did not wait for the lock of the memory map");
+    }
+    const FewerMapLocks locks(true);
+    Require(ForgetsBesideTheMapLock(arena, 5, Long), "a write over pages that are not known zero waited for the lock of the memory map");
+    Require(!ForgetsBesideTheMapLock(arena, 6, Short), "a write over a known zero page did not take the lock of the memory map");
+    auto expected = std::vector<bool>(Bytes / Page, true);
+    expected[5] = false;
+    expected[6] = false;
+    Require(KnownZeroPages(arena) == expected, "a write that waited for the lock of the memory map did not forget its page");
+}
+
 }
 #endif
 
@@ -136,6 +252,9 @@ int main() {
         Arena arena;
         CheckReadsLeaveNeverWrittenPagesUnreported(arena);
         CheckStoresRacingAReadAreReported(arena);
+        CheckWritesForgetKnownZeroPages(arena, false);
+        CheckWritesForgetKnownZeroPages(arena, true);
+        CheckWritesOverWrittenPagesSkipTheMapLock(arena);
         std::cout << "guest read known-zero tests passed\n";
         return 0;
     } catch (const std::exception& error) {
