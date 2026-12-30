@@ -223,7 +223,6 @@ int RemoveModule(void* library, const char* name) {
     auto* guest = static_cast<GuestLibrary*>(library);
     FT_Module module = FT_Get_Module(host, name);
     if (!module) return 0;
-    auto* guest = static_cast<GuestLibrary*>(library);
     alignas(GuestLibrary) unsigned char libraryBytes[sizeof(GuestLibrary)];
     const int savedErrno = errno;
     const bool copiedLibrary = GuestCopyIn_nid_no_patch(libraryBytes, guest, sizeof(libraryBytes));
