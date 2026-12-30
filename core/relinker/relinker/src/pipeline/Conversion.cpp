@@ -184,6 +184,11 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     std::optional<std::uint64_t> linuxBase;
     if (!windows && !macos)
         linuxBase = options.LinuxFixedBase.value_or(Elfpatcher::Linux::DefaultFixedBase);
+    if (options.LinuxPageZeroAlias && linuxBase && *linuxBase != 0 &&
+        std::none_of(result.OriginalHeaders.begin(), result.OriginalHeaders.end(), [](const Domain::ProgramHeader& header) {
+            return header.Type == Elfpatcher::PT_LOAD && header.MappedAddress == 0 && header.MemorySize != 0;
+        }))
+        inputProgress.Message("Warning: skipping --linux-page-zero-alias because there is no nonempty PT_LOAD at address 0\n");
     std::shared_ptr<Elfpatcher::IElfPatcher> patcher;
     std::function<void(std::string_view)> patcherMessage;
     if (macos) {
