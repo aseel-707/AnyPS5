@@ -35,6 +35,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/KeptUnits.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/WriteQuerySpans.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ResidentRuns.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
@@ -295,14 +296,9 @@ void reportStorageTraffic(StorageTraffic& traffic) {
 
 bool ResidentGuestMemory(std::uint64_t address, std::size_t bytes) {
 #ifdef _WIN32
-    constexpr std::uint64_t block = 65536;
-    const auto end = address + bytes;
-    for (auto at = address; at < end; at = (at / block + 1) * block) {
-        std::uintptr_t runBegin = 0;
-        std::uintptr_t runEnd = 0;
-        if (!GuestArena::GuestArenaResidentSpan_nid_postfix(static_cast<std::uintptr_t>(at), 1, &runBegin, &runEnd) || runBegin > at || runEnd < std::min(end, (at / block + 1) * block)) return false;
-    }
-    return true;
+    return ResidentThroughout(address, bytes, RuntimeSwitches::Set(RuntimeSwitch::FewerMapLocks), [](std::uintptr_t at, std::uintptr_t& runBegin, std::uintptr_t& runEnd) {
+        return GuestArena::GuestArenaResidentSpan_nid_postfix(at, 1, &runBegin, &runEnd);
+    });
 #else
     static_cast<void>(address);
     static_cast<void>(bytes);

@@ -702,6 +702,13 @@ public:
         forgetZero(address, address + bytes);
     }
 
+    static constexpr std::size_t ZeroAskBytes = std::size_t{64} << 20;
+
+    bool MayKnowZero(std::uintptr_t address, std::size_t bytes) const {
+        if (bytes == 0 || bytes > UINTPTR_MAX - address) return false;
+        return bytes > ZeroAskBytes || maybeZero(address, address + bytes);
+    }
+
     std::uint64_t KnownZeroMarks() const {
         return zeroMarks.load(std::memory_order_acquire);
     }

@@ -1,0 +1,11 @@
+if(BUILD_TESTING)
+    add_test_executable(agc_resident_runs_tests tests/ResidentRuns.cpp)
+    target_include_directories(agc_resident_runs_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(agc_resident_runs_tests PRIVATE libc)
+    add_test(NAME agc_resident_runs COMMAND agc_resident_runs_tests)
+    set_tests_properties(agc_resident_runs PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(agc_resident_runs PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

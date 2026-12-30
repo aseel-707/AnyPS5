@@ -4728,7 +4728,9 @@ void GuardRead(std::uint64_t address, std::size_t bytes) {
 
 void ForgetKnownZero(std::uint64_t address, std::size_t bytes) {
 #ifdef _WIN32
-    GuestArena::GuestArenaForgetKnownZero_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
+    const auto begin = static_cast<std::uintptr_t>(address);
+    if (Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::FewerMapLocks) && !GuestArena::GuestArenaMayKnowZero_nid_no_patch(begin, bytes)) return;
+    GuestArena::GuestArenaForgetKnownZero_nid_no_patch(begin, bytes);
 #else
     static_cast<void>(address);
     static_cast<void>(bytes);
