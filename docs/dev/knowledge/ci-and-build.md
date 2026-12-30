@@ -4,6 +4,12 @@ Known CI failures on the fork, their causes and fixes, and what the CI timing is
 
 ## Open
 
+### 2026-12-30: `pull_request_target` workflows never start
+- Problem: `conventions.yml`, `pr-intake.yml`, `pr-labels.yml` and `conflict-label-pr.yml` end in `startup_failure` on every pull request. The latest 100 Conventions runs all did, so no pull request was checked (example: run 52798266078).
+- Cause: the run page says "GitHub restricts `pull_request_target` on public repositories by default. To allow the event trigger, configure an Actions policy."
+- Fix: `conventions.yml` only reads the repository, so it now uses `pull_request`. `paths: ['**']` keeps it on every pull request and satisfies the `ci-gate` rule. A pull request that conflicts with `main` gets no Conventions run until the conflict is resolved, and a pull request can change its own copy of the workflow, so review changes to that file.
+- Status: open for the other three workflows. They write labels or comments, and `pull_request` gives pull requests from forks a read-only token.
+
 ### 2026-12-25: `main` Windows job fails the emutls import check after the Dec 25 sync
 - Problem: on `main` `f4c4aef40f4` (sync #336), the `windows` job built everything, then `tools/check_emutls_imports.py` failed: `libSceAddressSanitizer.prx`, `libSceJson.prx`, `libSceNpTrophy2.prx` and `libSceVorbisDec.prx` import `__emutls_get_address` from `libgcc_s_seh-1.dll` and are not allow-listed. It also noted that the allow-listed `libSceAudioOut.prx` no longer imports it (run 51834681665).
 - Fix: none merged yet.
