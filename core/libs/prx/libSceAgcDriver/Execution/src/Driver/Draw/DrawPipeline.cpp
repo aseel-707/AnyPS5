@@ -958,6 +958,14 @@ std::uint64_t DrawPipeline::HeldReadQueries() {
     return heldReadQueries.Sum();
 }
 
+void DrawPipeline::ReleaseRunningReads() {
+    std::lock_guard lock(mutex);
+    if (!items.empty()) {
+        countReads(items.front().reads, false);
+        items.front().reads.clear();
+    }
+}
+
 std::uint64_t DrawPipeline::DrainRequestsByReason(DrainReason reason) {
     return Queue0().reasonRequests[static_cast<std::size_t>(reason)].load(std::memory_order_relaxed);
 }
