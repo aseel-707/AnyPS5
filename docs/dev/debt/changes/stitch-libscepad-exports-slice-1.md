@@ -1,13 +1,5 @@
 # libScePad
 
-## change [scePadSetVibrationForce]
-
-- [scePadSetVibrationForce](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - validates initialization, non-null parameter, and known handle (`SpecialHandle` returns `PAD_OK`, standard handles copy the parameter via `GuestCopyIn_nid_no_patch` and update port vibration). In this model the force flag has no separate system-setting override because no system vibration-off policy is modelled.
-
-## change [scePadSetAngularVelocityBiasCorrectionState]
-
-- [scePadSetAngularVelocityBiasCorrectionState](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - inferred signature `(int handle, bool enabled)` follows `scePadSetTiltCorrectionState` and `scePadSetAngularVelocityDeadbandState`. Per-port bias correction estimates stationary zero-rate gyroscope drift (`|axis| < 0.05 rad/s`) and subtracts it before deadband and orientation fusion, resetting on disable or `scePadResetOrientation`; console threshold and convergence constants are unmeasured.
-
 ## change [scePadIsCoPilot, scePadIsMoveReproductionModel]
 
 - [scePadIsCoPilot, scePadIsMoveReproductionModel](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - both require initialization (`0x80920005` before `scePadInit`). `scePadIsCoPilot` returns per-port co-pilot state updated by `scePadSetIsCoPilot` (default 0, and 0 for non-port handles); `scePadIsMoveReproductionModel` returns 0 because no Move controller is modelled. Console driver ioctl responses are unmeasured.

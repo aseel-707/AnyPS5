@@ -33,3 +33,4 @@
 #include "prx/libSceLibcInternal/include/NumFacetExtensions.hpp"
 #include "prx/libSceLibcInternal/include/ScanfHelpers.hpp"
 #include "prx/libSceLibcInternal/include/Forwards.hpp"
+#include "prx/libSceLibcInternal/include/CodecvtWide.hpp"

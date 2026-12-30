@@ -15,8 +15,12 @@ namespace {
 
 const LibreSslX509CertInfo& CertInfo(const LibreSslX509* certificate, const char* function) {
     if (!certificate) throw std::invalid_argument(std::string(function) + ": null certificate");
-    if (!certificate->certificateInfo) throw std::invalid_argument(std::string(function) + ": null certificate info");
-    return *static_cast<const LibreSslX509CertInfo*>(certificate->certificateInfo);
+    void* infoPtr = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&infoPtr, &certificate->certificateInfo, sizeof(infoPtr))) GuestFault_nid_no_patch(function);
+    if (!infoPtr) throw std::invalid_argument(std::string(function) + ": null certificate info");
+    LibreSslX509CertInfo info{};
+    if (!GuestCopyIn_nid_no_patch(&info, infoPtr, sizeof(info))) GuestFault_nid_no_patch(function);
+    return info;
 }
 
 }

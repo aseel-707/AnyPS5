@@ -19,6 +19,8 @@ struct PadTouchPoint {
     bool operator==(const PadTouchPoint&) const = default;
 };
 
+enum class PadGyroSource : std::uint8_t { Controller, ControllerAndSimulated, Simulated };
+
 struct PadInputState {
     std::uint32_t buttons = 0;
     std::array<std::uint8_t, 4> sticks{128, 128, 128, 128};
@@ -29,6 +31,7 @@ struct PadInputState {
     bool hasMotion = false;
     std::array<float, 3> accel{0.0f, 9.80665f, 0.0f};
     std::array<float, 3> gyro{0.0f, 0.0f, 0.0f};
+    PadGyroSource gyroSource = PadGyroSource::Controller;
     std::array<PadTouchPoint, 2> touch{};
     std::uint8_t deviceKind = 0;
     bool intercepted = false;
@@ -59,6 +62,11 @@ struct PadOutputState {
     std::uint8_t speakerVolume = 0;
     std::uint8_t headsetVolume = 0;
     std::uint8_t micGain = 0;
+};
+
+struct PadConnection {
+    bool connected = false;
+    std::uint8_t count = 0;
 };
 
 namespace Pad {
@@ -94,6 +102,10 @@ void SetCoPilot(int port, bool enabled);
 bool IsCoPilot(int port);
 void SetConnected(int port, bool connected);
 bool IsConnected(int port);
+PadConnection Connection(int port);
+bool IsPortOpen(int port);
+bool OpenPort(int port);
+void ClosePort(int port);
 }
 
 extern "C" void PadPublishInput_nid_postfix(const PadInputState& input);

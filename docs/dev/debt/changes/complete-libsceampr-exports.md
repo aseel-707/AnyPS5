@@ -1,9 +1,5 @@
 # libSceAmpr
 
-## change [sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold]
-
-- [sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold](../../../core/libs/prx/libSceAmpr/Export.cpp) (libSceAmpr) - validates `threshold` in `[0, 100]` (`SCE_KERNEL_ERROR_EINVAL` outside that range) while preserving `errno`, and throws `NotImplemented_nid_no_patch` for in-range thresholds because kernel notification delivery is not implemented. Console threshold bounds, error codes, and notification delivery are unverified.
-
 ## change [sceAmprAmmGetUsageStatsData]
 
 - [sceAmprAmmGetUsageStatsData](../../../core/libs/prx/libSceAmpr/Export.cpp) (libSceAmpr) - queries `AmmGetUsageStats_nid_no_patch` in `libkernel/Apr` to fill the caller-sized 24-byte statistics structure with 512 page-table pool entries, live allocated entry count, high watermark across active AMM mappings and PRT reservations (2 MiB region granularity), and ring idle flags `0x7`. The pool capacity and ring idle flags follow [KytyPS5](https://github.com/KytyPS5/KytyPS5/blob/main/src/libs/libAmpr.cpp) and are not measured on a console.

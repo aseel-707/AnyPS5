@@ -656,6 +656,10 @@ int main(int argc, char** argv) try {
     CheckFaceContextIsolation(api);
     CheckEmptyFaces(api);
     CheckCachedFace(api, ft);
+    CheckForeignFace(api);
+#ifndef _WIN32
+    CheckForeignFreeType(api);
+#endif
 #ifdef _WIN32
     Require(FreeLibrary(freeType) != 0);
     Require(FreeLibrary(module) != 0);

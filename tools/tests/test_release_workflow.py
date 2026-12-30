@@ -115,6 +115,15 @@ def checkout_steps(text):
     ]
 
 
+class ReleaseWorkflowTests(unittest.TestCase):
+    def test_release_jobs_do_not_use_caches(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("cache-mode: none", workflow.splitlines())
+        self.assertEqual(workflow.count("cache-mode:"), 1)
+        self.assertNotIn("ccache", workflow.lower())
+        self.assertNotIn("actions/cache", workflow.lower())
+
+
 class PublishJobTests(unittest.TestCase):
     def test_top_level_permissions_are_read_only(self):
         header = workflow_text().split("\njobs:\n", 1)[0]

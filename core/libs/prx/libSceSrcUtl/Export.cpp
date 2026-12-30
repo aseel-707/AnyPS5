@@ -206,6 +206,65 @@ int InitializeHandle(void* handle, std::uint32_t ajmContext, bool ownsContext, s
     return 0;
 }
 
+int ResampleCore(void* handle, std::int32_t inputSamples, const void* inputBuffer, std::int32_t maxOutputSamples, void* outputBuffer, std::uint32_t* outputSamples, bool guestBuffers) {
+    if (!HandleIsInitialized(handle)) return SRC_UTILITY_ERROR_INVALID_HANDLE;
+    if (inputSamples < 0 || maxOutputSamples < 0 || outputSamples == nullptr) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    if ((inputSamples > 0 && inputBuffer == nullptr) || (maxOutputSamples > 0 && outputBuffer == nullptr)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    std::uint32_t state = 0;
+    if (!ReadHandleWord(handle, SRC_UTILITY_STATE_OFFSET, state)) return SRC_UTILITY_ERROR_INVALID_HANDLE;
+    if (state == SRC_UTILITY_STATE_FLUSHED) return SRC_UTILITY_ERROR_FLUSHED;
+
+    std::uint32_t channels = 0;
+    std::uint32_t ajmInstance = 0;
+    std::uint32_t priority = 0;
+    std::uint32_t ajmContext = 0;
+    if (!ReadHandleWord(handle, SRC_UTILITY_CHANNELS_OFFSET, channels) ||
+        !ReadHandleWord(handle, SRC_UTILITY_AJM_INSTANCE_OFFSET, ajmInstance) ||
+        !ReadHandleWord(handle, SRC_UTILITY_PRIORITY_OFFSET, priority) ||
+        !ReadHandleWord(handle, SRC_UTILITY_AJM_CONTEXT_OFFSET, ajmContext)) {
+        return SRC_UTILITY_ERROR_INVALID_HANDLE;
+    }
+    if (channels == 0 || channels > SRC_UTILITY_MAX_CHANNELS) return SRC_UTILITY_ERROR_INVALID_HANDLE;
+
+    const std::size_t frameBytes = static_cast<std::size_t>(channels) * sizeof(float);
+    const std::size_t inBytes = static_cast<std::size_t>(inputSamples) * frameBytes;
+    const std::size_t outBytes = static_cast<std::size_t>(maxOutputSamples) * frameBytes;
+    if (guestBuffers && outBytes > 0 && !ProbeGuestWritable(outputBuffer, outBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    if (guestBuffers && inBytes > 0 && !ProbeGuestReadable(inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    std::vector<std::uint8_t> inLocal;
+    try {
+        inLocal.resize(inBytes);
+    } catch (const std::bad_alloc&) {
+        return SRC_UTILITY_ERROR_INVALID_POINTER;
+    }
+    if (inBytes > 0 && !CopyInPreserveErrno(inLocal.data(), inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    std::vector<std::uint8_t> outLocal;
+    try {
+        outLocal.resize(outBytes);
+    } catch (const std::bad_alloc&) {
+        return SRC_UTILITY_ERROR_INVALID_POINTER;
+    }
+
+    alignas(16) std::array<std::uint8_t, 512> batchBuffer{};
+    AjmBatchInfo batch{};
+    AjmSidebandRunResult sideband{};
+    std::uint32_t batchId = 0;
+    AjmBatchError error{};
+    if (sceAjmBatchInitialize(batchBuffer.data(), batchBuffer.size(), &batch) != 0 ||
+        sceAjmBatchJobRun(&batch, ajmInstance, AJM_SIDEBAND_STREAM, inLocal.data(), inLocal.size(), outLocal.data(), outLocal.size(), &sideband, sizeof(sideband)) != 0 ||
+        sceAjmBatchStart(ajmContext, &batch, EffectivePriority(priority), &error, &batchId) != 0 ||
+        sceAjmBatchWait(ajmContext, batchId, 0xFFFFFFFFu, &error) != 0 ||
+        sideband.status.result != 0) {
+        return SRC_UTILITY_ERROR_AJM;
+    }
+
+    const std::size_t writtenBytes = sideband.stream.outputWritten > 0 ? static_cast<std::size_t>(sideband.stream.outputWritten) : 0u;
+    const std::uint32_t producedSamples = static_cast<std::uint32_t>(writtenBytes / frameBytes);
+    if (writtenBytes > 0 && !CopyOutPreserveErrno(outputBuffer, outLocal.data(), writtenBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    if (!CopyOutPreserveErrno(outputSamples, &producedSamples, sizeof(producedSamples))) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    return 0;
+}
+
 }
 
 extern "C" {
@@ -383,62 +442,7 @@ int APS5_VABI sceSrcUtilityInitializeEx(std::uint32_t* context) {
 }
 
 int APS5_VABI sceSrcUtilityResample(void* handle, std::int32_t inputSamples, const void* inputBuffer, std::int32_t maxOutputSamples, void* outputBuffer, std::uint32_t* outputSamples) {
-    if (!HandleIsInitialized(handle)) return SRC_UTILITY_ERROR_INVALID_HANDLE;
-    if (inputSamples < 0 || maxOutputSamples < 0 || outputSamples == nullptr) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    if ((inputSamples > 0 && inputBuffer == nullptr) || (maxOutputSamples > 0 && outputBuffer == nullptr)) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    std::uint32_t state = 0;
-    if (!ReadHandleWord(handle, SRC_UTILITY_STATE_OFFSET, state)) return SRC_UTILITY_ERROR_INVALID_HANDLE;
-    if (state == SRC_UTILITY_STATE_FLUSHED) return SRC_UTILITY_ERROR_FLUSHED;
-
-    std::uint32_t channels = 0;
-    std::uint32_t ajmInstance = 0;
-    std::uint32_t priority = 0;
-    std::uint32_t ajmContext = 0;
-    if (!ReadHandleWord(handle, SRC_UTILITY_CHANNELS_OFFSET, channels) ||
-        !ReadHandleWord(handle, SRC_UTILITY_AJM_INSTANCE_OFFSET, ajmInstance) ||
-        !ReadHandleWord(handle, SRC_UTILITY_PRIORITY_OFFSET, priority) ||
-        !ReadHandleWord(handle, SRC_UTILITY_AJM_CONTEXT_OFFSET, ajmContext)) {
-        return SRC_UTILITY_ERROR_INVALID_HANDLE;
-    }
-    if (channels == 0 || channels > SRC_UTILITY_MAX_CHANNELS) return SRC_UTILITY_ERROR_INVALID_HANDLE;
-
-    const std::size_t frameBytes = static_cast<std::size_t>(channels) * sizeof(float);
-    const std::size_t inBytes = static_cast<std::size_t>(inputSamples) * frameBytes;
-    const std::size_t outBytes = static_cast<std::size_t>(maxOutputSamples) * frameBytes;
-    if (outBytes > 0 && !ProbeGuestWritable(outputBuffer, outBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    if (inBytes > 0 && !ProbeGuestReadable(inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    std::vector<std::uint8_t> inLocal;
-    try {
-        inLocal.resize(inBytes);
-    } catch (const std::bad_alloc&) {
-        return SRC_UTILITY_ERROR_INVALID_POINTER;
-    }
-    if (inBytes > 0 && !CopyInPreserveErrno(inLocal.data(), inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    std::vector<std::uint8_t> outLocal;
-    try {
-        outLocal.resize(outBytes);
-    } catch (const std::bad_alloc&) {
-        return SRC_UTILITY_ERROR_INVALID_POINTER;
-    }
-
-    alignas(16) std::array<std::uint8_t, 512> batchBuffer{};
-    AjmBatchInfo batch{};
-    AjmSidebandRunResult sideband{};
-    std::uint32_t batchId = 0;
-    AjmBatchError error{};
-    if (sceAjmBatchInitialize(batchBuffer.data(), batchBuffer.size(), &batch) != 0 ||
-        sceAjmBatchJobRun(&batch, ajmInstance, AJM_SIDEBAND_STREAM, inLocal.data(), inLocal.size(), outLocal.data(), outLocal.size(), &sideband, sizeof(sideband)) != 0 ||
-        sceAjmBatchStart(ajmContext, &batch, EffectivePriority(priority), &error, &batchId) != 0 ||
-        sceAjmBatchWait(ajmContext, batchId, 0xFFFFFFFFu, &error) != 0 ||
-        sideband.status.result != 0) {
-        return SRC_UTILITY_ERROR_AJM;
-    }
-
-    const std::size_t writtenBytes = sideband.stream.outputWritten > 0 ? static_cast<std::size_t>(sideband.stream.outputWritten) : 0u;
-    const std::uint32_t producedSamples = static_cast<std::uint32_t>(writtenBytes / frameBytes);
-    if (writtenBytes > 0 && !CopyOutPreserveErrno(outputBuffer, outLocal.data(), writtenBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    if (!CopyOutPreserveErrno(outputSamples, &producedSamples, sizeof(producedSamples))) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    return 0;
+    return ResampleCore(handle, inputSamples, inputBuffer, maxOutputSamples, outputBuffer, outputSamples, true);
 }
 
 int APS5_VABI sceSrcUtilitySetPriority(void* handle, std::uint32_t priority) {

@@ -52,11 +52,12 @@
  *
  */
 
-#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/NodeTraversalExports.hpp"
 #include "prx/libSceNKWebKit/include/TreeWalkerExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/NodeRefCount.hpp"
+
+#include "prx/libSceNKWebKit/src/DomTree.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -67,12 +68,15 @@
 
 namespace {
 
+namespace Dom = NKWebKit::Dom;
+
 using NKWebKit::WebCoreAbi::ContainerNode;
 using NKWebKit::WebCoreAbi::ExceptionOrNode;
 using NKWebKit::WebCoreAbi::LastChild;
 using NKWebKit::WebCoreAbi::Node;
 using NKWebKit::WebCoreAbi::NodeFilterAcceptResult;
 using NKWebKit::WebCoreAbi::NodeFlagIsContainerNode;
+using NKWebKit::WebCoreAbi::NodeRefCountIncrement;
 using NKWebKit::WebCoreAbi::NodeVtable;
 using NKWebKit::WebCoreAbi::TreeWalker;
 using NKWebKit::WtfAbi::StringImpl;
@@ -122,7 +126,7 @@ public:
             RefNode(value);
         }
         Node* old = std::exchange(node, value);
-        if (old) DerefNode(old);
+        if (old) Dom::Release(*old);
     }
 
     Node* Get() const { return node; }
