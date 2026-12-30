@@ -501,6 +501,7 @@ extern "C" GuestLocale::OutputIterator LibcRepeatCharacter_nid_no_patch(GuestLoc
 extern "C" GuestLocale::OutputIterator LibcNumPutInteger_nid_no_patch(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const char* digits, std::size_t count);
 extern "C" GuestLocale::OutputIterator LibcNumPutFloat_nid_no_patch(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const char* digits, std::size_t count);
 extern "C" GuestLocale::OutputIterator LibcTimePutDoPut_nid_no_patch(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const GuestTm* time, char format, char modifier);
+extern "C" void InitializeHostClassicLocale_nid_no_patch(GuestLocale::LibcxxLocale& locale);
 extern "C" GuestLocale::LibcxxFacet* LibcxxNumPutFacet_nid_no_patch();
 extern "C" GuestLocale::LibcxxFacet* LibcxxProvidedFacet_nid_no_patch(const GuestLocale::LibcxxLocale* locale, GuestLocale::LibcxxLocaleId* id);
 extern "C" GuestLocale::String* LibcAssignCString_nid_no_patch(GuestLocale::String* result, const char* source);

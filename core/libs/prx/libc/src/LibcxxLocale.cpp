@@ -738,6 +738,12 @@ LibcxxFacet* FacetAt(const LibcxxLocale* locale, LibcxxLocaleId* id) {
 
 extern "C" {
 
+void InitializeHostClassicLocale_nid_no_patch(LibcxxLocale& locale) {
+    LibcxxLocaleImp* imp = Classic().imp;
+    Acquire(imp);
+    locale.imp = imp;
+}
+
 void APS5_VABI _ZNSt3__16localeC1Ev_nid_postfix(LibcxxLocale* self) {
     LibcxxLocaleImp* imp = Classic().imp;
     Acquire(imp);

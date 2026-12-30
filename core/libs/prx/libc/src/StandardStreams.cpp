@@ -666,8 +666,8 @@ constinit LibcxxStandardOstream _ZNSt3__14cerrE_nid_postfix {
 namespace {
 
 const bool standardOutputInitialized = [] {
-    _ZNSt3__16localeC1Ev_nid_postfix(&coutBuffer.base.locale);
-    _ZNSt3__16localeC1Ev_nid_postfix(&cerrBuffer.base.locale);
+    InitializeHostClassicLocale_nid_no_patch(coutBuffer.base.locale);
+    InitializeHostClassicLocale_nid_no_patch(cerrBuffer.base.locale);
     constexpr std::uint32_t SkipWhitespace = 0x1000;
     constexpr std::uint32_t Decimal = 0x2;
     constexpr std::uint32_t Unitbuf = 0x2000;
@@ -678,8 +678,8 @@ const bool standardOutputInitialized = [] {
     out.precision = err.precision = 6;
     out.buffer = &coutBuffer.base;
     err.buffer = &cerrBuffer.base;
-    _ZNSt3__16localeC1Ev_nid_postfix(&out.locale);
-    _ZNSt3__16localeC1Ev_nid_postfix(&err.locale);
+    InitializeHostClassicLocale_nid_no_patch(out.locale);
+    InitializeHostClassicLocale_nid_no_patch(err.locale);
     return true;
 }();
 
