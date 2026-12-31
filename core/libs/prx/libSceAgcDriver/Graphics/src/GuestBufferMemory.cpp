@@ -4514,7 +4514,6 @@ void reserveHeapBytes(std::uint64_t address, std::uint64_t bytes, std::uint64_t 
 }
 
 bool shrinkHeapMirrorBudget(const std::runtime_error& error) {
-    constexpr std::uint64_t step = std::uint64_t{256} << 20u;
     if (dynamic_cast<const HeapMirrorSlabRefused*>(&error) == nullptr) return false;
     auto& state = Mirrors();
     std::uint64_t held = 0;
@@ -4522,10 +4521,11 @@ bool shrinkHeapMirrorBudget(const std::runtime_error& error) {
         std::lock_guard lock(state.mutex);
         held = state.heapBytes;
     }
-    if (held <= step) return false;
+    const auto lowered = LoweredHeapMirrorBudget(held);
+    if (lowered == 0) return false;
     heapMirrorLimitLoweredMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_release);
-    heapMirrorMemoryLimit.store(held - step, std::memory_order_release);
-    std::fprintf(stderr, "[gpu] device memory refused a heap mirror slab; heap mirror budget lowered to %llu MiB\n", static_cast<unsigned long long>((held - step) >> 20u));
+    heapMirrorMemoryLimit.store(lowered, std::memory_order_release);
+    std::fprintf(stderr, "[gpu] device memory refused a heap mirror slab; heap mirror budget lowered to %llu MiB\n", static_cast<unsigned long long>(lowered >> 20u));
     return true;
 }
 
@@ -5372,8 +5372,9 @@ void sweepMirrors(std::uint64_t neededBytes, std::uint64_t protectAddress) {
         }
         std::vector<std::map<std::uint64_t, std::shared_ptr<ImageMirror>>::iterator> candidates;
         for (auto it = state.entries.begin(); it != state.entries.end(); ++it) {
-            if (!it->second->heap || it->first == protectAddress || queued.count(it->second.get()) != 0) continue;
-            const bool buildingHolds = held.count(it->second.get()) != 0;
+            if (!it->second->heap || it->first == protectAddress || it->second.use_count() > 2) continue;
+            if (!queued.empty() && queued.count(it->second.get()) != 0) continue;
+            const bool buildingHolds = !held.empty() && held.count(it->second.get()) != 0;
             const auto allowedCount = (buildingHolds && !it->second->writable) ? 2 : 1;
             if (it->second.use_count() == allowedCount) candidates.push_back(it);
         }
@@ -5846,6 +5847,11 @@ std::shared_ptr<void> HoldHeapMirror(std::uint64_t address) {
     auto it = state.entries.find(address);
     if (it != state.entries.end()) return it->second;
     return nullptr;
+}
+
+std::uint64_t LoweredHeapMirrorBudget(std::uint64_t held) {
+    constexpr std::uint64_t step = std::uint64_t{32} << 20u;
+    return held > step ? held - step : 0;
 }
 
 HeapMirrorHold HeapMirrorsWithin(std::uint64_t begin, std::uint64_t end) {

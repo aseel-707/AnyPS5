@@ -402,6 +402,7 @@ struct HeapMirrorHold {
     std::uint64_t resident = 0;
 };
 HeapMirrorHold HeapMirrorsWithin(std::uint64_t begin, std::uint64_t end);
+std::uint64_t LoweredHeapMirrorBudget(std::uint64_t held);
 void ClearSnapshotCopies(VkDevice device);
 struct AddressTableRegion {
     ShaderRecompiler::BdaAbi::Range range;
