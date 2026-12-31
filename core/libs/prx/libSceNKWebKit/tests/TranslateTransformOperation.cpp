@@ -3,6 +3,7 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/src/LengthValue.hpp"
 #include "prx/libSceNKWebKit/src/ProgramLength.hpp"
+#include "prx/libSceNKWebKit/src/TransformOperationAbi.hpp"
 #include "prx/libSceNKWebKit/tests/DumpedText.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
