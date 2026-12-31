@@ -314,6 +314,11 @@ void BatchIds() {
     Check(snapshot.slices.size() == 4 && snapshot.slices[0].batch == 9 && snapshot.slices[1].batch == 0, "a slice did not take its thread's batch id");
     Check(snapshot.slices[2].batch == 42 && snapshot.slices[2].length == Clock::duration{}, "an explicit zero-duration batch event was lost");
     Check(snapshot.slices[3].batch == 42 && snapshot.slices[3].length == microseconds(1), "a short batch wait was lost or inherited the thread batch id");
+    TraceThread batched("queue worker 0x0", count, 4);
+    batched.AddBatch("Recorder.SyncThrough.wait", "indirect-args", origin, origin + microseconds(1), 42);
+    const auto batchedSnapshot = batched.Collect();
+    Check(batchedSnapshot.slices.size() == 1 && batchedSnapshot.slices[0].batch == 42 && batchedSnapshot.slices[0].length == microseconds(1), "AddBatch lost a short batch slice");
+    Check(batchedSnapshot.totals.size() == 1 && std::string_view(batchedSnapshot.totals[0].scope) == "Recorder.SyncThrough.wait" && std::string_view(batchedSnapshot.totals[0].stage) == "indirect-args" && batchedSnapshot.totals[0].count == 1, "AddBatch did not account its total");
     const AgcDriver::TraceClockSample first{1000.0, origin + microseconds(10)};
     const AgcDriver::TraceClockSample last{41000.0, origin + microseconds(30)};
     const std::vector<AgcDriver::TraceGpuRange> ranges{{"batch", 5000.0, 9000.0, 3}};
