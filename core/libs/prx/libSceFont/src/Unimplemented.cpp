@@ -104,28 +104,23 @@ int APS5_VABI sceFontGetGlyphExpandBufferState(FontHandle font, FontGlyphExpandB
 }
 
 int APS5_VABI sceFontGraphicsBeginFrame(FontGraphicsFrame* frame, std::uint64_t flags, FontGraphicsResource** resource) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsBeginFrame(frame, flags, resource);
 }
 
 int APS5_VABI sceFontGraphicsDrawingCancel(FontGraphicsFrame** frame) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsDrawingCancel(frame);
 }
 
 int APS5_VABI sceFontGraphicsDrawingFinish(FontGraphicsFrame** frame, FontGraphicsDevice* device) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsDrawingFinish(frame, device);
 }
 
 int APS5_VABI sceFontGraphicsEndFrame(FontGraphicsFrame* frame) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsEndFrame(frame);
 }
 
 int APS5_VABI sceFontGraphicsExchangeResource(FontGraphicsResource* resource, FontGraphicsDesignResource* replacement, FontGraphicsDesignResource** previous) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsExchangeResource(resource, replacement, previous);
 }
 
 int APS5_VABI sceFontGraphicsFillMethodInit(FontGraphicsFillMethod* method, std::int32_t mode, std::int32_t type) {
@@ -161,8 +156,7 @@ int APS5_VABI sceFontGraphicsFillRatesSetMapping(FontGraphicsFillRates* rates, f
 }
 
 int APS5_VABI sceFontGraphicsGetDeviceUsage(FontGraphicsDevice* device, FontGraphicsDeviceUsage* usage) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsGetDeviceUsage(device, usage);
 }
 
 int APS5_VABI sceFontGraphicsRegionInit(FontGraphicsRegion* region, float x, float y, float width, float height) {
@@ -187,73 +181,59 @@ int APS5_VABI sceFontGraphicsRenderResource(FontGraphicsFrame* frame, FontGraphi
 }
 
 int APS5_VABI sceFontGraphicsSetFramePolicy(FontGraphicsResource* resource, std::int32_t policy, std::uint32_t value) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsSetFramePolicy(resource, policy, value);
 }
 
 int APS5_VABI sceFontGraphicsSetupClipping(FontGraphicsResource* resource, const FontGraphicsRegion* region) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsSetupClipping(resource, region);
 }
 
 int APS5_VABI sceFontGraphicsSetupColorRates(FontGraphicsResource* resource, float red, float green, float blue, float alpha) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsSetupColorRates(resource, red, green, blue, alpha);
 }
 
 int APS5_VABI sceFontGraphicsSetupFillMethod(FontGraphicsResource* resource, const FontGraphicsFillMethod* method) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsSetupFillMethod(resource, method);
 }
 
 int APS5_VABI sceFontGraphicsSetupFillRates(FontGraphicsResource* resource, const FontGraphicsFillRates* rates) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsSetupFillRates(resource, rates);
 }
 
 int APS5_VABI sceFontGraphicsSetupGlyphFill(FontGraphicsResource* resource, const FontGraphicsFill* fill) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsSetupGlyphFill(resource, fill);
 }
 
 int APS5_VABI sceFontGraphicsSetupGlyphFillPlot(FontGraphicsResource* resource, const FontGraphicsFillPlot* plot) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsSetupGlyphFillPlot(resource, plot);
 }
 
 int APS5_VABI sceFontGraphicsSetupHandleDefault(FontGraphicsResource* resource, std::uint64_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsSetupHandleDefault(resource, flags);
 }
 
 int APS5_VABI sceFontGraphicsSetupLocation(FontGraphicsResource* resource, float x, float y) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsSetupLocation(resource, x, y);
 }
 
 int APS5_VABI sceFontGraphicsSetupPositioning(FontGraphicsResource* resource, std::uint32_t flags, float x, float y) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsSetupPositioning(resource, flags, x, y);
 }
 
 int APS5_VABI sceFontGraphicsSetupRotation(FontGraphicsResource* resource, float angle, float pivotX, float pivotY) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsSetupRotation(resource, angle, pivotX, pivotY);
 }
 
 int APS5_VABI sceFontGraphicsSetupScaling(FontGraphicsResource* resource, float scaleX, float scaleY, float pivotX, float pivotY) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsSetupScaling(resource, scaleX, scaleY, pivotX, pivotY);
 }
 
 int APS5_VABI sceFontGraphicsSetupShapeFill(FontGraphicsResource* resource, const FontGraphicsFill* fill) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsSetupShapeFill(resource, fill);
 }
 
 int APS5_VABI sceFontGraphicsSetupShapeFillPlot(FontGraphicsResource* resource, const FontGraphicsFillPlot* plot) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsSetupShapeFillPlot(resource, plot);
 }
 
 int APS5_VABI sceFontGraphicsStructureCanvas(FontGraphicsDevice* device, std::uint32_t width, std::uint32_t height, std::int32_t format, FontGraphicsCanvas** canvas) {
@@ -281,63 +261,51 @@ int APS5_VABI sceFontGraphicsStructureSurfaceTexture(FontGraphicsDevice* device,
 }
 
 int APS5_VABI sceFontGraphicsUpdateClipping(FontGraphicsResource* resource, const FontGraphicsRegion* region) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsUpdateClipping(resource, region);
 }
 
 int APS5_VABI sceFontGraphicsUpdateColorRates(FontGraphicsResource* resource, float red, float green, float blue, float alpha) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsUpdateColorRates(resource, red, green, blue, alpha);
 }
 
 int APS5_VABI sceFontGraphicsUpdateFillMethod(FontGraphicsResource* resource, const FontGraphicsFillMethod* method) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsUpdateFillMethod(resource, method);
 }
 
 int APS5_VABI sceFontGraphicsUpdateFillRates(FontGraphicsResource* resource, const FontGraphicsFillRates* rates) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsUpdateFillRates(resource, rates);
 }
 
 int APS5_VABI sceFontGraphicsUpdateGlyphFill(FontGraphicsResource* resource, const FontGraphicsFill* fill) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsUpdateGlyphFill(resource, fill);
 }
 
 int APS5_VABI sceFontGraphicsUpdateGlyphFillPlot(FontGraphicsResource* resource, const FontGraphicsFillPlot* plot) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsUpdateGlyphFillPlot(resource, plot);
 }
 
 int APS5_VABI sceFontGraphicsUpdateLocation(FontGraphicsResource* resource, float x, float y) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsUpdateLocation(resource, x, y);
 }
 
 int APS5_VABI sceFontGraphicsUpdatePositioning(FontGraphicsResource* resource, std::uint32_t flags, float x, float y) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsUpdatePositioning(resource, flags, x, y);
 }
 
 int APS5_VABI sceFontGraphicsUpdateRotation(FontGraphicsResource* resource, float angle, float pivotX, float pivotY) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsUpdateRotation(resource, angle, pivotX, pivotY);
 }
 
 int APS5_VABI sceFontGraphicsUpdateScaling(FontGraphicsResource* resource, float scaleX, float scaleY, float pivotX, float pivotY) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsUpdateScaling(resource, scaleX, scaleY, pivotX, pivotY);
 }
 
 int APS5_VABI sceFontGraphicsUpdateShapeFill(FontGraphicsResource* resource, const FontGraphicsFill* fill) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsUpdateShapeFill(resource, fill);
 }
 
 int APS5_VABI sceFontGraphicsUpdateShapeFillPlot(FontGraphicsResource* resource, const FontGraphicsFillPlot* plot) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Font::GraphicsUpdateShapeFillPlot(resource, plot);
 }
 
 void APS5_VABI sceFontSetGraphicsErrorCallback(Font::GraphicsErrorCallback callback) {
