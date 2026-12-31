@@ -64,7 +64,6 @@ bool ThrowsGuestFault(Function function) {
 TextStream NewStream() {
     StringBuilder builder{String()};
     builder.shouldCrashOnOverflow = true;
-    builder.is8Bit = true;
     TextStream stream{builder};
     stream.formattingFlags = 0;
     stream.multiLineMode = false;
