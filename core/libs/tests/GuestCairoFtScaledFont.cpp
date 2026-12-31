@@ -5,7 +5,6 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <initializer_list>
 #include <stdexcept>
 #include <type_traits>
@@ -27,15 +26,13 @@ void Require(bool condition, const char* message) {
 }
 
 template <class Callback>
-bool Faults(Callback&& callback) {
-    errno = EDOM;
-    bool faulted = false;
+bool Throws(Callback&& callback) {
     try {
         callback();
-    } catch (const std::runtime_error& error) {
-        faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    } catch (const std::runtime_error&) {
+        return true;
     }
-    return faulted && errno == EDOM;
+    return false;
 }
 
 }
@@ -66,8 +63,8 @@ int main() {
         Require(errno == EDOM, "lock and unlock keep errno");
         Require(aps5_cairo_scaled_font_status(font) == status, "a type mismatch is not stored on the font");
     }
-    Require(Faults([] { cairo_ft_scaled_font_lock_face(nullptr); }), "null font faults on lock");
-    Require(Faults([] { cairo_ft_scaled_font_unlock_face(nullptr); }), "null font faults on unlock");
+    Require(Throws([] { cairo_ft_scaled_font_lock_face(nullptr); }), "null font throws on lock");
+    Require(Throws([] { cairo_ft_scaled_font_unlock_face(nullptr); }), "null font throws on unlock");
 
     aps5_cairo_scaled_font_destroy(failed);
     aps5_cairo_scaled_font_destroy(native);

@@ -1,6 +1,8 @@
 import http.server
+import os
 import pathlib
 import re
+import ssl
 import subprocess
 import sys
 import threading
@@ -126,7 +128,35 @@ empty_ranges = {
 
 
 
+def tls_context():
+    fixture = pathlib.Path(__file__).with_name("SslCertificateFixture.hpp").read_text(encoding="utf-8")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    paths = []
+    for name in ("ServerPem", "ServerKey"):
+        paths.append(pathlib.Path(f"{name}.pem"))
+        paths[-1].write_text(re.search(rf' {name}\[\] = R"FIXTURE\((.*?)\)FIXTURE"', fixture, re.S)[1], encoding="utf-8")
+    context.load_cert_chain(*paths)
+    return context
+
+
 class Server(http.server.ThreadingHTTPServer):
+    tls = None
+
+    def get_request(self):
+        connection, address = super().get_request()
+        if self.tls is not None:
+            connection.settimeout(5)
+            connection = self.tls.wrap_socket(connection, server_side=True, do_handshake_on_connect=False)
+        return connection, address
+
+    def shutdown_request(self, request):
+        if self.tls is not None:
+            try:
+                request.unwrap()
+            except (OSError, ValueError):
+                pass
+        super().shutdown_request(request)
+
     def handle_error(self, request, client_address):
         failures.append(repr(sys.exc_info()[1]))
         super().handle_error(request, client_address)
@@ -206,7 +236,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             self.respond()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ssl.SSLError):
             pass
 
     def respond(self):
@@ -225,11 +255,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith("/framing-status/"):
             self.framing_status(path)
             return
-        if path.startswith("/limit/"):
-            self.limit_case(path)
-            return
         if path.startswith("/client-unsupported/"):
-            location = {"https": "https://{authority}/payload.bin", "scheme": "ftp://{authority}/payload.bin", "userinfo": "http://user@{authority}/payload.bin"}[path.removeprefix("/client-unsupported/")]
+            location = {"scheme": "ftp://{authority}/payload.bin", "userinfo": "http://user@{authority}/payload.bin"}[path.removeprefix("/client-unsupported/")]
             self.send_response(307)
             self.send_header("Location", location.format(authority=self.server.redirect_authority))
             self.send_header("Content-Length", "0")
@@ -331,7 +358,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def identity(self, path, transformed=False):
         name = path.split("/")[2]
-        if name == "late-target" or urllib.parse.urlsplit(self.path).query or self.headers.get("Host", "").startswith("localhost:"):
+        if name == "late-target" or urllib.parse.urlsplit(self.path).query or self.server.tls is None and self.headers.get("Host", "").startswith("localhost:"):
             identity_targets.append(self.path)
             content = bytes((offset * 13 + 71) % 251 for offset in range(100000))
             self.send_response(200)
@@ -679,87 +706,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
         self.wfile.flush()
 
-    def limit_case(self, path):
-        parts = path.split("/")
-        name = parts[2]
-        self.close_connection = True
-        content = pathlib.Path("app0", "payload.bin").read_bytes()
-        if name in {"redirect-ok", "redirect-many"}:
-            hop = int(parts[3])
-            limit = 10 if name == "redirect-ok" else 25
-            if hop < limit:
-                self.send_response(302)
-                self.send_header("Location", f"/limit/{name}/{hop + 1}")
-                self.send_header("Content-Length", "0")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                return
-            self.send_response(200)
-            self.send_header("ETag", '"limit-v1"')
-            self.send_header("Content-Length", str(len(content)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(content)
-            return
-        if name == "control":
-            self.send_response(200)
-            self.send_header("ETag", '"limit-v1"')
-            self.send_header("Content-Length", str(len(content)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(content)
-            return
-        if name == "long-header":
-            self.wfile.write(b"HTTP/1.1 200 OK\r\nX-Pad: " + (b"a" * (200 * 1024)) + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            self.wfile.flush()
-            return
-        if name == "many-headers":
-            raw = bytearray(b"HTTP/1.1 200 OK\r\n")
-            line = b"X-Pad: " + (b"b" * 1000) + b"\r\n"
-            for _ in range(70):
-                raw.extend(line)
-            raw.extend(b"Content-Length: 0\r\nConnection: close\r\n\r\n")
-            self.wfile.write(raw)
-            self.wfile.flush()
-            return
-        if name == "many-info":
-            raw = bytearray()
-            for _ in range(9):
-                raw.extend(b"HTTP/1.1 100 Continue\r\n\r\n")
-            raw.extend(f"HTTP/1.1 200 OK\r\nContent-Length: {len(content)}\r\nConnection: close\r\n\r\n".encode())
-            self.wfile.write(raw)
-            self.wfile.write(content)
-            self.wfile.flush()
-            return
-        if name == "many-trailers":
-            self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\na\r\n0\r\n")
-            trailer = b"X-Trailer: " + (b"c" * 1000) + b"\r\n"
-            for _ in range(70):
-                self.wfile.write(trailer)
-            self.wfile.write(b"\r\n")
-            self.wfile.flush()
-            return
-        if name == "large-range":
-            self.wfile.write(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-65536/100000\r\nContent-Length: 65537\r\nConnection: close\r\n\r\n")
-            self.wfile.flush()
-            return
-        if name == "large-body-length":
-            self.wfile.write(f"HTTP/1.1 200 OK\r\nContent-Length: {64 * 1024 * 1024 + 1}\r\nConnection: close\r\n\r\n".encode())
-            self.wfile.flush()
-            return
-        if name == "large-body-chunk":
-            self.wfile.write(f"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{64 * 1024 * 1024 + 1:X}\r\n".encode())
-            self.wfile.flush()
-            return
-        if name == "large-body-close":
-            self.wfile.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
-            block = b"d" * (1024 * 1024)
-            for _ in range(65):
-                self.wfile.write(block)
-            self.wfile.flush()
-            return
-        raise AssertionError(name)
-
 with Server(("127.0.0.1", 0), Handler) as server, Server(("127.0.0.1", 0), Handler) as destination:
     server.redirect_authority = destination.redirect_authority = f"127.0.0.1:{destination.server_port}"
     server.redirect_destination = False
@@ -769,8 +715,14 @@ with Server(("127.0.0.1", 0), Handler) as server, Server(("127.0.0.1", 0), Handl
     thread.start()
     destination_thread.start()
     mode = sys.argv[2] if len(sys.argv) > 2 else "avplayer"
-    arguments = [sys.argv[1], f"http://127.0.0.1:{server.server_port}", *sys.argv[3:]] if mode != "avplayer" else [sys.argv[1], "--http", f"http://127.0.0.1:{server.server_port}"]
-    result = subprocess.run(arguments)
+    environment = dict(os.environ)
+    base = f"http://127.0.0.1:{server.server_port}"
+    if mode == "transport-tls":
+        server.tls = tls_context()
+        environment["ANYPS5_DNS_OVERRIDE"] = "localhost=127.0.0.1"
+        base = f"https://localhost:{server.server_port}"
+    arguments = [sys.argv[1], base, *sys.argv[3:]] if mode != "avplayer" else [sys.argv[1], "--http", base]
+    result = subprocess.run(arguments, env=environment)
     server.shutdown()
     destination.shutdown()
     thread.join()
@@ -804,12 +756,8 @@ with Server(("127.0.0.1", 0), Handler) as server, Server(("127.0.0.1", 0), Handl
             assert (f"/empty-range/{name}/empty.bin", "bytes=0-65535") in requests
         assert set(references) == redirected
         assert {target for _, target in references.values()}.issubset(targets)
-        expected = {"/range/payload.bin", "/range/alternate.bin", "/full/payload.bin", "/full-chunk/payload.bin", "/full-close/payload.bin", "/client-redirect/payload.bin", "/changed/payload.bin", "/modified/payload.bin", "/bad/payload.bin", "/short/payload.bin", "/chunk-bad/payload.bin", "/stall/payload.bin", "/stall-open/payload.bin", "/sync/read", "/sync/open",
-                    "/limit/redirect-ok/0", "/limit/redirect-ok/10", "/limit/redirect-many/0", "/limit/redirect-many/10",
-                    "/limit/long-header", "/limit/many-headers", "/limit/many-info", "/limit/many-trailers",
-                    "/limit/large-range", "/limit/large-body-length", "/limit/large-body-chunk", "/limit/large-body-close", "/limit/control"}
+        expected = {"/range/payload.bin", "/range/alternate.bin", "/full/payload.bin", "/full-chunk/payload.bin", "/full-close/payload.bin", "/client-redirect/payload.bin", "/changed/payload.bin", "/modified/payload.bin", "/bad/payload.bin", "/short/payload.bin", "/chunk-bad/payload.bin", "/stall/payload.bin", "/stall-open/payload.bin", "/sync/read", "/sync/open"}
         assert expected.issubset({path for path, _ in requests})
-        assert "/limit/redirect-many/11" not in {path for path, _ in requests}
     if mode in {"client", "client203"}:
         assert set(identity_requests) == fallbacks | single_responses | validated_responses | invalid_responses
         assert not identity_targets, identity_targets

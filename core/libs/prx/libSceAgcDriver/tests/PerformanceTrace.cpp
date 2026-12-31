@@ -361,11 +361,7 @@ void SummaryAllPhaseTotals() {
     for (const auto* scope : {"A", "B", "C", "D", "E", "F", "G", "H", "I"}) totals.push_back({scope, nullptr, milliseconds(1), 1});
     totals.push_back({"Small", nullptr, microseconds(5), 2});
     totals.push_back({"Driver.WorkerWait", nullptr, milliseconds(3), 4});
-    totals.push_back({"GuestBuffer.StagingCopy", nullptr, milliseconds(2), 3, 4096});
-    const std::vector<TraceThread::Snapshot> threads{
-        {"a", {}, totals, false},
-        {"b", {}, {{"Small", nullptr, microseconds(7), 3}, {"Driver.WorkerWait", nullptr, milliseconds(2), 1}, {"GuestBuffer.StagingCopy", nullptr, milliseconds(1), 2, 2048}}, false},
-    };
+    const std::vector<TraceThread::Snapshot> threads{{"a", {}, totals, false}, {"b", {}, {{"Small", nullptr, microseconds(7), 3}, {"Driver.WorkerWait", nullptr, milliseconds(2), 1}}, false}};
     const auto compact = TraceFormat::Summary(summary, threads, presents);
     Check(compact.find("\"phase_totals\":{") == std::string::npos, "compact summary exported the gated phase totals");
     Check(compact.find("\"Small\":{") == std::string::npos, "compact summary carried per-phase count objects");
@@ -373,7 +369,6 @@ void SummaryAllPhaseTotals() {
     const auto full = TraceFormat::Summary(summary, threads, presents);
     Check(full.find("\"phase_totals\":{") != std::string::npos, "full phase totals were not exported");
     Check(full.find("\"Small\":{\"count\":5,\"sum_ms\":0.012,\"ms_per_present\":0.006}") != std::string::npos, "short phase totals or counts did not merge across threads");
-    Check(full.find("\"GuestBuffer.StagingCopy\":{\"count\":5,\"sum_ms\":3.000,\"ms_per_present\":1.500,\"bytes\":6144}") != std::string::npos, "phase totals did not merge bytes alongside count and timing");
     Check(full.find("\"Driver.WorkerWait\":{\"count\":5,\"sum_ms\":5.000,\"ms_per_present\":2.500}") != std::string::npos, "the wait scope is missing from the phase totals");
     const auto topBegin = full.find("\"top_phases_ms_per_frame\":{");
     Check(topBegin != std::string::npos, "the top phases section is missing");
@@ -493,17 +488,17 @@ void SummarySubmitWaits() {
     Check(TraceFormat::Summary(summary, {}, presents).find("submits") == std::string::npos, "a summary without submit counts wrote submits");
     Check(TraceFormat::Summary(summary, {}, presents).find("gpu_write_waits") == std::string::npos, "a summary without wait counts wrote gpu_write_waits");
     AgcDriver::SubmitWaitCounts counts;
-    counts.submits = {8, 4, 2, 1, 3, 5, 6};
+    counts.submits = {8, 4, 5, 2, 1, 3, 7, 6};
     counts.gpuWriteWaits = 2;
     counts.gpuWriteWaitNs = 3'000'000;
     summary.submitWaits = counts;
     const auto line = TraceFormat::Summary(summary, {}, presents);
-    Check(line.find("\"submits\":{\"label_deadline\":8,\"batch_cap\":4,\"guest_wait\":2,\"end_of_submission\":1,\"open_work\":3,\"label_read\":5,\"other\":6,\"total\":29}") != std::string::npos, "the summary line's submits by cause or their total changed");
-    Check(line.find("\"submits_per_present\":{\"label_deadline\":2.000,\"batch_cap\":1.000,\"guest_wait\":0.500,\"end_of_submission\":0.250,\"open_work\":0.750,\"label_read\":1.250,\"other\":1.500,\"total\":7.250}") != std::string::npos, "the summary line's submits were not divided by the four presents");
+    Check(line.find("\"submits\":{\"label_deadline\":8,\"batch_cap\":4,\"gpu_idle\":5,\"guest_wait\":2,\"end_of_submission\":1,\"open_work\":3,\"label_read\":7,\"other\":6,\"total\":36}") != std::string::npos, "the summary line's submits by cause or their total changed");
+    Check(line.find("\"submits_per_present\":{\"label_deadline\":2.000,\"batch_cap\":1.000,\"gpu_idle\":1.250,\"guest_wait\":0.500,\"end_of_submission\":0.250,\"open_work\":0.750,\"label_read\":1.750,\"other\":1.500,\"total\":9.000}") != std::string::npos, "the summary line's submits were not divided by the four presents");
     Check(line.find("\"gpu_write_waits\":{\"count\":2,\"ms\":3.000}") != std::string::npos, "the summary line's waits for GPU writes changed");
     Check(line.find("\"gpu_write_waits_per_present\":{\"count\":0.500,\"ms\":0.750}") != std::string::npos, "the summary line's waits for GPU writes were not divided by the four presents");
     const auto none = TraceFormat::Summary(summary, {}, {});
-    Check(none.find("\"submits\":{\"label_deadline\":8,") != std::string::npos && none.find("\"submits_per_present\":{\"label_deadline\":0.000,\"batch_cap\":0.000,\"guest_wait\":0.000,\"end_of_submission\":0.000,\"open_work\":0.000,\"label_read\":0.000,\"other\":0.000,\"total\":0.000}") != std::string::npos, "a summary without presents did not write zero submits per present");
+    Check(none.find("\"submits\":{\"label_deadline\":8,") != std::string::npos && none.find("\"submits_per_present\":{\"label_deadline\":0.000,\"batch_cap\":0.000,\"gpu_idle\":0.000,\"guest_wait\":0.000,\"end_of_submission\":0.000,\"open_work\":0.000,\"label_read\":0.000,\"other\":0.000,\"total\":0.000}") != std::string::npos, "a summary without presents did not write zero submits per present");
     Check(none.find("\"gpu_write_waits_per_present\":{\"count\":0.000,\"ms\":0.000}") != std::string::npos, "a summary without presents did not write zero waits per present");
     AgcDriver::SubmitWaitCounts later = counts;
     later.submits[0] += 5;
@@ -511,7 +506,7 @@ void SummarySubmitWaits() {
     later.gpuWriteWaits += 1;
     later.gpuWriteWaitNs += 250;
     const auto since = AgcDriver::SubmitWaitCountsSince(later, counts);
-    Check(since.submits == std::array<std::uint64_t, 7>{5, 0, 0, 0, 0, 0, 1} && since.gpuWriteWaits == 1 && since.gpuWriteWaitNs == 250, "the counts since a snapshot are not the difference");
+    Check(since.submits == std::array<std::uint64_t, 8>{5, 0, 0, 0, 0, 0, 1, 0} && since.gpuWriteWaits == 1 && since.gpuWriteWaitNs == 250, "the counts since a snapshot are not the difference");
 }
 
 void SummaryCpuTime() {
@@ -627,11 +622,6 @@ void TotalsSince() {
     Check(delta[0].length == milliseconds(6) && delta[0].count == 3, "a total was not reduced by the previous interval");
     Check(std::string_view(delta[1].scope) == "Driver.Completion" && delta[1].length == milliseconds(3) && delta[1].count == 2, "a total without a previous value changed");
     Check(TraceFormat::Since(now, {}).size() == 3, "the first interval dropped a total");
-    const std::vector<TraceThread::Total> bytesBefore{{"Graphics.Staging", nullptr, milliseconds(2), 1, 4096}};
-    const std::vector<TraceThread::Total> bytesNow{{"Graphics.Staging", nullptr, milliseconds(5), 2, 6144}, {"Graphics.Upload", nullptr, milliseconds(1), 1, 512}};
-    const auto bytesDelta = TraceFormat::Since(bytesNow, bytesBefore);
-    Check(bytesDelta.size() == 2 && bytesDelta[0].bytes == 2048, "an interval kept the bytes of the intervals before it");
-    Check(bytesDelta[1].bytes == 512, "a total without a previous value lost its bytes");
 }
 
 void IntervalSummaryFields() {

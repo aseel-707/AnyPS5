@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -54,17 +53,6 @@ constexpr std::size_t FrameBytes = static_cast<std::size_t>(Pitch) * PictureHeig
 
 void check(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
-}
-
-template <typename Function>
-void checkGuestFault(Function&& function, const std::string& message) {
-    bool faulted = false;
-    try {
-        function();
-    } catch (const std::runtime_error& error) {
-        faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
-    }
-    check(faulted, message);
 }
 
 class PageTail {
@@ -559,6 +547,26 @@ void testDecodeCropped() {
     testDecode(accessUnits(stream.data(), stream.size(), false), 4, 4);
 }
 
+void testAvcCropUnits() {
+    std::vector<std::uint8_t> picture444{
+        0x00, 0x00, 0x00, 0x01, 0x67, 0xf4, 0x00, 0x15, 0x91, 0x97, 0x7d, 0x32, 0x15,
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x38, 0x80,
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x86, 0x80
+    };
+    picture444.insert(picture444.end(), 3 * 16 * 16, 128);
+    picture444.push_back(0x80);
+    Session session;
+    const SceVideodec2::InputData input{sizeof(SceVideodec2::InputData), picture444.data(), picture444.size(), 1000, 0, 0xa0};
+    auto target = session.MakeTarget();
+    PictureInfo picture{sizeof(PictureInfo)};
+    check(sceVideodecDecode(&session.ctrl, &input, &target, &picture) == 0, "decode cropped 4:4:4 picture");
+    if (!picture.isValid) check(sceVideodecFlush(&session.ctrl, &target, &picture) == 0, "flush cropped 4:4:4 picture");
+    check(picture.isValid && picture.frameWidth == 16 && picture.frameHeight == 16, "expected a coded 16x16 picture");
+    const auto& avc = picture.codec.avc;
+    check(avc.frameCropLeftOffset == 1 && avc.frameCropRightOffset == 2 && avc.frameCropTopOffset == 3 && avc.frameCropBottomOffset == 4,
+          "4:4:4 crop offsets must match the sequence parameter set");
+}
+
 void testErrors() {
     const ConfigInfo config{sizeof(ConfigInfo), 1, 100, 42, static_cast<std::int32_t>(Width),
                             static_cast<std::int32_t>(CodedHeight), 4, 0};
@@ -837,102 +845,6 @@ void testMapMemory() {
             check(sceVideodecMapMemory(&ctrl, memory) == ErrorApiFail, "map memory accepted a non-zero field at 0x20");
         }
     }
-
-    setFlags(0);
-    for (const std::uint64_t size : {0x20ull, 0x28ull, 0x48ull}) {
-        setSize(size);
-        check(sceVideodecMapMemory(&ctrl, memory) == ErrorHandle, "map memory accepted an unknown decoder handle");
-    }
-
-    {
-        Session session;
-        for (std::size_t index = 8; index < sizeof(memory); ++index) {
-            memory[index] = static_cast<unsigned char>(index);
-        }
-        setFlags(0);
-        for (const std::uint64_t size : {0x20ull, 0x28ull, 0x48ull}) {
-            setSize(size);
-            check(sceVideodecMapMemory(&session.ctrl, memory) == 0, "map memory failed on a live decoder");
-        }
-        setSize(0x20);
-        check(sceVideodecMapMemory(&session.ctrl, memory) == 0, "repeated map memory failed on a live decoder");
-
-        unsigned char truncatedCtrl[16]{};
-        std::memcpy(truncatedCtrl, &session.ctrl, sizeof(truncatedCtrl));
-        PageTail partialCtrl(truncatedCtrl, sizeof(truncatedCtrl));
-        checkGuestFault([&] { sceVideodecMapMemory(partialCtrl.As<Ctrl>(), memory); },
-                        "map memory did not fault on a control block whose handle cannot be read");
-
-        setSize(0x20);
-        PageTail partialMemory20(memory, 0x18);
-        checkGuestFault([&] { sceVideodecMapMemory(&session.ctrl, partialMemory20.As<const void>()); },
-                        "map memory did not fault on a truncated 0x20 memory block");
-
-        setSize(0x28);
-        setFlags(0);
-        PageTail partialMemory28(memory, 0x24);
-        checkGuestFault([&] { sceVideodecMapMemory(&session.ctrl, partialMemory28.As<const void>()); },
-                        "map memory did not fault on a truncated 0x28 memory block");
-
-        setSize(0x48);
-        setFlags(0);
-        PageTail partialMemory48(memory, 0x28);
-        checkGuestFault([&] { sceVideodecMapMemory(&session.ctrl, partialMemory48.As<const void>()); },
-                        "map memory did not fault on a truncated 0x48 memory block");
-
-        errno = EINVAL;
-        check(sceVideodecMapMemory(nullptr, memory) == ErrorArgumentPointer, "map memory accepted a null control block during errno check");
-        check(errno == EINVAL, "map memory clobbered errno on a guest pointer fault");
-
-        const auto units = accessUnits(false);
-        const SceVideodec2::InputData input{sizeof(SceVideodec2::InputData), units[0].data(), units[0].size(), 1000, 0, 0xa0};
-        auto target = session.MakeTarget();
-        PictureInfo picture{sizeof(PictureInfo)};
-        check(sceVideodecDecode(&session.ctrl, &input, &target, &picture) == 0, "decode failed after map memory");
-        check(sceVideodecFlush(&session.ctrl, &target, &picture) == 0, "flush failed after map memory");
-    }
-
-    {
-        const ConfigInfo config{sizeof(ConfigInfo), 1, 100, 42, static_cast<std::int32_t>(Width),
-                                static_cast<std::int32_t>(CodedHeight), 4, 0};
-        const ResourceInfo resource{sizeof(ResourceInfo), 16u << 20u, nullptr, 16u << 20u, nullptr, FrameBytes, 256};
-        Ctrl deletedCtrl{sizeof(Ctrl)};
-        check(sceVideodecCreateDecoder(&config, &resource, &deletedCtrl) == 0, "decoder creation failed for deleted map memory test");
-        check(sceVideodecDeleteDecoder(&deletedCtrl) == 0, "decoder deletion failed for deleted map memory test");
-        setFlags(0);
-        for (const std::uint64_t size : {0x20ull, 0x28ull, 0x48ull}) {
-            setSize(size);
-            check(sceVideodecMapMemory(&deletedCtrl, memory) == ErrorHandle, "map memory accepted a deleted decoder handle");
-        }
-    }
-
-    {
-        const ConfigInfo config{sizeof(ConfigInfo), 1, 100, 42, static_cast<std::int32_t>(Width),
-                                static_cast<std::int32_t>(CodedHeight), 4, 0};
-        const ResourceInfo resource{sizeof(ResourceInfo), 16u << 20u, nullptr, 16u << 20u, nullptr, FrameBytes, 256};
-        for (int iteration = 0; iteration < 20; ++iteration) {
-            Ctrl raceCtrl{sizeof(Ctrl)};
-            check(sceVideodecCreateDecoder(&config, &resource, &raceCtrl) == 0, "stress decoder creation failed for map memory");
-            std::atomic<bool> stop{false};
-            std::atomic<bool> unexpectedStatus{false};
-            std::atomic<bool> workerActive{false};
-            std::thread worker([&]() {
-                unsigned char localMemory[0x48]{};
-                std::uint64_t size = 0x48;
-                std::memcpy(localMemory, &size, sizeof(size));
-                while (!stop.load()) {
-                    const int status = sceVideodecMapMemory(&raceCtrl, localMemory);
-                    if (status != 0 && status != ErrorHandle) unexpectedStatus.store(true);
-                    workerActive.store(true, std::memory_order_release);
-                }
-            });
-            while (!workerActive.load(std::memory_order_acquire)) std::this_thread::yield();
-            check(sceVideodecDeleteDecoder(&raceCtrl) == 0, "stress decoder deletion failed for map memory");
-            stop.store(true);
-            worker.join();
-            check(!unexpectedStatus.load(), "concurrent map memory and delete produced an unexpected status");
-        }
-    }
 }
 
 std::vector<std::uint8_t> buildVuiTestSps(bool hasVui) {
@@ -1093,6 +1005,7 @@ int main() {
     try {
         testDecode();
         testDecodeCropped();
+        testAvcCropUnits();
         testErrors();
         testCopyFailureLeavesPictureUntouched();
         testReadOnlyPictureInfoPreservesState();

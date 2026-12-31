@@ -344,11 +344,11 @@ void StoreFusedShader(const char* fn, Shader* fused_result, void* scratch_mem, c
     const GuestArena::HostWrite registerGuard(scratch_mem, registerBytes);
     const GuestArena::HostWrite outputGuard(fused_result, sizeof(Shader));
     if (!registerGuard.Open() || !outputGuard.Open() || !GuestWritable_nid_no_patch(scratch_mem, registerBytes) ||
-        !GuestWritable_nid_no_patch(fused_result, sizeof(Shader)) ||
-        (registerBytes != 0 && !GuestCopyOut_nid_no_patch(scratch_mem, registers, registerBytes)) ||
-        !GuestCopyOut_nid_no_patch(fused_result, &fused, sizeof(Shader))) {
+        !GuestWritable_nid_no_patch(fused_result, sizeof(Shader))) {
         throw std::invalid_argument(std::string(fn) + ": invalid argument");
     }
+    std::memcpy(scratch_mem, registers, registerBytes);
+    std::memcpy(fused_result, &fused, sizeof(Shader));
 }
 
 struct HullInPlace {
@@ -435,15 +435,9 @@ int APS5_VABI sceAgcFuseShaderHalves_0200(Shader* fused_result, const Shader* fr
     if (!CopyHalfHeaders(front, back, frontHeader, backHeader)) APS5_INVALID_ARG_EX;
     if (!ValidHalves(&frontHeader, &backHeader)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
     if (frontHeader.specials == nullptr || backHeader.specials == nullptr) Fail("sceAgcFuseShaderHalves_0200", "shader half has no special registers");
-    ShaderSpecialRegs frontSpecials{};
-    ShaderSpecialRegs backSpecials{};
-    if (!GuestCopyIn_nid_no_patch(&frontSpecials, frontHeader.specials, sizeof(frontSpecials)) ||
-        !GuestCopyIn_nid_no_patch(&backSpecials, backHeader.specials, sizeof(backSpecials))) {
-        APS5_INVALID_ARG_EX;
-    }
     const bool isGs = GeometryHalves(&frontHeader);
     const std::uint32_t stageBit = isGs ? (1u << 22u) : (1u << 21u);
-    if (((frontSpecials.vgt_shader_stages_en.value ^ backSpecials.vgt_shader_stages_en.value) & stageBit) != 0) {
+    if (((frontHeader.specials->vgt_shader_stages_en.value ^ backHeader.specials->vgt_shader_stages_en.value) & stageBit) != 0) {
         return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
     }
     if (isGs) return FuseGeometryHalves(fused_result, &frontHeader, &backHeader, scratch_mem);
@@ -451,19 +445,14 @@ int APS5_VABI sceAgcFuseShaderHalves_0200(Shader* fused_result, const Shader* fr
     fusedHeader.type = static_cast<std::uint8_t>(ShaderBinaryType::Hs);
     const std::vector<ShaderRegister> backInputs = HullBackInputs(back, backHeader);
     std::vector<ShaderRegister> registers = backInputs;
+    ShaderRegister* fused = registers.data();
     const std::uint32_t fusedCount = fusedHeader.num_sh_registers;
     const std::uint32_t frontCount = frontHeader.num_sh_registers;
-    std::vector<ShaderRegister> frontRegs(frontCount);
-    if (frontCount != 0 && (frontHeader.sh_registers == nullptr || !GuestCopyIn_nid_no_patch(frontRegs.data(), frontHeader.sh_registers, std::size_t{frontCount} * sizeof(ShaderRegister)))) {
-        APS5_INVALID_ARG_EX;
-    }
-    ShaderRegister* fused = registers.data();
-    ShaderRegister* frontSh = frontRegs.data();
     for (std::uint32_t occurrence = 0; occurrence < 2; ++occurrence) {
-        FindRegister(fused, fusedCount, SPI_SHADER_PGM_CHKSUM_HS, occurrence).value = FindRegister(frontSh, frontCount, SPI_SHADER_PGM_CHKSUM_HS, occurrence).value;
+        FindRegister(fused, fusedCount, SPI_SHADER_PGM_CHKSUM_HS, occurrence).value = FindRegister(frontHeader.sh_registers, frontCount, SPI_SHADER_PGM_CHKSUM_HS, occurrence).value;
     }
-    const auto& frontRsrc1 = FindRegister(frontSh, frontCount, SPI_SHADER_PGM_RSRC1_HS);
-    const auto& frontRsrc2 = FindRegister(frontSh, frontCount, SPI_SHADER_PGM_RSRC2_HS);
+    const auto& frontRsrc1 = FindRegister(frontHeader.sh_registers, frontCount, SPI_SHADER_PGM_RSRC1_HS);
+    const auto& frontRsrc2 = FindRegister(frontHeader.sh_registers, frontCount, SPI_SHADER_PGM_RSRC2_HS);
     auto& fusedRsrc1 = FindRegister(fused, fusedCount, SPI_SHADER_PGM_RSRC1_HS);
     auto& fusedRsrc2 = FindRegister(fused, fusedCount, SPI_SHADER_PGM_RSRC2_HS);
     const std::uint32_t frontVgprs = ((frontRsrc1.value & 0x3fu) + 1u) * 4u;
@@ -517,11 +506,10 @@ int APS5_VABI sceAgcGetFusedShaderSize(SizeAlign* dst, const Shader* front, cons
     const std::uint32_t align = 4;
     const GuestArena::HostWrite guard(dst, offsetof(SizeAlign, m_align) + sizeof(align));
     if (!guard.Open() || !GuestWritable_nid_no_patch(dst, offsetof(SizeAlign, m_align) + sizeof(align))) APS5_INVALID_ARG_EX;
-    auto* base = reinterpret_cast<std::byte*>(dst);
-    if (!GuestCopyOut_nid_no_patch(base + offsetof(SizeAlign, m_size), &size, sizeof(size)) ||
-        !GuestCopyOut_nid_no_patch(base + offsetof(SizeAlign, m_align), &align, sizeof(align))) {
-        APS5_INVALID_ARG_EX;
-    }
+    std::array<unsigned char, offsetof(SizeAlign, m_align) + sizeof(align)> staged{};
+    std::memcpy(staged.data() + offsetof(SizeAlign, m_size), &size, sizeof(size));
+    std::memcpy(staged.data() + offsetof(SizeAlign, m_align), &align, sizeof(align));
+    if (!GuestCopyOut_nid_no_patch(dst, staged.data(), staged.size())) APS5_INVALID_ARG_EX;
     return 0;
 }
 

@@ -32,7 +32,8 @@ constexpr int kErrInvalidParam = static_cast<int>(0x8026000C);
 constexpr int kErrExMode = static_cast<int>(0x80260015);
 constexpr int kErrAo2InvalidParam = static_cast<int>(0x80268001);
 constexpr int kErrAo2NotInitialized = static_cast<int>(0x80268006);
-constexpr int kErrAo2InvalidHandle = static_cast<int>(0x80260503);
+// Upstream #33289 measured the console answering invalid AudioOut2 handles with 0x80268001.
+constexpr int kErrAo2InvalidHandle = static_cast<int>(0x80268001);
 constexpr int kErrAo2Control = static_cast<int>(0x80268009);
 constexpr int kErrAo2InvalidPointer = static_cast<int>(0x8026800C);
 

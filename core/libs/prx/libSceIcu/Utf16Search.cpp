@@ -10,7 +10,6 @@
 #include "prx/libSceIcu/Utf16Search.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -19,11 +18,6 @@
 namespace {
 
 constexpr std::size_t None = std::numeric_limits<std::size_t>::max();
-
-struct ErrnoGuard {
-    int saved = errno;
-    ~ErrnoGuard() noexcept { errno = saved; }
-};
 
 bool Lead(char16_t value) { return value >= 0xd800 && value <= 0xdbff; }
 bool Trail(char16_t value) { return value >= 0xdc00 && value <= 0xdfff; }
@@ -182,14 +176,12 @@ GuestUnitReader::GuestUnitReader(const char16_t* base, const char* function)
     : base(reinterpret_cast<std::uintptr_t>(base)), function(function) {}
 
 char16_t GuestUnitReader::operator[](std::size_t index) {
-    if (base == 0 || index > (UINTPTR_MAX - base) / sizeof(char16_t)) GuestFault_nid_no_patch(function);
     const auto address = base + index * sizeof(char16_t);
     char16_t unit = 0;
     if (address >= first && address < last && last - address >= sizeof(unit)) {
         std::memcpy(&unit, window + (address - first), sizeof(unit));
         return unit;
     }
-    const ErrnoGuard saved;
     const auto page = address - address % sizeof(window);
     if (sizeof(window) - (address - page) < sizeof(unit) || page > UINTPTR_MAX - sizeof(window)) {
         if (!GuestCopyIn_nid_no_patch(&unit, reinterpret_cast<const void*>(address), sizeof(unit))) GuestFault_nid_no_patch(function);
@@ -227,7 +219,6 @@ void MoveGuestUnits(char16_t* destination, const char16_t* source, std::size_t c
     for (std::size_t done = 0; done < count;) {
         const auto units = (std::min)(count - done, GuestChunkUnits);
         const auto offset = backward ? count - done - units : done;
-        const ErrnoGuard saved;
         if (!GuestCopyIn_nid_no_patch(chunk, source + offset, units * sizeof(char16_t)) ||
             !GuestCopyOut_nid_no_patch(destination + offset, chunk, units * sizeof(char16_t)))
             GuestFault_nid_no_patch(function);
@@ -240,7 +231,6 @@ void StoreGuestUnits(char16_t* destination, const char16_t* units, std::size_t c
     if (count > (UINTPTR_MAX - to) / sizeof(char16_t)) GuestFault_nid_no_patch(function);
     for (std::size_t done = 0; done < count;) {
         const auto amount = (std::min)(count - done, GuestChunkUnits);
-        const ErrnoGuard saved;
         if (!GuestCopyOut_nid_no_patch(destination + done, units + done, amount * sizeof(char16_t))) GuestFault_nid_no_patch(function);
         done += amount;
     }
@@ -261,12 +251,10 @@ char16_t* APS5_VABI u_memset_nid_postfix(char16_t* destination, char16_t value, 
     if (count <= 0) return destination;
     if (!destination) GuestFault_nid_no_patch(__func__);
     const auto total = static_cast<std::size_t>(count);
-    if (total > (UINTPTR_MAX - reinterpret_cast<std::uintptr_t>(destination)) / sizeof(char16_t)) GuestFault_nid_no_patch(__func__);
     char16_t chunk[Icu::GuestChunkUnits];
     std::fill_n(chunk, (std::min)(total, Icu::GuestChunkUnits), value);
     for (std::size_t done = 0; done < total;) {
         const auto units = (std::min)(total - done, Icu::GuestChunkUnits);
-        const ErrnoGuard saved;
         if (!GuestCopyOut_nid_no_patch(destination + done, chunk, units * sizeof(char16_t))) GuestFault_nid_no_patch(__func__);
         done += units;
     }

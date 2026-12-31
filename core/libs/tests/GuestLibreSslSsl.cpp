@@ -312,10 +312,10 @@ static void TestGetPeerCertChain() {
     Require(SSL_get_peer_cert_chain_nid_postfix(Ssl(&ssl)) == nullptr);
     Require(std::memcmp(&ssl, before, sizeof(ssl)) == 0);
     Require(ERR_peek_error_nid_postfix() == firstError);
-    LibreSslSession session {};
+    int session = 0;
     ssl.session = &session;
     std::memcpy(before, &ssl, sizeof(ssl));
-    Require(SSL_get_peer_cert_chain_nid_postfix(Ssl(&ssl)) == nullptr);
+    RequireThrows([&] { SSL_get_peer_cert_chain_nid_postfix(Ssl(&ssl)); });
     Require(std::memcmp(&ssl, before, sizeof(ssl)) == 0);
     Require(ERR_peek_error_nid_postfix() == firstError);
     Require(ERR_get_error_nid_postfix() == firstError);

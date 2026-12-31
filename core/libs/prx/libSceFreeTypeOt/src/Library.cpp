@@ -10,16 +10,20 @@
 
 #include <cerrno>
 #include <cstddef>
-#if defined(_WIN32)
-#include <array>
-#include <mutex>
-#include <stdexcept>
-#include <utility>
-#endif
+
+extern "C" {
+
+int APS5_VABI FT_Reference_Library_nid_postfix(FreeType::GuestLibrary* library) {
+    return FreeTypeReferenceLibrary_nid_no_patch(library);
+}
+
+int APS5_VABI FT_New_Library_nid_postfix(FreeType::GuestMemoryRec* memory, FreeType::GuestLibrary** alibrary) {
+    return FreeTypeNewLibrary_nid_no_patch(memory, alibrary);
+}
+
+}
 
 namespace {
-
-constexpr std::uint32_t MaxDebugHooks = 4;
 
 bool CopyIn(void* destination, const void* source, std::size_t bytes) {
     const int saved = errno;
@@ -28,87 +32,11 @@ bool CopyIn(void* destination, const void* source, std::size_t bytes) {
     return ok;
 }
 
-FT_Library ReadLibrary(FreeType::GuestLibrary* library, const char* function) {
+FT_Library ReadLibrary(FreeType::GuestLibrary* library) {
     FT_Library host = nullptr;
-    if (!CopyIn(&host, &library->host, sizeof(host)) || !host) GuestFault_nid_no_patch(function);
+    if (!CopyIn(&host, &library->host, sizeof(host)) || !host) GuestFault_nid_no_patch("FT_Lookup_Renderer");
     return host;
 }
-
-class PinnedLibraryGuard {
-public:
-    explicit PinnedLibraryGuard(FreeType::GuestLibrary* library) {
-        if (FreeTypePinLibrary_nid_no_patch(library, &host)) {
-            pinned = library;
-        }
-    }
-
-    PinnedLibraryGuard(const PinnedLibraryGuard&) = delete;
-    PinnedLibraryGuard& operator=(const PinnedLibraryGuard&) = delete;
-
-    ~PinnedLibraryGuard() {
-        if (pinned) FreeTypeUnpinLibrary_nid_no_patch(pinned);
-    }
-
-    FreeType::GuestLibrary* Library() const { return pinned; }
-    FT_Library Host() const { return host; }
-
-private:
-    FreeType::GuestLibrary* pinned = nullptr;
-    FT_Library host = nullptr;
-};
-
-#if defined(_WIN32)
-constexpr std::size_t MaxDebugHookTrampolines = 256;
-
-struct DebugHookSlot {
-    FreeType::GuestLibrary* guest = nullptr;
-    FT_Library host = nullptr;
-    std::uint32_t hookIndex = 0;
-    FreeType::GuestDebugHookFunc hook = nullptr;
-};
-
-std::mutex g_debugHookMutex;
-std::array<DebugHookSlot, MaxDebugHookTrampolines> g_debugHookSlots{};
-
-template <std::size_t Entry>
-FT_Error InvokeGuestDebugHook(void* argument) {
-    FreeType::GuestDebugHookFunc hook = nullptr;
-    {
-        const std::lock_guard lock(g_debugHookMutex);
-        hook = g_debugHookSlots[Entry].hook;
-    }
-    return hook ? static_cast<FT_Error>(hook(argument)) : FT_Err_Ok;
-}
-
-template <std::size_t... Indices>
-constexpr std::array<FT_DebugHook_Func, sizeof...(Indices)> MakeDebugHookTrampolines(std::index_sequence<Indices...>) {
-    return {InvokeGuestDebugHook<Indices>...};
-}
-
-constexpr auto g_debugHookTrampolines = MakeDebugHookTrampolines(std::make_index_sequence<MaxDebugHookTrampolines>{});
-
-FT_DebugHook_Func RegisterDebugHookTrampoline(FreeType::GuestLibrary* library, FT_Library host, std::uint32_t hookIndex,
-                                              FreeType::GuestDebugHookFunc debugHook) {
-    const std::lock_guard lock(g_debugHookMutex);
-    std::size_t freeIndex = MaxDebugHookTrampolines;
-    for (std::size_t index = 0; index < g_debugHookSlots.size(); ++index) {
-        auto& entry = g_debugHookSlots[index];
-        if (entry.guest == library && entry.host == host && entry.hookIndex == hookIndex) {
-            entry.hook = debugHook;
-            return g_debugHookTrampolines[index];
-        }
-        if (freeIndex == MaxDebugHookTrampolines) {
-            const bool alive = entry.guest && FreeTypeIsRegisteredLibraryWithHost_nid_no_patch(entry.guest, entry.host);
-            if (!alive) freeIndex = index;
-        }
-    }
-    if (freeIndex == MaxDebugHookTrampolines) {
-        throw std::runtime_error("FT_Set_Debug_Hook: debug hook trampoline table exhausted");
-    }
-    g_debugHookSlots[freeIndex] = DebugHookSlot{library, host, hookIndex, debugHook};
-    return g_debugHookTrampolines[freeIndex];
-}
-#endif
 
 void SelectClassicInterpreter(FreeType::GuestLibrary* library, const char* caller) {
     FT_Library host = nullptr;
@@ -137,32 +65,13 @@ void APS5_VABI sceFreeTypeOtAddDefaultModules_nid_no_patch(FreeType::GuestLibrar
 }
 APS5_EXPORT("pSgOzwkzx4Y", sceFreeTypeOtAddDefaultModules_nid_no_patch);
 
-int APS5_VABI FT_Reference_Library_nid_postfix(FreeType::GuestLibrary* library) {
-    return FreeTypeReferenceLibrary_nid_no_patch(library);
-}
-
-int APS5_VABI FT_New_Library_nid_postfix(FreeType::GuestMemoryRec* memory, FreeType::GuestLibrary** alibrary) {
-    return FreeTypeNewLibrary_nid_no_patch(memory, alibrary);
-}
-
-void APS5_VABI FT_Set_Debug_Hook_nid_postfix(FreeType::GuestLibrary* library, std::uint32_t hookIndex, FreeType::GuestDebugHookFunc debugHook) {
-    if (!library || !debugHook || hookIndex >= MaxDebugHooks) return;
-    const PinnedLibraryGuard pinned(library);
-    if (!pinned.Library() || !pinned.Host()) GuestFault_nid_no_patch(__func__);
-#if defined(_WIN32)
-    FT_Set_Debug_Hook(pinned.Host(), hookIndex, RegisterDebugHookTrampoline(pinned.Library(), pinned.Host(), hookIndex, debugHook));
-#else
-    FT_Set_Debug_Hook(pinned.Host(), hookIndex, reinterpret_cast<FT_DebugHook_Func>(debugHook));
-#endif
-}
-
 }
 
 #if defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
 extern "C" void* APS5_VABI FT_Lookup_Renderer_nid_postfix(FreeType::GuestLibrary* library, std::uint32_t format, void** node) {
     if (!library) return nullptr;
     if (node) NotImplemented_nid_no_patch("FT_Lookup_Renderer");
-    const FT_Library host = ReadLibrary(library, "FT_Lookup_Renderer");
+    const FT_Library host = ReadLibrary(library);
     if (!FreeType::InGlyphFormatRange(format)) return nullptr;
     return FT_Get_Renderer(host, static_cast<FT_Glyph_Format>(format));
 }
@@ -192,7 +101,7 @@ void WriteNode(void** node, FT_ListNode value) {
 
 extern "C" void* APS5_VABI FT_Lookup_Renderer_nid_postfix(FreeType::GuestLibrary* library, std::uint32_t format, void** node) {
     if (!library) return nullptr;
-    const FT_Library host = ReadLibrary(library, "FT_Lookup_Renderer");
+    const FT_Library host = ReadLibrary(library);
     if (!FreeType::InGlyphFormatRange(format)) {
         if (node) {
             ReadNode(host, node);

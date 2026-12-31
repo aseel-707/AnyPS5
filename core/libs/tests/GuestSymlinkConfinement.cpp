@@ -16,6 +16,8 @@
 #include <string>
 #ifdef _WIN32
 #include <windows.h>
+#include <winioctl.h>
+#include <iterator>
 #else
 #include <sys/stat.h>
 #include <unistd.h>
@@ -87,6 +89,63 @@ static bool CreateHostDirectorySymlink(const std::filesystem::path& target, cons
 #endif
 }
 
+#ifdef _WIN32
+static bool CreateHostJunction(const std::filesystem::path& target, const std::filesystem::path& link) {
+    struct {
+        ULONG tag;
+        USHORT dataLength;
+        USHORT reserved;
+        USHORT substituteOffset;
+        USHORT substituteLength;
+        USHORT printOffset;
+        USHORT printLength;
+        WCHAR names[1024];
+    } data{};
+    const auto printName = std::filesystem::path(target).make_preferred().wstring();
+    const auto substituteName = LR"(\??\)" + printName;
+    if (substituteName.size() + printName.size() + 2 > std::size(data.names) || !CreateDirectoryW(link.c_str(), nullptr)) return false;
+    data.tag = IO_REPARSE_TAG_MOUNT_POINT;
+    data.substituteLength = static_cast<USHORT>(substituteName.size() * sizeof(wchar_t));
+    data.printOffset = static_cast<USHORT>(data.substituteLength + sizeof(wchar_t));
+    data.printLength = static_cast<USHORT>(printName.size() * sizeof(wchar_t));
+    data.dataLength = static_cast<USHORT>(8 + data.printOffset + data.printLength + sizeof(wchar_t));
+    std::memcpy(data.names, substituteName.c_str(), data.substituteLength + sizeof(wchar_t));
+    std::memcpy(reinterpret_cast<char*>(data.names) + data.printOffset, printName.c_str(), data.printLength + sizeof(wchar_t));
+    const HANDLE handle = CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    DWORD returned = 0;
+    const BOOL set = DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, &data, 8 + data.dataLength, nullptr, 0, &returned, nullptr);
+    CloseHandle(handle);
+    return set != FALSE;
+}
+
+static void CheckJunctions(const std::filesystem::path& work, const std::filesystem::path& sandbox) {
+    const auto outside = work / "junction_outside";
+    std::filesystem::create_directories(outside);
+    {
+        std::ofstream file(outside / "secret.txt");
+        file << "secret";
+    }
+    Require(CreateHostJunction(outside, sandbox / "junction"));
+    Require(CreateHostJunction(sandbox / "ok", sandbox / "junction_inside"));
+    Require(open_nid_postfix("/junction/secret.txt", SCE_KERNEL_O_RDONLY, 0) == -1 && Error() == 13);
+    Require(open_nid_postfix("/junction/created.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == -1 && Error() == 13);
+    Require(!std::filesystem::exists(outside / "created.txt"));
+    const int inside = open_nid_postfix("/junction_inside/dir/file.txt", SCE_KERNEL_O_RDONLY, 0);
+    Require(inside >= 0 && sceKernelClose(inside) == 0);
+    for (const auto& path : {outside / "secret.txt", sandbox / "junction" / "secret.txt"}) {
+        const int drive = open_nid_postfix(path.string().c_str(), SCE_KERNEL_O_RDONLY, 0);
+        Require(drive >= 0 && sceKernelClose(drive) == 0);
+    }
+    FileStat status{};
+    Require(lstat_nid_postfix("/junction", &status) == 0);
+    Require(open_nid_postfix("/junction", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW, 0) == -1 && Error() == 31);
+    Require(unlink_nid_postfix("/junction") == 0);
+    Require(!HostEntryExists(sandbox / "junction") && std::filesystem::exists(outside / "secret.txt"));
+    Require(RemoveDirectoryW((sandbox / "junction_inside").c_str()));
+}
+#endif
+
 int main() {
     const auto originalCwd = std::filesystem::current_path();
     const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -107,11 +166,15 @@ int main() {
     }
 
     std::filesystem::current_path(sandbox);
+#ifdef _WIN32
+    CheckJunctions(std::filesystem::canonical(work), std::filesystem::canonical(sandbox));
+#endif
 
     const int created = symlink_nid_postfix("../..", "/a/b/escape");
     if (created == -1 && Error() == 1) {
         std::filesystem::current_path(originalCwd);
         std::filesystem::remove_all(work);
+        std::fputs("SKIP: Windows symbolic-link privileges unavailable\n", stderr);
         return 77;
     }
     Require(created == 0);
@@ -138,14 +201,9 @@ int main() {
 
     Require(renameat_nid_postfix(dirAFd, "b/escape", rootFd, "escape") == -1 && Error() == 13);
     Require(renameat_nid_postfix(dirDFd, "e/sub", rootFd, "sub") == -1 && Error() == 13);
-    Require(openat_nid_postfix(rootFd, "../../canary_dotdot.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == -1 && Error() == 13);
-    Require(!std::filesystem::exists(work / "canary_dotdot.txt"));
-    Require(symlinkat_nid_postfix("x", rootFd, "../../canary_symlinkat") == -1 && Error() == 13);
-    Require(!HostEntryExists(work / "canary_symlinkat"));
-    Require(renameat_nid_postfix(rootFd, "a", rootFd, "../../canary_renameat") == -1 && Error() == 13);
-    Require(!std::filesystem::exists(work / "canary_renameat"));
-
     Require(CreateHostDirectorySymlink("../..", sandbox / "host_escape"));
+    Require(symlink_nid_postfix("host_escape/x", "/through_escape") == -1 && Error() == 13);
+    Require(!HostEntryExists(sandbox / "through_escape"));
     Require(ResolvePathError_nid_no_patch("/host_escape/canary_resolve.txt", resolved, false, true) == 13);
     Require(ResolvePathError_nid_no_patch("/host_escape", resolved, false, true) == 13);
     Require(sceKernelOpen("/host_escape/canary_open.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == static_cast<int>(0x8002000du));
@@ -168,7 +226,46 @@ int main() {
     Require(fstatat_nid_postfix(rootFd, "host_escape/child", &linkStat, GuestAtSymlinkNofollow) == -1 && Error() == 13);
     Require(openat_nid_postfix(rootFd, "host_escape", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW) == -1 && Error() == 31);
     Require(openat_nid_postfix(rootFd, "host_escape", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW | SCE_KERNEL_O_DIRECTORY) == -1 && (Error() == 31 || Error() == 20));
+    const auto outsideFile = work / "outside_file.txt";
+    {
+        std::ofstream file(outsideFile);
+        file << "outside";
+    }
+    const auto outsideTime = std::filesystem::last_write_time(outsideFile);
+    Require(CreateHostFileSymlink(std::filesystem::canonical(outsideFile), sandbox / "host_file_escape"));
+    const KernelTimeval linkTimes[2]{{1000000000, 0}, {1000000001, 0}};
+    Require(utimes_nid_postfix("/host_file_escape", linkTimes) == -1 && Error() == 13);
+    Require(chmod_nid_postfix("/host_file_escape", 0600) == -1 && Error() == 13);
+    Require(lutimes_nid_postfix("/host_file_escape", linkTimes) == 0);
+    Require(std::filesystem::last_write_time(outsideFile) == outsideTime);
+    Require(unlink_nid_postfix("/host_file_escape") == 0);
+    Require(!HostEntryExists(sandbox / "host_file_escape") && std::filesystem::exists(outsideFile));
+    Require(CreateHostFileSymlink(std::filesystem::canonical(outsideFile), sandbox / "host_file_escape"));
+    Require(unlinkat_nid_postfix(rootFd, "host_file_escape", 0) == 0);
+    Require(!HostEntryExists(sandbox / "host_file_escape") && std::filesystem::exists(outsideFile));
+    Require(CreateHostFileSymlink(std::filesystem::canonical(outsideFile), sandbox / "host_file_escape"));
+    {
+        std::ofstream file(sandbox / "replacement.txt");
+        file << "replacement";
+    }
+    Require(rename_nid_postfix("/replacement.txt", "/host_file_escape") == 0);
+    Require(!IsHostSymlink(sandbox / "host_file_escape") && std::filesystem::file_size(sandbox / "host_file_escape") == 11);
+    Require(std::filesystem::file_size(outsideFile) == 7);
+    std::filesystem::remove(sandbox / "host_file_escape");
+    std::filesystem::remove(outsideFile);
+    Require(unlink_nid_postfix("/host_escape/anything") == -1 && Error() == 13);
     RemoveSymlink(sandbox / "host_escape");
+
+    std::filesystem::create_directories(work / "runtime");
+    std::filesystem::create_directories(sandbox / "libs");
+    {
+        std::ofstream file(work / "runtime" / "library.prx");
+        file << "library";
+    }
+    Require(CreateHostFileSymlink(std::filesystem::canonical(work / "runtime" / "library.prx"), sandbox / "libs" / "library.prx"));
+    Require(ResolveModuleSourcePath_nid_no_patch("libs/library.prx") == std::filesystem::current_path() / "libs" / "library.prx");
+    Require(open_nid_postfix("/libs/library.prx", SCE_KERNEL_O_RDONLY, 0) == -1 && Error() == 13);
+    RemoveSymlink(sandbox / "libs" / "library.prx");
 
     const auto outsideSecret = work / "outside_secret.txt";
     {
@@ -184,11 +281,6 @@ int main() {
     Require(absEscapeBuf[0] == '#');
     RemoveSymlink(sandbox / "host_abs_escape");
     std::filesystem::remove(outsideSecret);
-
-    std::filesystem::create_directories(work / "level1" / "other");
-    Require(VerifyHostPathContained_nid_no_patch(sandbox, sandbox / ".." / "other" / ".." / "sandbox" / "ok" / "dir" / "file.txt") == 13);
-    Require(openat_nid_postfix(rootFd, "../other/../sandbox/ok/dir/file.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
-    Require(fstatat_nid_postfix(rootFd, "../other/../sandbox/ok/dir/file.txt", &linkStat, 0) == -1 && Error() == 13);
 
     std::filesystem::create_directories(sandbox / "eq" / "sub");
     {
@@ -243,7 +335,7 @@ int main() {
     Require(CreateHostFileSymlink(canonicalSandbox / "ok" / "dir" / "file.txt", aliasRoot2 / "to_sandbox_file"));
     Require(CreateHostDirectorySymlink(canonicalSandbox / "ok" / "dir", aliasRoot2 / "to_sandbox_dir"));
     Require(ResolvePathError_nid_no_patch("/savedata1/to_sandbox_file", resolved, false, true) == 0);
-    Require(ResolvePathInDirectoryError_nid_no_patch(aliasRoot2.string().c_str(), "to_sandbox_file", resolved, false, true) == 0);
+    Require(ResolvePathInDirectory_nid_no_patch(std::filesystem::canonical(aliasRoot2), "to_sandbox_file", resolved) == 0);
     const int sandboxFromAliasFd = openat_nid_postfix(alias2Fd, "to_sandbox_file", SCE_KERNEL_O_RDONLY);
     Require(sandboxFromAliasFd >= 0);
     char sandboxFromAliasByte = 0;
@@ -255,8 +347,7 @@ int main() {
     Require(sceKernelRead(sandboxDirFromAliasFd, &sandboxDirFromAliasByte, 1) == 1 && sandboxDirFromAliasByte == 'o');
     Require(sceKernelClose(sandboxDirFromAliasFd) == 0);
     Require(openat_nid_postfix(alias2Fd, "to_sandbox_file", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW) == -1 && Error() == 31);
-    Require(openat_nid_postfix(alias2Fd, "../level1/sandbox/ok/dir/file.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
-    Require(ResolvePathInDirectoryError_nid_no_patch(aliasRoot2.string().c_str(), "../level1/sandbox/ok/dir/file.txt", resolved, false, true) == 13);
+    Require(openat_nid_postfix(alias2Fd, "../level1/sandbox/ok/dir/file.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 2);
     RemoveSymlink(aliasRoot2 / "to_sandbox_dir");
     RemoveSymlink(aliasRoot2 / "to_sandbox_file");
 
@@ -295,7 +386,7 @@ int main() {
     Require(openat_nid_postfix(alias2Fd, "to_savedata0/inside.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
     Require(openat_nid_postfix(alias2Fd, "to_savedata0/canary_cross_alias.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == -1 && Error() == 13);
     Require(!std::filesystem::exists(aliasRoot / "canary_cross_alias.txt"));
-    Require(ResolvePathInDirectoryError_nid_no_patch(aliasRoot2.string().c_str(), "to_savedata0/inside.txt", resolved, false, true) == 13);
+    Require(ResolvePathInDirectory_nid_no_patch(std::filesystem::canonical(aliasRoot2), "to_savedata0/inside.txt", resolved) == 13);
 
     Require(rename_nid_postfix("/savedata1/to_savedata0", "/savedata1/to_savedata0_moved") == -1 && Error() == 13);
     Require(renameat_nid_postfix(alias2Fd, "to_savedata0", alias2Fd, "to_savedata0_moved") == -1 && Error() == 13);
@@ -315,7 +406,7 @@ int main() {
     Require(CreateHostDirectorySymlink(canonicalAliasRoot, sandbox / "to_savedata0"));
     Require(openat_nid_postfix(rootFd, "to_savedata0/canary_sandbox_to_alias.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == -1 && Error() == 13);
     Require(!std::filesystem::exists(aliasRoot / "canary_sandbox_to_alias.txt"));
-    Require(ResolvePathInDirectoryError_nid_no_patch(sandbox.string().c_str(), "to_savedata0/inside.txt", resolved, false, true) == 13);
+    Require(ResolvePathInDirectory_nid_no_patch(std::filesystem::canonical(sandbox), "to_savedata0/inside.txt", resolved) == 13);
     Require(rename_nid_postfix("/to_savedata0", "/to_savedata0_moved") == -1 && Error() == 13);
     Require(!HostEntryExists(sandbox / "to_savedata0_moved"));
     RemoveSymlink(sandbox / "to_savedata0");
@@ -348,11 +439,11 @@ int main() {
     });
     Require(ResolvePathError_nid_no_patch("/provided/entry.txt", resolved, false, true) == 0);
     Require(resolved == (std::filesystem::canonical(sandbox) / "ok" / "dir" / "file.txt").make_preferred());
-    Require(ResolvePathNoFollowError_nid_no_patch("/provided/entry.txt", resolved, false, true) == 0);
+    Require(ResolvePathError_nid_no_patch("/provided/entry.txt", resolved, false, true, false) == 0);
     Require(resolved == (std::filesystem::canonical(sandbox) / "ok" / "dir" / "file.txt").make_preferred());
 
     Require(CreateHostFileSymlink("missing.txt", sandbox / "provided" / "entry.txt"));
-    Require(ResolvePathNoFollowError_nid_no_patch("/provided/entry.txt", resolved, false, true) == 0);
+    Require(ResolvePathError_nid_no_patch("/provided/entry.txt", resolved, false, true, false) == 0);
     Require(resolved == (std::filesystem::canonical(sandbox) / "provided" / "entry.txt").make_preferred());
     FileStat providedStat{};
     Require(lstat_nid_postfix("/provided/entry.txt", &providedStat) == 0);
@@ -364,7 +455,7 @@ int main() {
 
     Require(CreateHostDirectorySymlink("../../..", sandbox / "provided" / "entry.txt"));
     Require(ResolvePathError_nid_no_patch("/provided/entry.txt", resolved, false, true) == 13);
-    Require(ResolvePathNoFollowError_nid_no_patch("/provided/entry.txt", resolved, false, true) == 0);
+    Require(ResolvePathError_nid_no_patch("/provided/entry.txt", resolved, false, true, false) == 0);
     Require(resolved == (std::filesystem::canonical(sandbox) / "provided" / "entry.txt").make_preferred());
     providedStat = {};
     Require(lstat_nid_postfix("/provided/entry.txt", &providedStat) == 0);

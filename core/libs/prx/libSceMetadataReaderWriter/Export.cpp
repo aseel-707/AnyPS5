@@ -9,7 +9,6 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
-#include "prx/libc/include/GuestHeap.hpp"
 #include <algorithm>
 
 namespace {
@@ -37,10 +36,6 @@ void WriteGuestBytes(void* destination, const void* source, const std::size_t by
 }
 
 std::size_t ParserInterfaceObjectBytes(const void* object) {
-    try {
-        return GuestHeap::GuestHeapUsableSize_nid_postfix(object);
-    } catch (const std::exception&) {
-    }
     try {
         return GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(object);
     } catch (const std::exception&) {

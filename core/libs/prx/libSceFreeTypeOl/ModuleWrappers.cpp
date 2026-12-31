@@ -126,9 +126,7 @@ APS5_EXPORT("q7kTOFaQrW4", sceFreeTypeOlFtaExportModuleSmoothLcdv_nid_no_patch);
 #include <cstdint>
 #include <cstring>
 #include <iterator>
-#include <limits>
 #include <stdexcept>
-#include <string>
 #include <vector>
 
 using namespace FreeType;
@@ -191,40 +189,26 @@ int SupportModules(void* library, const FT_Module_Class* first, const FT_Module_
     return error != 0 ? error : SupportModule(library, second);
 }
 
-std::string CopyGuestCString(const char* source, const char* func) {
-    std::string result;
-    const auto base = reinterpret_cast<std::uintptr_t>(source);
-    std::size_t offset = 0;
-    const int savedErrno = errno;
-    for (;;) {
-        if (offset > std::numeric_limits<std::uintptr_t>::max() - base) {
-            errno = savedErrno;
-            GuestFault_nid_no_patch(func);
-        }
-        const auto current = base + offset;
-        const std::size_t toPageEnd = 4096 - (current % 4096);
-        const std::size_t chunk = toPageEnd < 256 ? toPageEnd : 256;
-        char buffer[256];
-        const bool copied = GuestCopyIn_nid_no_patch(buffer, reinterpret_cast<const void*>(current), chunk);
-        errno = savedErrno;
-        if (!copied) GuestFault_nid_no_patch(func);
-        if (const auto* end = static_cast<const char*>(std::memchr(buffer, '\0', chunk))) {
-            result.append(buffer, static_cast<std::size_t>(end - buffer));
-            return result;
-        }
-        result.append(buffer, chunk);
-        offset += chunk;
-    }
-}
-
 int RemoveModule(void* library, const char* name) {
     const auto host = ReadGuestHost(library);
     if (!host) return 0x21;
-    auto* guest = static_cast<GuestLibrary*>(library);
     FT_Module module = FT_Get_Module(host, name);
     if (!module) return 0;
+    auto* guest = static_cast<GuestLibrary*>(library);
+    alignas(GuestLibrary) unsigned char libraryBytes[sizeof(GuestLibrary)];
+    const int savedErrno = errno;
+    const bool copiedLibrary = GuestCopyIn_nid_no_patch(libraryBytes, guest, sizeof(libraryBytes));
+    errno = savedErrno;
+    if (!copiedLibrary) return 0x21;
     for (const auto& face : guest->faces) {
-        if (face->host && reinterpret_cast<FT_Module>(face->host->driver) == module)
+        FT_Face faceHost = nullptr;
+        if (face) {
+            const int faceErrno = errno;
+            const bool copiedFace = GuestCopyIn_nid_no_patch(&faceHost, &face->host, sizeof(faceHost));
+            errno = faceErrno;
+            if (!copiedFace) return 0x21;
+        }
+        if (faceHost && reinterpret_cast<FT_Module>(faceHost->driver) == module)
             return FT_Err_Invalid_Argument;
     }
     return FT_Remove_Module(host, module);
@@ -877,27 +861,6 @@ int APS5_VABI sceFreeTypeOlAddModule_nid_postfix(void* library, const void* modu
     return AddGuestModule(library, module, __func__);
 }
 APS5_EXPORT("LonHHN98tMI", sceFreeTypeOlAddModule_nid_postfix);
-
-const void* APS5_VABI sceFreeTypeOlGetModuleInterface_nid_no_patch(void* library, const char* modName) {
-    if (!library || !modName) return nullptr;
-    FT_Library host = nullptr;
-    const int savedErrno = errno;
-    const bool aligned = reinterpret_cast<std::uintptr_t>(library) % alignof(GuestLibrary) == 0;
-    const bool copied = aligned && GuestCopyIn_nid_no_patch(&host, &static_cast<GuestLibrary*>(library)->host, sizeof(host));
-    errno = savedErrno;
-    if (!copied) GuestFault_nid_no_patch(__func__);
-    if (!host) return nullptr;
-    const std::string name = CopyGuestCString(modName, __func__);
-    const bool hasInterface = FreeTypeWithRegisteredLibrary_nid_no_patch(
-        static_cast<const GuestLibrary*>(library),
-        [](FT_Library liveHost, void* context) {
-            return FT_Get_Module_Interface(liveHost, static_cast<const std::string*>(context)->c_str()) != nullptr;
-        },
-        const_cast<std::string*>(&name));
-    if (!hasInterface) return nullptr;
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("5NYsP564wwY", sceFreeTypeOlGetModuleInterface_nid_no_patch);
 
 }
 

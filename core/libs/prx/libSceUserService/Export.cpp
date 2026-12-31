@@ -332,13 +332,6 @@ public:
  }
 };
 
-void NotifyUserEvent(std::uint32_t eventType, int userId) {
- std::shared_lock lock(eventCallbacksMutex);
- if (!initialized.load() || eventCallbacks.empty()) return;
- static EventDispatcher dispatcher;
- dispatcher.Enqueue({eventCallbacks, {eventType, userId}});
-}
-
 void RemoveDrainedCallbacks() {
  std::unique_lock lock(eventCallbacksMutex);
  std::erase_if(eventCallbacks, [](const auto& entry) {
@@ -368,42 +361,33 @@ extern "C" {
 
 void UserServiceSetUserConnected_nid_postfix(int userIndex, bool connected) {
     if (userIndex < 0 || userIndex >= USER_SERVICE_MAX_USERS) return;
-    bool notify = false;
-    const std::uint32_t eventType = connected ? 0u : 1u;
-    const int userId = USER_SERVICE_INITIAL_USER_ID + userIndex;
-    {
-        std::lock_guard lock(userMutex);
-        if (userConnected[userIndex] != connected) {
-            userConnected[userIndex] = connected;
-            if (!connected && foregroundUserId == userId) {
-                foregroundUserId = USER_SERVICE_INITIAL_USER_ID;
-                for (int i = 0; i < USER_SERVICE_MAX_USERS; ++i) {
-                    if (userConnected[i]) {
-                        foregroundUserId = USER_SERVICE_INITIAL_USER_ID + i;
-                        break;
-                    }
-                }
-            }
-            if (initialized.load()) {
-                notify = true;
-                bool collapsed = false;
-                for (auto it = eventQueue.begin(); it != eventQueue.end(); ++it) {
-                    if (it->userId == userId) {
-                        if (it->eventType != eventType) {
-                            eventQueue.erase(it);
-                        }
-                        collapsed = true;
-                        break;
-                    }
-                }
-                if (!collapsed) {
-                    eventQueue.push_back({eventType, userId});
-                }
+    std::shared_lock callbacksLock(eventCallbacksMutex);
+    std::lock_guard userLock(userMutex);
+    if (userConnected[userIndex] == connected) return;
+    userConnected[userIndex] = connected;
+    if (!connected && foregroundUserId == USER_SERVICE_INITIAL_USER_ID + userIndex) {
+        foregroundUserId = USER_SERVICE_INITIAL_USER_ID;
+        for (int i = 0; i < USER_SERVICE_MAX_USERS; ++i) {
+            if (userConnected[i]) {
+                foregroundUserId = USER_SERVICE_INITIAL_USER_ID + i;
+                break;
             }
         }
     }
-    if (notify) {
-        NotifyUserEvent(eventType, userId);
+    if (!initialized.load()) return;
+    const std::uint32_t eventType = connected ? 0u : 1u;
+    const int userId = USER_SERVICE_INITIAL_USER_ID + userIndex;
+    const auto pending = std::find_if(eventQueue.begin(), eventQueue.end(), [userId](const UserEvent& event) {
+        return event.userId == userId;
+    });
+    if (pending == eventQueue.end()) {
+        eventQueue.push_back({eventType, userId});
+    } else if (pending->eventType != eventType) {
+        eventQueue.erase(pending);
+    }
+    if (!eventCallbacks.empty()) {
+        static EventDispatcher dispatcher;
+        dispatcher.Enqueue({eventCallbacks, {eventType, userId}});
     }
 }
 
@@ -498,7 +482,8 @@ int APS5_VABI sceUserServiceGetGamePresets(int user_id, UserServiceGamePresets* 
   localPresets.display_sub_titles = ConfiguredSubtitlesPreset();
  }
  const int savedErrno = errno;
- const bool copied = GuestCopyOut_nid_no_patch(presets, &localPresets, sizeof(localPresets));
+ constexpr std::size_t firstPreset = offsetof(UserServiceGamePresets, difficulty);
+ const bool copied = GuestCopyOut_nid_no_patch(reinterpret_cast<std::byte*>(presets) + firstPreset, reinterpret_cast<const std::byte*>(&localPresets) + firstPreset, sizeof(localPresets) - firstPreset);
  errno = savedErrno;
  if (!copied) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;

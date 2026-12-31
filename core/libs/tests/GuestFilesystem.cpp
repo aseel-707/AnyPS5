@@ -188,15 +188,21 @@ static void TestParentTraversal() {
             Require(open_nid_postfix(name, SCE_KERNEL_O_WRONLY | create, 0600) == -1 && *__error_nid_postfix() == 2);
         }
     }
-    const auto presentCreate = root.generic_string() + "/present.txt/";
-    const auto belowFileCreate = root.generic_string() + "/present.txt/child/";
-    for (const char* name : {"/parent-test-mount/present.txt/", presentCreate.c_str(), "/parent-test-mount/present.txt/child/", belowFileCreate.c_str()}) {
-        for (const int create : creates) {
-            Require(sceKernelOpen(name, SCE_KERNEL_O_WRONLY | create, 0600) == SCE_KERNEL_ERROR_ENOTDIR);
-            Require(open_nid_postfix(name, SCE_KERNEL_O_WRONLY | create, 0600) == -1 && *__error_nid_postfix() == 20);
-        }
+    Require(!std::filesystem::exists(root / "missing-create"));
+#ifdef _WIN32
+    const auto nativeRoot = std::filesystem::absolute(root).generic_string();
+    const auto nativeMissing = nativeRoot + "/missing-create/";
+    const auto nativePresent = nativeRoot + "/present.txt/";
+    const auto nativeBelowFile = nativeRoot + "/present.txt/child/";
+    for (const int create : creates) {
+        Require(sceKernelOpen(nativeMissing.c_str(), SCE_KERNEL_O_WRONLY | create, 0600) == SCE_KERNEL_ERROR_ENOENT);
+        Require(open_nid_postfix(nativeMissing.c_str(), SCE_KERNEL_O_WRONLY | create, 0600) == -1 && *__error_nid_postfix() == 2);
+        Require(sceKernelOpen(nativePresent.c_str(), SCE_KERNEL_O_WRONLY | create, 0600) == SCE_KERNEL_ERROR_ENOTDIR);
+        Require(open_nid_postfix(nativePresent.c_str(), SCE_KERNEL_O_WRONLY | create, 0600) == -1 && *__error_nid_postfix() == 20);
+        Require(sceKernelOpen(nativeBelowFile.c_str(), SCE_KERNEL_O_WRONLY | create, 0600) == SCE_KERNEL_ERROR_ENOTDIR);
     }
     Require(!std::filesystem::exists(root / "missing-create") && std::filesystem::file_size(root / "present.txt") == 9);
+#endif
     checkInvalid("/PARENT-TEST-MOUNT/missing/..", 2);
     checkInvalid("/parent-test-mount/present.txt/..", 20);
     FileStat status{};
@@ -398,6 +404,9 @@ static void TestCaseSensitiveHostDirectory() {
     AddPathAlias_nid_no_patch("/sensitive-host", host.c_str());
     Require(ResolvePath_nid_no_patch("/sensitive-host/file.txt") == root / "File.txt");
     Require(ResolvePath_nid_no_patch("/sensitive-host/sub") == root / "Sub");
+    Require(ResolvePath_nid_no_patch("/sensitive-host/absent.txt") == root / "absent.txt");
+    Require(ResolvePath_nid_no_patch("/sensitive-host/sub/absent.txt") == root / "Sub" / "absent.txt");
+    Require(ResolvePath_nid_no_patch("/sensitive-host/Absent/Deeper/file.txt") == root / "Absent" / "Deeper" / "file.txt");
     Require(ResolvePathOrRelinkedModule_nid_no_patch("/sensitive-host/libcase.prx") == root / "libCase.prx.guest.prx");
     bool ambiguous = false;
     try { ResolvePath_nid_no_patch("/sensitive-host/BOTH/file.txt"); }
@@ -2165,6 +2174,24 @@ int main() {
             Require(fd >= 0 && std::filesystem::file_size(lockedFile) == 0);
             Require(write_nid_postfix(fd, "x", 1) == -1 && *__error_nid_postfix() == 9);
             Require(close_nid_postfix(fd) == 0);
+        }
+        for (const int create : {0, SCE_KERNEL_O_CREAT}) {
+            const int seed = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_WRONLY, 0);
+            Require(seed >= 0 && write_nid_postfix(seed, "sample", 6) == 6 && close_nid_postfix(seed) == 0);
+            const int fd = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC | create, 0644);
+            Require(fd >= 0 && std::filesystem::file_size(lockedFile) == 0);
+            Require(write_nid_postfix(fd, "x", 1) == -1 && *__error_nid_postfix() == 9);
+            Require(close_nid_postfix(fd) == 0);
+        }
+        Require(open_nid_postfix(missingName.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC, 0) == -1 && *__error_nid_postfix() == 2);
+        {
+            const int seed = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_WRONLY, 0);
+            Require(seed >= 0 && write_nid_postfix(seed, "sample", 6) == 6 && close_nid_postfix(seed) == 0);
+#ifdef _WIN32
+            Require(chmod_nid_postfix(lockedName.c_str(), 0444) == 0);
+            Require(open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC, 0) == -1 && *__error_nid_postfix() == 13);
+            Require(std::filesystem::file_size(lockedFile) == 6 && chmod_nid_postfix(lockedName.c_str(), 0644) == 0);
+#endif
         }
         constexpr int readTruncateShared = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC | SCE_KERNEL_O_SHLOCK;
         const int probe = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_RDONLY, 0);

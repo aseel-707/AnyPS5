@@ -2,12 +2,14 @@
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderRequestJournal.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OpenXr.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -57,7 +59,6 @@ namespace {
 constexpr std::uintptr_t InlineImportStackBytes = 256 * 1024;
 
 std::atomic<std::uint64_t> gpuMapImportThreads{0};
-std::atomic<Driver*> activeDriver{nullptr};
 
 void PrintFailure(std::exception_ptr error) {
     try {
@@ -170,7 +171,6 @@ Driver& Driver::Get() {
 }
 
 Driver::~Driver() {
-    activeDriver.store(nullptr, std::memory_order_release);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
     GuestAllocations::GuestAllocationsSetGpuMapObserver_nid_postfix(nullptr);
@@ -244,6 +244,7 @@ void Driver::stop() {
     require(!onWorkerThread(), "worker cannot stop itself");
     std::lock_guard shutdownLock(shutdownMutex);
     if (stopped) return;
+    OpenXr::Shutdown();
     stopQueueCensus();
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
@@ -278,7 +279,8 @@ void Driver::stop() {
     Graphics::ReportHostImports();
     device.Reset();
     replacedDevices.clear();
-    Graphics::FlushPipelineJournal();
+    Graphics::FlushPipelineJournalAtShutdown();
+    Graphics::ShutdownShaderRequestJournal();
     Graphics::ShutdownGuestBufferWorkers();
     Graphics::StopCompareHelpers();
     ShaderRecompiler::ShaderDiskCache::Shutdown();
@@ -311,15 +313,13 @@ Driver::Driver() {
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&GuestMemory::PrepareHostWrite);
     GuestArena::GuestArenaSetArmGate_nid_no_patch([] { return Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::ArmBlocks); });
     GuestAllocations::GuestAllocationsSetGpuMapObserver_nid_postfix([](const GuestAllocations::Mapped& ranges, std::uint64_t generation) {
-        auto* const driver = activeDriver.load(std::memory_order_acquire);
-        if (driver == nullptr) return;
         const auto import = [&] {
             try {
-                const auto current = driver->device.Load();
+                const auto current = Driver::Get().device.Load();
                 if (current == nullptr || current->ImportGuestMemory(ranges, generation, false)) return;
                 std::unique_lock lock(GuestMemory::GpuMutex(), std::try_to_lock);
                 if (!lock.owns_lock()) return;
-                if (driver->device.Load() == current) current->ImportGuestMemory(ranges, generation, true);
+                if (Driver::Get().device.Load() == current) current->ImportGuestMemory(ranges, generation, true);
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "[gpu] import of GPU memory at its mapping failed: %s\n", error.what());
             }
@@ -338,7 +338,6 @@ Driver::Driver() {
         gpuMapImportThreads.fetch_add(1, std::memory_order_relaxed);
         host.join();
     });
-    activeDriver.store(this, std::memory_order_release);
     PerformanceOverlay::SetDriverCounters([] { return Driver::Get().OverlayCounters(); });
 }
 
@@ -361,24 +360,23 @@ void Driver::WaitForVideoOutReopen(std::uint32_t handle, std::uint64_t address, 
     {
         std::unique_lock lock(mutex);
         const auto target = accepted;
+        const auto exempt = [&](std::uint64_t serial, const ReopenExemption& exemption) {
+            if (serial > target || exemption.flipHandle == handle) return false;
+            const auto other = exemption.address;
+            return exemption.bytes == 0 || (other < address ? address - other >= exemption.bytes : other - address >= bytes);
+        };
         ++idleWaiters;
         changed.wait(lock, [&] {
             if (failure != nullptr || stopping || completed >= target) return true;
             const auto finished = std::distance(completedOutOfOrder.begin(), completedOutOfOrder.upper_bound(target));
             auto pending = target - completed - static_cast<std::uint64_t>(finished);
             for (const auto& [serial, exemption] : reopenExemptions) {
-                if (serial > target) break;
-                if (exemption.flipHandle == handle) continue;
-                if (exemption.bytes != 0) {
-                    const auto other = exemption.address;
-                    const bool overlaps = other < address ? address - other < exemption.bytes : other - address < bytes;
-                    if (overlaps) continue;
-                }
-                --pending;
+                if (exempt(serial, exemption)) --pending;
             }
             return pending == 0;
         });
         --idleWaiters;
+        for (auto& [serial, exemption] : reopenExemptions) exemption.passed = exemption.passed || exempt(serial, exemption);
         rethrowFailure();
         checkStopping();
     }

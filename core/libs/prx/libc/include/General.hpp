@@ -28,11 +28,13 @@ extern "C" [[noreturn]] void GuestFault_nid_no_patch(const char* funcName);
 extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char* funcName, const char* file, int line);
 #define GuestFault_nid_no_patch(name) GuestFaultAt_nid_no_patch(name, __FILE__, __LINE__)
 extern "C" void CxaFinalize_nid_no_patch(void* dsoHandle);
+extern "C" bool StopAtRejectedSign_nid_no_patch(const char* str, char** endptr);
 extern "C" bool StopAtPrefixLetter_nid_no_patch(const char* str, char** endptr, int base);
 extern "C" const char* NanSubjectEnd_nid_no_patch(const char* text);
 extern "C" bool RejectIntegerBase_nid_no_patch(const char* str, char** endptr, int base, bool setError);
 double SonyStrtodHost_nid_no_patch(const char* str, char** end);
 float SonyStrtofHost_nid_no_patch(const char* str, char** end);
+float SonyWideStofHost_nid_no_patch(const char* text, char** end, std::int64_t pten);
 long double SonyStrtoldHost_nid_no_patch(const char* str, char** end);
 long long SonyStrtollHost_nid_no_patch(const char* str, char** end, int base);
 unsigned long long SonyStrtoullHost_nid_no_patch(const char* str, char** end, int base);
@@ -58,10 +60,7 @@ extern "C" int CopyGuestString_nid_no_patch(const char* source, std::size_t maxi
 extern "C" int CopyGuestPath_nid_no_patch(const char* source, std::string& destination);
 
 extern "C" std::filesystem::path ResolvePath_nid_no_patch(const char* path);
-extern "C" std::filesystem::path ResolvePathNoFollow_nid_no_patch(const char* path, bool module = false, bool archived = false);
-extern "C" int ResolvePathInDirectoryError_nid_no_patch(const char* baseDirectory, const char* path, std::filesystem::path& resolved, bool module = false, bool archived = false);
-extern "C" int ResolvePathInDirectoryNoFollowError_nid_no_patch(const char* baseDirectory, const char* path, std::filesystem::path& resolved, bool module = false, bool archived = false);
-extern "C" int ResolvePathNoFollowWithRootsError_nid_no_patch(const char* baseDirectory, const char* path, std::filesystem::path& resolved, std::vector<std::filesystem::path>& allowedRoots, bool rejectWindowsRoot = false, bool module = false, bool archived = false);
+extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& directory, const char* path, std::filesystem::path& resolved, bool followFinal = true);
 extern "C" const char* SetResolutionBase_nid_no_patch(const char* base) noexcept;
 extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes);
 extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes);
@@ -72,14 +71,21 @@ extern "C" short ScaleDouble_nid_no_patch(double* value, std::int64_t exponent);
 extern "C" short ScaleFloat_nid_no_patch(float* value, std::int64_t exponent);
 extern "C" short UnscaleDouble_nid_no_patch(short* exponent, double* value);
 extern "C" short UnscaleFloat_nid_no_patch(short* exponent, float* value);
+extern "C" short UnscaleDoubleBits_nid_no_patch(short* exponent, double* value);
+extern "C" short UnscaleFloatBits_nid_no_patch(short* exponent, float* value);
+extern "C" short TruncateDouble_nid_no_patch(double* value, short scale);
+extern "C" short TruncateFloat_nid_no_patch(float* value, short scale);
 extern "C" bool GuestCopyOutRows_nid_no_patch(void* destination, std::size_t destinationPitch, const void* source, std::size_t sourcePitch, std::size_t rowBytes, std::size_t rows);
 extern "C" bool GuestCopyIn_nid_no_patch(void* destination, const void* source, std::size_t bytes);
 extern "C" void GuestFaultCopyReinstall_nid_no_patch();
 extern "C" bool GuestCopyInUnsynced_nid_no_patch(void* destination, const void* source, std::size_t bytes);
 extern "C" std::filesystem::path ResolvePathOrRelinkedModule_nid_no_patch(const char* path);
+extern "C" std::filesystem::path ResolveModuleSourcePath_nid_no_patch(const char* path);
 extern "C" std::filesystem::path ResolvePreferredModulePath_nid_no_patch(const char* path);
 extern "C" std::filesystem::path ResolveArchivedPath_nid_no_patch(const char* path, bool module = false);
 extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path);
+extern "C" std::filesystem::path ResolveLinkPath_nid_no_patch(const char* path, bool module, bool archived);
+extern "C" bool HoldsApp0_nid_no_patch(const std::filesystem::path& directory);
 #ifndef _WIN32
 extern "C" bool InsideApp0_nid_no_patch(const std::filesystem::path& directory);
 #endif
@@ -87,10 +93,9 @@ extern "C" std::filesystem::path RelinkedModulePath_nid_no_patch(const std::file
 extern "C" int SetWorkingDirectory_nid_no_patch(const char* resolved);
 extern "C" bool FinalPathComponentIsDot_nid_no_patch(const char* path);
 extern "C" int RenameGuestPath_nid_no_patch(const char* from, const char* to);
-extern "C" int VerifyHostPathContained_nid_no_patch(const std::filesystem::path& base, const std::filesystem::path& candidate, bool followFinal = true);
-extern "C" int VerifyLinkTargetUnderRoots_nid_no_patch(const std::filesystem::path& resolvedLink, const std::vector<std::filesystem::path>& allowedRoots);
-extern "C" int ValidateRenameSymlinks_nid_no_patch(const std::filesystem::path& source, const std::filesystem::path& destination);
-extern "C" bool SetTreeWalkCrossAlias_nid_no_patch(bool enabled);
+extern "C" int LinkTargetError_nid_no_patch(const std::filesystem::path& link, const std::filesystem::path& target);
+extern "C" int MovedLinksError_nid_no_patch(const std::filesystem::path& source, const std::filesystem::path& destination);
+extern "C" bool SetTreeWalk_nid_no_patch(bool walking) noexcept;
 // Guest path aliases: a guest prefix such as "/savedata0" (a save-data mount point) resolves to a host
 // directory instead of the run directory; the prefix matches whole path components only.
 extern "C" void AddPathAlias_nid_no_patch(const char* guestPrefix, const char* hostPath);

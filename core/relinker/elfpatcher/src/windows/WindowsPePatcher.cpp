@@ -17,6 +17,20 @@
 
 namespace Elfpatcher::Windows {
 
+namespace {
+
+void writeGotStub(std::vector<PeSection>& sections, const std::uint32_t targetRva, const std::uint32_t stubRva, const std::uint64_t imageBase) {
+    for (auto& section : sections) {
+        if (!section.Writable(targetRva, 8))
+            continue;
+        Io::WriteU64(section.Data, targetRva - section.Rva, imageBase + stubRva);
+        return;
+    }
+    throw Domain::RelinkerException("Lazy import GOT slot is not contained in any section", targetRva);
+}
+
+}
+
 WindowsPePatcher::WindowsPePatcher(const bool windowsGui, std::optional<std::vector<std::uint8_t>> icon, std::filesystem::path iconName, std::function<void(std::uint64_t, std::uint64_t)> progress, const std::optional<std::uint64_t> fixedBase, const bool traceImports, std::function<void(std::string_view)> message, std::string outputName, const bool functionSymbolRoots) : progress(std::move(progress)), windowsGui(windowsGui), icon(std::move(icon)), iconName(std::move(iconName)), fixedBase(fixedBase), traceImports(traceImports), functionSymbolRoots(functionSymbolRoots), message(std::move(message)), outputName(std::move(outputName)) {
     if (fixedBase && (*fixedBase < 0x20000 || *fixedBase > 0x7fffffff0000 || (*fixedBase & 0xffff) != 0))
         throw Domain::RelinkerException("Invalid fixed Windows guest image base");
@@ -26,7 +40,7 @@ const std::string& WindowsPePatcher::GetDiagnostics() const { return diagnostics
 
 void WindowsPePatcher::SetRedZoneRecord(std::vector<std::uint8_t> record) { redZoneRecord = std::move(record); }
 
-std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sourceElf, const std::vector<Domain::ProgramHeader>& originalHeaders, const Domain::SysVDynamicSection& dynamicSection, const std::uint64_t originalPltGotVaddr, const std::string& runPath, const bool dependencyDiagnostics, const std::vector<Codegen::TrampolineSite>& trampolines) {
+std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sourceElf, const std::vector<Domain::ProgramHeader>& originalHeaders, const Domain::SysVDynamicSection& dynamicSection, const std::uint64_t originalPltGotVaddr, const std::string& runPath, const bool lazyBinding, const bool dependencyDiagnostics, const std::vector<Codegen::TrampolineSite>& trampolines) {
     const auto report = [&](std::uint64_t completed) { if (progress) progress(completed, 10000); };
     report(0);
     diagnostics.clear();
@@ -54,7 +68,7 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
         }
     }
     report(1000);
-    auto sections = image.BuildSections();
+    auto sections = image.TakeSections();
     report(1500);
     std::array<PeDirectory, 16> directories{};
     auto nextRva = image.GetEndRva();
@@ -86,6 +100,7 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
     }
     WindowsTlsLayout tlsLayout;
     directories[9] = WindowsTlsBuilder().Build(sourceElf, originalHeaders, image, sections, relocations.BaseRelocations, nextRva, &tlsLayout, [&](auto completed, auto total) { report(1500 + 6500 * completed / total); }, message, functionSymbolRoots, dynamicSection.TailEntries);
+    std::vector<std::uint8_t>().swap(sourceElf);
     for (const auto rva : relocations.TlsModuleRelocations) {
         if (tlsLayout.IndexRva == 0) throw Domain::RelinkerException("Executable TLS relocation has no TLS block", rva);
         bool written = false;
@@ -129,8 +144,9 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
     }
     if (dependencyDiagnostics)
         for (const auto& import : relocations.Imports) diagnostics += import.Name + '\n';
+    const auto relroRanges = lazyBinding ? std::vector<PeRelroRange>{} : image.CollectRelroRanges(originalHeaders);
     report(8500);
-    auto entry = WindowsEntryStubBuilder().Build(nextRva, image.GetEntryRva(), nativeImports, libraries, relocations.Imports, runPath, dependencyDiagnostics, dynamicSection.GuestModules, dynamicSection.UnmatchedImportModules, traceImports, executableModules, tlsLayout);
+    auto entry = WindowsEntryStubBuilder().Build(nextRva, image.GetEntryRva(), nativeImports, libraries, relocations.Imports, runPath, lazyBinding, dependencyDiagnostics, dynamicSection.GuestModules, dynamicSection.UnmatchedImportModules, traceImports, executableModules, tlsLayout, relroRanges);
     report(9000);
     directories[3] = entry.ExceptionDirectory;
     const auto entryRva = entry.Code.Rva;
@@ -138,6 +154,10 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
     sections.push_back(std::move(nativeImports.Section));
     sections.push_back(std::move(entry.Data));
     sections.push_back(std::move(entry.Code));
+    for (const auto& lazyStub : entry.LazyStubs) {
+        writeGotStub(sections, lazyStub.TargetRva, lazyStub.StubRva, image.GetImageBase());
+        relocations.BaseRelocations.push_back(lazyStub.TargetRva);
+    }
     auto relocationData = fixedBase ? std::vector<std::uint8_t>{} : relocationBuilder.BuildBaseRelocations(relocations.BaseRelocations);
     if (!relocationData.empty()) {
         directories[5] = {nextRva, CheckedRva(relocationData.size())};

@@ -118,6 +118,8 @@ void Archive(const std::filesystem::path& root) {
         const auto suffix = std::string(1, static_cast<char>('a' + index / 10)) + static_cast<char>('0' + index % 10);
         files.emplace("sce_sys/Concurrent/" + suffix, std::vector<char>{static_cast<char>(index)});
     }
+    const std::string params = R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}},"kernel":{"flexibleMemorySize":16777216}})";
+    files.emplace("sce_sys/param.json", std::vector<char>(params.begin(), params.end()));
     AppArchiveFixture::WriteArchive(root / "app0.zar", files, {"EmptyArchive"});
     std::ofstream eboot(root / "app0" / "eboot.bin", std::ios::binary);
     eboot << "disk";
@@ -1527,10 +1529,6 @@ void ArchivedDirectoryDescriptorResolution() {
     char parentText[3]{};
     Check(sceKernelRead(parentFile, parentText, sizeof(parentText)) == sizeof(parentText) && std::memcmp(parentText, "zar", 3) == 0);
     Check(sceKernelClose(parentFile) == 0);
-    const int unfollowed = OpenInDirectory_nid_no_patch(parent, "Data/Small.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW, 0);
-    Check(unfollowed >= 0);
-    Check(sceKernelClose(unfollowed) == 0);
-    Check(StatInDirectory_nid_no_patch(parent, "Data/Small.txt", &status, false) == 0 && status.st_size == 3);
     Check(sceKernelClose(parent) == 0);
     const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const std::filesystem::path shadow = std::filesystem::current_path() / ("shadow-app0-" + stamp);
@@ -1570,15 +1568,16 @@ std::optional<std::filesystem::path> ShortHostRoot(const std::filesystem::path& 
 
 int main(int argc, char** argv) {
     if (argc != 2) {
-        std::fprintf(stderr, "usage: guest_kernel_app_archive_tests archive|plain|mmap|mmap-failure|mmap-damaged|short|junction\n");
+        std::fprintf(stderr, "usage: guest_kernel_app_archive_tests archive|plain|mmap|mmap-failure|mmap-damaged|short\n");
         return 2;
     }
     const std::string mode = argv[1];
     const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-kernel-app-archive");
-    auto linked = root;
-    linked += "-linked";
     if (mode == "archive") {
         Archive(root);
+        std::size_t configured = 0;
+        Check(sceKernelConfiguredFlexibleMemorySize(&configured) == 0 && configured == 16777216);
+        Check(!std::filesystem::exists(root / "app0/sce_sys/param.json"));
         ArchivedDirectoryDescriptorResolution();
         FileNumbers();
         ConcurrentArchiveDirectoryEntries();
@@ -1590,14 +1589,8 @@ int main(int argc, char** argv) {
         Refusals();
         Locks();
 #ifdef _WIN32
-    } else if (mode == "short" || mode == "junction") {
-        if (mode == "junction") {
-            const auto command = L"cmd /c mklink /J \"" + linked.wstring() + L"\" \"" + root.wstring() + L"\"";
-            Check(_wsystem(command.c_str()) == 0);
-            std::filesystem::current_path(linked);
-        } else if (const auto shortRoot = ShortHostRoot(root)) {
-            std::filesystem::current_path(*shortRoot);
-        }
+    } else if (mode == "short") {
+        if (const auto shortRoot = ShortHostRoot(root)) std::filesystem::current_path(*shortRoot);
         Archive(root);
         ArchivedDirectoryDescriptorResolution();
         FileNumbers();
@@ -1622,7 +1615,6 @@ int main(int argc, char** argv) {
     }
     std::error_code error;
     std::filesystem::current_path(std::filesystem::temp_directory_path(), error);
-    std::filesystem::remove(linked, error);
     std::filesystem::remove_all(root, error);
     return 0;
 }

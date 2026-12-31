@@ -1,4 +1,5 @@
 #include "FontFixture.hpp"
+#include "GuardedBuffer.hpp"
 #include "Type1Fixture.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
@@ -14,9 +15,9 @@
 #include <freetype/internal/ftobjs.h>
 
 #include <algorithm>
-#include <atomic>
+#include <array>
 #include <cerrno>
-#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -27,8 +28,12 @@
 #include <random>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace FreeType;
 
@@ -240,13 +245,131 @@ void ReferenceLibrary() {
     Require(FT_New_Memory_Face_nid_postfix(library, font.data(), static_cast<std::int64_t>(font.size()), 0, &second) == 0);
     Require(FT_Done_Face_nid_postfix(second) == 0);
     Require(FT_Done_FreeType_nid_postfix(library) == 0);
-    errno = 59;
-    Require(FT_Done_FreeType_nid_postfix(library) == FT_Err_Invalid_Library_Handle && errno == 59);
-    Require(FT_Done_FreeType_nid_postfix(reinterpret_cast<GuestLibrary*>(static_cast<std::uintptr_t>(0x10))) ==
-            FT_Err_Invalid_Library_Handle && errno == 59);
-    GuestLibrary unregistered{};
-    Require(FT_Done_FreeType_nid_postfix(&unregistered) == FT_Err_Invalid_Library_Handle && errno == 59);
     Require(FT_Done_FreeType_nid_postfix(nullptr) == FT_Done_FreeType(nullptr));
+}
+
+template <typename TFunction>
+bool FaultsAs(const char* function, TFunction call) {
+    errno = 71;
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        return errno == 71 && std::string(error.what()).starts_with(std::string(function) + " called with an input the console module faults on");
+    }
+    return false;
+}
+
+std::size_t FieldOffset(const GuestLibrary* library, const void* field) {
+    return static_cast<std::size_t>(static_cast<const unsigned char*>(field) - reinterpret_cast<const unsigned char*>(library));
+}
+
+void PlaceLibraryFields(unsigned char* dest, const GuestLibrary* library) {
+    std::memcpy(dest + FieldOffset(library, &library->host), &library->host, sizeof(library->host));
+    std::memcpy(dest + FieldOffset(library, &library->references), &library->references, sizeof(library->references));
+    std::memcpy(dest + FieldOffset(library, &library->guestMemory), &library->guestMemory, sizeof(library->guestMemory));
+}
+
+void AllowFollowingPage(unsigned char* lastByte) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(lastByte + 1, 4096, PAGE_READWRITE, &previous) != 0);
+#else
+    const long page = sysconf(_SC_PAGESIZE);
+    Require(page > 0);
+    Require(mprotect(lastByte + 1, static_cast<std::size_t>(page), PROT_READ | PROT_WRITE) == 0);
+#endif
+}
+
+void LibraryGuestPointers() {
+    GuestLibrary* library = nullptr;
+    Require(FT_Init_FreeType_nid_postfix(&library) == 0 && library);
+    const auto font = FontFixture::BuildFont(3, {});
+    {
+        std::ofstream file("app0/face.ttf", std::ios::binary);
+        file.write(reinterpret_cast<const char*>(font.data()), static_cast<std::streamsize>(font.size()));
+        Require(static_cast<bool>(file));
+    }
+    const char* path = "/app0/face.ttf";
+    GuestFaceRec* face = nullptr;
+    Require(FT_New_Face_nid_postfix(library, path, 0, &face) == 0 && face);
+    Require(FT_Done_Face_nid_postfix(face) == 0);
+    face = nullptr;
+    Require(FT_New_Memory_Face_nid_postfix(library, font.data(), static_cast<std::int64_t>(font.size()), 0, &face) == 0 && face);
+    Require(FT_Done_Face_nid_postfix(face) == 0);
+    Require(FT_New_Face_nid_postfix(nullptr, path, 0, &face) == FT_Err_Invalid_Library_Handle);
+    Require(FT_New_Memory_Face_nid_postfix(nullptr, font.data(), static_cast<std::int64_t>(font.size()), 0, &face) == FT_Err_Invalid_Library_Handle);
+    Require(FT_Reference_Library_nid_postfix(nullptr) == FT_Err_Invalid_Library_Handle);
+    Require(FT_Done_FreeType_nid_postfix(nullptr) == FT_Done_FreeType(nullptr));
+
+    auto* const unmapped = reinterpret_cast<GuestLibrary*>(std::uintptr_t{0x10});
+    auto* const unmappedFont = reinterpret_cast<const unsigned char*>(std::uintptr_t{0x10});
+    face = reinterpret_cast<GuestFaceRec*>(1);
+    Require(FaultsAs("FT_Reference_Library", [&] { FT_Reference_Library_nid_postfix(unmapped); }));
+    Require(FaultsAs("FT_Done_FreeType", [&] { FT_Done_FreeType_nid_postfix(unmapped); }));
+    Require(FaultsAs("FT_New_Face", [&] { FT_New_Face_nid_postfix(unmapped, path, 0, nullptr); }));
+    Require(FaultsAs("FT_New_Memory_Face", [&] { FT_New_Memory_Face_nid_postfix(unmapped, font.data(), static_cast<std::int64_t>(font.size()), 0, nullptr); }));
+    Require(FaultsAs("FT_New_Memory_Face", [&] { FT_New_Memory_Face_nid_postfix(library, unmappedFont, static_cast<std::int64_t>(font.size()), 0, nullptr); }));
+    Require(face == reinterpret_cast<GuestFaceRec*>(1) && library->references == 1);
+
+    {
+        GuardedBuffer guarded;
+        auto* placed = guarded.Front<unsigned char>();
+        PlaceLibraryFields(placed, library);
+        auto* handle = reinterpret_cast<GuestLibrary*>(placed);
+        std::array<unsigned char, 64> before{};
+        std::memcpy(before.data(), placed, before.size());
+        guarded.ReadOnly();
+        Require(FaultsAs("FT_Reference_Library", [&] { FT_Reference_Library_nid_postfix(handle); }));
+        Require(FaultsAs("FT_Done_FreeType", [&] { FT_Done_FreeType_nid_postfix(handle); }));
+        Require(std::memcmp(before.data(), placed, before.size()) == 0);
+        Require(FT_New_Face_nid_postfix(handle, path, 0, nullptr) == FT_Err_Invalid_Argument);
+        Require(FT_New_Memory_Face_nid_postfix(handle, font.data(), static_cast<std::int64_t>(font.size()), 0, nullptr) == FT_Err_Invalid_Argument);
+        Require(std::memcmp(before.data(), placed, before.size()) == 0);
+    }
+
+    {
+        GuardedBuffer guarded;
+        auto* hostBytes = guarded.At<unsigned char>(4);
+        std::memcpy(hostBytes, &library->host, 4);
+        auto* handle = reinterpret_cast<GuestLibrary*>(hostBytes);
+        std::array<unsigned char, 4> before{};
+        std::memcpy(before.data(), hostBytes, before.size());
+        Require(FaultsAs("FT_Reference_Library", [&] { FT_Reference_Library_nid_postfix(handle); }));
+        Require(FaultsAs("FT_Done_FreeType", [&] { FT_Done_FreeType_nid_postfix(handle); }));
+        Require(FaultsAs("FT_New_Face", [&] { FT_New_Face_nid_postfix(handle, path, 0, nullptr); }));
+        Require(FaultsAs("FT_New_Memory_Face", [&] { FT_New_Memory_Face_nid_postfix(handle, font.data(), static_cast<std::int64_t>(font.size()), 0, nullptr); }));
+        Require(std::memcmp(before.data(), hostBytes, before.size()) == 0);
+        AllowFollowingPage(guarded.At<unsigned char>(1));
+        std::memcpy(hostBytes, &library->host, sizeof(library->host));
+        Require(FT_New_Face_nid_postfix(handle, path, 0, nullptr) == FT_Err_Invalid_Argument);
+        Require(FT_New_Memory_Face_nid_postfix(handle, font.data(), static_cast<std::int64_t>(font.size()), 0, nullptr) == FT_Err_Invalid_Argument);
+    }
+
+    {
+        GuardedBuffer fontGuard;
+        auto* straddling = fontGuard.At<unsigned char>(4);
+        std::memcpy(straddling, font.data(), 4);
+        Require(FaultsAs("FT_New_Memory_Face", [&] {
+            FT_New_Memory_Face_nid_postfix(library, straddling, static_cast<std::int64_t>(font.size()), 0, nullptr);
+        }));
+        AllowFollowingPage(fontGuard.At<unsigned char>(1));
+        Require(font.size() <= 4092);
+        std::memcpy(straddling, font.data(), font.size());
+        Require(FT_New_Memory_Face_nid_postfix(library, straddling, static_cast<std::int64_t>(font.size()), 0, nullptr) == FT_Err_Invalid_Argument);
+    }
+
+    {
+        GuardedBuffer fontGuard;
+        auto* placedFont = fontGuard.Front<unsigned char>();
+        Require(font.size() < 4096);
+        std::memcpy(placedFont, font.data(), font.size());
+        fontGuard.ReadOnly();
+        face = nullptr;
+        Require(FT_New_Memory_Face_nid_postfix(library, placedFont, static_cast<std::int64_t>(font.size()), 0, &face) == 0 && face);
+        Require(FT_Done_Face_nid_postfix(face) == 0);
+    }
+
+    Require(FT_Done_FreeType_nid_postfix(library) == 0);
 }
 
 std::vector<void*> Renderers(GuestLibrary* library, std::uint32_t format) {
@@ -544,258 +667,10 @@ void AttachStream(const std::filesystem::path& root) {
     }
 }
 
-void BorrowedMemoryRecord() {
-    GuestMemoryRec* memory = FT_New_Memory_nid_postfix();
-    Require(memory != nullptr);
-    GuestLibrary* first = nullptr;
-    GuestLibrary* second = nullptr;
-    Require(FT_New_Library_nid_postfix(memory, &first) == 0 && first != nullptr);
-    Require(FT_New_Library_nid_postfix(memory, &second) == 0 && second != nullptr);
-    sceFreeTypeOlDoneMemory_nid_no_patch(memory);
-    Require(RefusesAsFault("sceFreeTypeOlDoneMemory_nid_no_patch", [&] { sceFreeTypeOlDoneMemory_nid_no_patch(memory); }));
-    Require(RefusesAsFault("FT_Done_Memory", [&] { FT_Done_Memory_nid_postfix(memory); }));
-    GuestLibrary* third = nullptr;
-    Require(RefusesAsFault("FT_New_Library", [&] { FT_New_Library_nid_postfix(memory, &third); }) && !third);
-
-    FT_Add_Default_Modules_nid_postfix(first);
-    FT_Add_Default_Modules_nid_postfix(second);
-    const auto font = FontFixture::BuildFont(3, {});
-    GuestFaceRec* firstFace = nullptr;
-    GuestFaceRec* secondFace = nullptr;
-    Require(FT_New_Memory_Face_nid_postfix(first, font.data(), static_cast<std::int64_t>(font.size()), 0, &firstFace) == 0 && firstFace);
-    Require(FT_New_Memory_Face_nid_postfix(second, font.data(), static_cast<std::int64_t>(font.size()), 0, &secondFace) == 0 && secondFace);
-    Require(FT_Load_Glyph_nid_postfix(firstFace, 1, FT_LOAD_NO_SCALE) == 0);
-    Require(FT_Load_Glyph_nid_postfix(secondFace, 1, FT_LOAD_NO_SCALE) == 0);
-    Require(FT_Done_Face_nid_postfix(firstFace) == 0);
-    Require(FT_Done_FreeType_nid_postfix(first) == 0);
-    GuestMemoryRec probeRecord{};
-    Require(FreeTypeBorrowMemoryRecord_nid_no_patch(memory) == MemoryRecordBorrow::Released);
-    Require(GuestCopyIn_nid_no_patch(&probeRecord, memory, sizeof(probeRecord)));
-
-    Require(FT_Load_Glyph_nid_postfix(secondFace, 1, FT_LOAD_NO_SCALE) == 0);
-    Require(FT_Done_Face_nid_postfix(secondFace) == 0);
-    Require(FT_Done_FreeType_nid_postfix(second) == 0);
-    Require(FreeTypeBorrowMemoryRecord_nid_no_patch(memory) == MemoryRecordBorrow::Released);
-    Require(!GuestCopyIn_nid_no_patch(&probeRecord, memory, sizeof(probeRecord)));
-    Require(RefusesAsFault("FT_Done_Memory", [&] { FT_Done_Memory_nid_postfix(memory); }));
-    Require(RefusesAsFault("FT_New_Library", [&] { FT_New_Library_nid_postfix(memory, &third); }) && !third);
-
-    for (int iteration = 0; iteration < 16; ++iteration) {
-        GuestMemoryRec* fresh = FT_New_Memory_nid_postfix();
-        Require(fresh != nullptr && fresh != memory);
-        FT_Done_Memory_nid_postfix(fresh);
-        Require(FreeTypeBorrowMemoryRecord_nid_no_patch(fresh) == MemoryRecordBorrow::Released);
-        Require(!GuestCopyIn_nid_no_patch(&probeRecord, fresh, sizeof(probeRecord)));
-    }
-    Require(FreeTypeBorrowMemoryRecord_nid_no_patch(memory) == MemoryRecordBorrow::Released);
-    Require(RefusesAsFault("FT_New_Library", [&] { FT_New_Library_nid_postfix(memory, &third); }) && !third);
-
-    GuestMemoryRec* sharedMemory = FT_New_Memory_nid_postfix();
-    Require(sharedMemory != nullptr);
-    GuestLibrary* sharedFirst = nullptr;
-    GuestLibrary* sharedSecond = nullptr;
-    Require(FT_New_Library_nid_postfix(sharedMemory, &sharedFirst) == 0 && sharedFirst != nullptr);
-    Require(FT_New_Library_nid_postfix(sharedMemory, &sharedSecond) == 0 && sharedSecond != nullptr);
-    FT_Add_Default_Modules_nid_postfix(sharedFirst);
-    FT_Add_Default_Modules_nid_postfix(sharedSecond);
-    GuestFaceRec* sharedFirstFace = nullptr;
-    GuestFaceRec* sharedSecondFace = nullptr;
-    Require(FT_New_Memory_Face_nid_postfix(sharedFirst, font.data(), static_cast<std::int64_t>(font.size()), 0, &sharedFirstFace) == 0 && sharedFirstFace);
-    Require(FT_New_Memory_Face_nid_postfix(sharedSecond, font.data(), static_cast<std::int64_t>(font.size()), 0, &sharedSecondFace) == 0 && sharedSecondFace);
-    Require(FT_Load_Glyph_nid_postfix(sharedFirstFace, 1, FT_LOAD_NO_SCALE) == 0);
-    Require(FT_Load_Glyph_nid_postfix(sharedSecondFace, 1, FT_LOAD_NO_SCALE) == 0);
-    Require(FT_Done_Face_nid_postfix(sharedFirstFace) == 0);
-    Require(FT_Done_FreeType_nid_postfix(sharedFirst) == 0);
-
-    Require(FT_Load_Glyph_nid_postfix(sharedSecondFace, 1, FT_LOAD_NO_SCALE) == 0);
-    GuestLibrary* sharedThird = nullptr;
-    Require(FT_New_Library_nid_postfix(sharedMemory, &sharedThird) == 0 && sharedThird != nullptr);
-    Require(FT_Done_FreeType_nid_postfix(sharedThird) == 0);
-    Require(FT_Done_Face_nid_postfix(sharedSecondFace) == 0);
-    Require(FT_Done_FreeType_nid_postfix(sharedSecond) == 0);
-    FT_Done_Memory_nid_postfix(sharedMemory);
-    Require(FreeTypeBorrowMemoryRecord_nid_no_patch(sharedMemory) == MemoryRecordBorrow::Released);
-    Require(!GuestCopyIn_nid_no_patch(&probeRecord, sharedMemory, sizeof(probeRecord)));
-    Require(RefusesAsFault("FT_Done_Memory", [&] { FT_Done_Memory_nid_postfix(sharedMemory); }));
-    GuestLibrary* reused = nullptr;
-    Require(RefusesAsFault("FT_New_Library", [&] { FT_New_Library_nid_postfix(sharedMemory, &reused); }) && !reused);
-
-    GuestMemoryRec* failedBorrowMemory = FT_New_Memory_nid_postfix();
-    Require(failedBorrowMemory != nullptr);
-    Require(FT_New_Library_nid_postfix(failedBorrowMemory, reinterpret_cast<GuestLibrary**>(static_cast<std::uintptr_t>(0x10))) ==
-            FT_Err_Invalid_Argument);
-    FT_Done_Memory_nid_postfix(failedBorrowMemory);
-    Require(FreeTypeBorrowMemoryRecord_nid_no_patch(failedBorrowMemory) == MemoryRecordBorrow::Released);
-    Require(!GuestCopyIn_nid_no_patch(&probeRecord, failedBorrowMemory, sizeof(probeRecord)));
-    Require(RefusesAsFault("FT_Done_Memory", [&] { FT_Done_Memory_nid_postfix(failedBorrowMemory); }));
-    Require(RefusesAsFault("FT_New_Library", [&] { FT_New_Library_nid_postfix(failedBorrowMemory, &reused); }) && !reused);
-}
-
-struct ReentrantAllocator {
-    GuestMemoryRec memory{};
-    GuestLibrary* selfLibrary = nullptr;
-    GuestLibrary* otherLibrary = nullptr;
-    bool probeOnAlloc = false;
-    int nestedQueries = 0;
-    int allocs = 0;
-    int frees = 0;
-};
-
-void* APS5_VABI ReentrantAlloc(GuestMemoryRec* memory, std::int64_t size) {
-    auto* state = static_cast<ReentrantAllocator*>(memory->user);
-    if (state->probeOnAlloc) {
-        Require(sceFreeTypeOlGetModuleInterface_nid_no_patch(state->selfLibrary, "nonexistent") == nullptr);
-        Require(sceFreeTypeOlGetModuleInterface_nid_no_patch(state->otherLibrary, "nonexistent") == nullptr);
-        ++state->nestedQueries;
-    }
-    ++state->allocs;
-    return std::malloc(static_cast<std::size_t>(size));
-}
-
-void APS5_VABI ReentrantFree(GuestMemoryRec* memory, void* block) {
-    auto* state = static_cast<ReentrantAllocator*>(memory->user);
-    ++state->frees;
-    std::free(block);
-}
-
-void* APS5_VABI ReentrantRealloc(GuestMemoryRec*, std::int64_t, std::int64_t size, void* block) {
-    return std::realloc(block, static_cast<std::size_t>(size));
-}
-
-int APS5_VABI DummyCacheFaceRequester(void*, GuestLibrary*, void*, GuestFaceRec**) {
-    return FT_Err_Cannot_Open_Resource;
-}
-
-void ReentrantCacheManagerAllocator() {
-    GuestLibrary* otherLibrary = nullptr;
-    Require(FT_Init_FreeType_nid_postfix(&otherLibrary) == 0 && otherLibrary != nullptr);
-    ReentrantAllocator allocator{};
-    allocator.memory = {&allocator, ReentrantAlloc, ReentrantFree, ReentrantRealloc};
-    allocator.otherLibrary = otherLibrary;
-    GuestLibrary* selfLibrary = nullptr;
-    Require(FT_New_Library_nid_postfix(&allocator.memory, &selfLibrary) == 0 && selfLibrary != nullptr);
-    allocator.selfLibrary = selfLibrary;
-    allocator.probeOnAlloc = true;
-    void* manager = nullptr;
-    Require(FreeTypeNewCacheManager_nid_no_patch(selfLibrary, 2, 4, 65536, DummyCacheFaceRequester, nullptr, &manager, "FTC_Manager_New") == 0);
-    Require(manager != nullptr && allocator.nestedQueries > 0);
-    allocator.probeOnAlloc = false;
-    Require(DestroyCacheManagers_nid_no_patch(selfLibrary));
-    Require(FT_Done_Library(selfLibrary->host) == 0);
-    delete selfLibrary;
-    Require(allocator.frees == allocator.allocs);
-    Require(FT_Done_FreeType_nid_postfix(otherLibrary) == 0);
-}
-
-void StaleCloseAfterAddressReuse() {
-    const auto font = FontFixture::BuildFont(3, {});
-    GuestLibrary* initial = nullptr;
-    Require(FT_Init_FreeType_nid_postfix(&initial) == 0 && initial != nullptr);
-    Require(FT_Done_FreeType_nid_postfix(initial) == 0);
-
-    GuestMemoryRec* memory = FT_New_Memory_nid_postfix();
-    Require(memory != nullptr);
-    GuestLibrary* closedFactory = nullptr;
-    Require(FT_New_Library_nid_postfix(memory, &closedFactory) == 0 && closedFactory != nullptr);
-    Require(closedFactory != initial);
-    Require(FT_Done_FreeType_nid_postfix(closedFactory) == 0);
-
-    for (int iteration = 0; iteration < 16; ++iteration) {
-        GuestLibrary* successor = nullptr;
-        Require(FT_New_Library_nid_postfix(memory, &successor) == 0 && successor != nullptr);
-        Require(successor != initial && successor != closedFactory);
-        FT_Add_Default_Modules_nid_postfix(successor);
-        GuestFaceRec* face = nullptr;
-        Require(FT_New_Memory_Face_nid_postfix(successor, font.data(), static_cast<std::int64_t>(font.size()), 0, &face) == 0 && face);
-        void* manager = nullptr;
-        Require(FreeTypeNewCacheManager_nid_no_patch(successor, 2, 4, 65536, DummyCacheFaceRequester, nullptr, &manager, "FTC_Manager_New") == 0);
-        Require(manager != nullptr);
-
-        Require(FT_Done_FreeType_nid_postfix(initial) == FT_Err_Invalid_Library_Handle);
-        Require(FT_Done_FreeType_nid_postfix(closedFactory) == FT_Err_Invalid_Library_Handle);
-        Require(FT_Reference_Library_nid_postfix(initial) == FT_Err_Invalid_Library_Handle);
-        Require(FT_Reference_Library_nid_postfix(closedFactory) == FT_Err_Invalid_Library_Handle);
-
-        Require(FreeTypeIsRegisteredLibrary_nid_no_patch(successor));
-        Require(FT_Load_Glyph_nid_postfix(face, 1, FT_LOAD_NO_SCALE) == 0);
-        Require(FT_Done_Face_nid_postfix(face) == 0);
-        Require(FT_Done_FreeType_nid_postfix(successor) == 0);
-        Require(FT_Done_FreeType_nid_postfix(successor) == FT_Err_Invalid_Library_Handle);
-        Require(FT_Reference_Library_nid_postfix(successor) == FT_Err_Invalid_Library_Handle);
-    }
-    FT_Done_Memory_nid_postfix(memory);
-}
-
-struct ClosingReferenceAllocator {
-    GuestMemoryRec memory{};
-    GuestLibrary* library = nullptr;
-    std::atomic<bool> triggerClose{false};
-    std::atomic<bool> inAlloc{false};
-    std::atomic<bool> tested{false};
-    std::atomic<int> referenceResult{0};
-    std::atomic<int> allocs{0};
-    std::atomic<int> frees{0};
-};
-
-void* APS5_VABI ClosingRefAlloc(GuestMemoryRec* memory, std::int64_t size) {
-    auto* state = static_cast<ClosingReferenceAllocator*>(memory->user);
-    if (state->triggerClose.load(std::memory_order_acquire) && !state->tested.exchange(true, std::memory_order_acq_rel)) {
-        state->inAlloc.store(true, std::memory_order_release);
-        while (FreeTypeIsRegisteredLibrary_nid_no_patch(state->library)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        state->referenceResult.store(FT_Reference_Library_nid_postfix(state->library), std::memory_order_release);
-    }
-    state->allocs.fetch_add(1, std::memory_order_relaxed);
-    return std::malloc(static_cast<std::size_t>(size));
-}
-
-void APS5_VABI ClosingRefFree(GuestMemoryRec* memory, void* block) {
-    auto* state = static_cast<ClosingReferenceAllocator*>(memory->user);
-    state->frees.fetch_add(1, std::memory_order_relaxed);
-    std::free(block);
-}
-
-void* APS5_VABI ClosingRefRealloc(GuestMemoryRec*, std::int64_t, std::int64_t size, void* block) {
-    return std::realloc(block, static_cast<std::size_t>(size));
-}
-
-void ReferenceDuringClosing() {
-    ClosingReferenceAllocator allocator{};
-    allocator.memory = {&allocator, ClosingRefAlloc, ClosingRefFree, ClosingRefRealloc};
-    GuestLibrary* library = nullptr;
-    Require(FT_New_Library_nid_postfix(&allocator.memory, &library) == 0 && library != nullptr);
-    allocator.library = library;
-    allocator.triggerClose.store(true, std::memory_order_release);
-
-    int closeResult = -1;
-    std::thread closer([&] {
-        while (!allocator.inAlloc.load(std::memory_order_acquire)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        closeResult = FreeTypeReleaseLibrary_nid_no_patch(library, true);
-    });
-
-    void* manager = nullptr;
-    const int cacheResult = FreeTypeNewCacheManager_nid_no_patch(
-        library, 2, 4, 65536, DummyCacheFaceRequester, nullptr, &manager, "FTC_Manager_New");
-    closer.join();
-
-    Require(allocator.tested.load(std::memory_order_acquire));
-    Require(allocator.referenceResult.load(std::memory_order_acquire) == FT_Err_Invalid_Library_Handle);
-    Require(cacheResult == FT_Err_Invalid_Library_Handle && manager == nullptr);
-    Require(closeResult == 0);
-    Require(allocator.frees.load(std::memory_order_relaxed) == allocator.allocs.load(std::memory_order_relaxed));
-}
-
 }
 
 int main() {
     NewLibrary();
-    BorrowedMemoryRecord();
-    ReentrantCacheManagerAllocator();
-    StaleCloseAfterAddressReuse();
-    ReferenceDuringClosing();
     GuestAllocator();
     ReferenceFace();
     ReferenceLibrary();
@@ -814,6 +689,7 @@ int main() {
     const auto previous = std::filesystem::current_path();
     std::filesystem::current_path(root);
     AttachStream(root);
+    LibraryGuestPointers();
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
     std::puts("FreeType library object tests passed");

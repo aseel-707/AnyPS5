@@ -1,4 +1,3 @@
-#include "prx/libSceAgcDriver/Execution/include/DrawPerformanceMode.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
@@ -183,7 +182,7 @@ void UnreadUserWordsKeepTheStage(bool verify) {
     Require(counters.dataStagesCompiled - moved.dataStagesCompiled >= 1, "a draw that pointed the pixel stage at another buffer descriptor reused the pixel stage: " + Counts(counters));
     if (!verify) Require(counters.dataStagesReused - moved.dataStagesReused == 1, "a draw that changed only the pixel stage's descriptor pointer did not reuse the vertex stage: " + Counts(counters));
 
-    const bool refresh = AgcDriver::DrawPerformanceMode::Configured().pipeline;
+    const bool refresh = std::getenv("APS5_DRAW_PIPELINE") != nullptr;
     for (const std::uint32_t unread : {0x33u, 0x44u}) {
         commands.clear();
         PixelUserData(commands, second, unread);

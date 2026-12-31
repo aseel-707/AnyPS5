@@ -1,6 +1,6 @@
-#include "prx/libSceVideoOut/include/Event.hpp"
 #include "prx/libSceVideoOut/include/InventoryExports.hpp"
 #include "prx/libSceVideoOut/include/LaterExports.hpp"
+#include "prx/libSceVideoOut/include/Event.hpp"
 #include <algorithm>
 #include <chrono>
 #include <mutex>

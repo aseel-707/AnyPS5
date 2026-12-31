@@ -5,7 +5,7 @@ set(ICU_NORMALIZATION_SOURCE ${ICU_NORMALIZATION_DIR}/CommonData.cpp)
 file(MAKE_DIRECTORY ${ICU_NORMALIZATION_DIR})
 set(ICU_NORMALIZATION_DECLARATIONS "")
 set(ICU_NORMALIZATION_ENTRIES "")
-set(ICU_NORMALIZATION_FILES nfkc.nrm nfkc_cf.nrm uemoji.icu ulayout.icu unames.icu uts46.nrm)
+set(ICU_NORMALIZATION_FILES nfkc.nrm nfkc_cf.nrm uemoji.icu ulayout.icu)
 list(LENGTH ICU_NORMALIZATION_FILES ICU_NORMALIZATION_COUNT)
 foreach(ICU_NORMALIZATION_FILE IN LISTS ICU_NORMALIZATION_FILES)
     string(MAKE_C_IDENTIFIER ${ICU_NORMALIZATION_FILE} ICU_NORMALIZATION_NAME)
@@ -118,10 +118,6 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/utrie_swap.cpp
     ${ICU_SOURCE_DIR}/common/uvector.cpp
     ${ICU_SOURCE_DIR}/common/uvectr32.cpp
-    ${ICU_SOURCE_DIR}/common/punycode.cpp
-    ${ICU_SOURCE_DIR}/common/ubrk.cpp
-    ${ICU_SOURCE_DIR}/common/uiter.cpp
-    ${ICU_SOURCE_DIR}/common/uts46.cpp
     ${ICU_NORMALIZATION_SOURCE})
 target_sources(icu_common PRIVATE
     ${ICU_SOURCE_DIR}/common/fixedstring.cpp

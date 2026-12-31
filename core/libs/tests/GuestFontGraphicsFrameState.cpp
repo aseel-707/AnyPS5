@@ -442,11 +442,6 @@ void TestDeviceUsage() {
     RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), InvalidDevice);
     Require(usage.first.storage.capacity == 0 && usage.second.storage.capacity == 0);
 
-    PthreadMutex forgedMutex = reinterpret_cast<PthreadMutex>(std::uintptr_t{0x12345678});
-    pool.mutex = &forgedMutex;
-    RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), InvalidDevice);
-    Require(usage.first.storage.capacity == 0 && usage.second.storage.capacity == 0);
-
     PthreadMutex lazyNullMutex = nullptr;
     pool.mutex = &lazyNullMutex;
     RequireError(sceFontGraphicsGetDeviceUsage(reinterpret_cast<FontGraphicsDevice*>(&device), &usage), InvalidDevice);

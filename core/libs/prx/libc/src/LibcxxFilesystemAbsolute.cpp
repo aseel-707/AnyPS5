@@ -3,9 +3,6 @@
 
 #include <string>
 
-extern "C" [[noreturn]] void LibcExceptionThrowLibcxxFilesystemError_nid_no_patch(
-    const char* what, const char* path1, std::size_t path1Length, int errorNumber);
-
 extern "C" void* APS5_VABI _ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix(
     void* result, const void* path, void* error) {
     const LibcxxFilesystem::ErrorReporter reporter(__func__, "current_path", error);

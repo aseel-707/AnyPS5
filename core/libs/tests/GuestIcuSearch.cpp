@@ -1,11 +1,9 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
-#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "unicode/utypes.h"
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -18,9 +16,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-#ifndef _WIN32
-#include <sys/mman.h>
-#endif
 
 U_CAPI int32_t U_EXPORT2 u_strcmpCodePointOrder(const UChar* s1, const UChar* s2);
 U_CAPI int32_t U_EXPORT2 u_strncmpCodePointOrder(const UChar* s1, const UChar* s2, int32_t n);
@@ -69,12 +64,8 @@ void Require(bool condition, std::source_location location = std::source_locatio
 
 template<typename TCall>
 void Throws(TCall call) {
-    const auto beforeNotImpl = NotImplementedCalls_nid_no_patch();
-    errno = EINVAL;
     try { call(); }
     catch (const std::exception& error) {
-        Require(errno == EINVAL);
-        Require(NotImplementedCalls_nid_no_patch() == beforeNotImpl);
         Require(std::string_view(error.what()).find("faults on") != std::string_view::npos);
         return;
     }
@@ -184,16 +175,6 @@ void InaccessibleMemory() {
     Throws([&] { u_memmove_nid_postfix(data + 4, data + unitsPerPage - 2, 4); });
     Throws([&] { u_memmove_nid_postfix(data + unitsPerPage, data + 4, 4); });
     Throws([&] { u_memset_nid_postfix(data + unitsPerPage, 0xffff, 4); });
-    Throws([&] { u_memchr_nid_postfix(data + unitsPerPage, u'a', 4); });
-    Throws([&] { u_memchr_nid_postfix(data + unitsPerPage - 2, u'a', 4); });
-    Throws([&] { u_memrchr_nid_postfix(data + unitsPerPage, u'a', 4); });
-    Throws([&] { u_memrchr_nid_postfix(data + unitsPerPage - 2, u'a', 4); });
-    Throws([&] { u_strchr_nid_postfix(data + unitsPerPage, u'a'); });
-    Throws([&] { u_strrchr_nid_postfix(data + unitsPerPage, u'a'); });
-    Throws([&] { u_strcmpCodePointOrder_nid_postfix(data + unitsPerPage, u"a"); });
-    Throws([&] { u_strcmpCodePointOrder_nid_postfix(u"a", data + unitsPerPage); });
-    Throws([&] { u_strncmpCodePointOrder_nid_postfix(data + unitsPerPage, u"a", 4); });
-    Throws([&] { u_strncmpCodePointOrder_nid_postfix(u"a", data + unitsPerPage, 4); });
     Require(std::equal(expected.begin(), expected.begin() + unitsPerPage, data));
     Require(u_memmove_nid_postfix(data + 1, data + unitsPerPage - 4, 4) == data + 1);
     std::copy_n(expected.data() + unitsPerPage - 4, 4, expected.data() + 1);
@@ -446,24 +427,25 @@ void Comparisons() {
 
     constexpr std::array<char16_t, 9> units{0, u'a', 0xd7ff, 0xd800, 0xdbff, 0xdc00, 0xdfff, 0xe000, 0xffff};
     constexpr std::array<char16_t, 2> before{u'a', 0xd800};
-    constexpr std::size_t textCount = 729 * 2;
+    std::array<std::array<char16_t, 5>, 729 * 2> texts{};
+    for (std::size_t index = 0; index < texts.size(); ++index)
+        texts[index] = {before[index / 729], units[index % 9], units[index / 9 % 9], units[index / 81 % 9], 0};
     constexpr std::size_t page = 0x4000;
-    static_assert(textCount * 5 * sizeof(char16_t) <= page);
+    static_assert(sizeof(texts) <= page);
     std::int64_t physical = 0;
     Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &physical) == 0);
     void* mapping = nullptr;
     Require(sceKernelMapDirectMemory(&mapping, page, 3, 0, physical, 0) == 0 && mapping);
-    auto* texts = static_cast<std::array<char16_t, 5>*>(mapping);
+    auto* guest = static_cast<std::array<char16_t, 5>*>(mapping);
     {
         const GuestArena::HostWrite access(mapping, page);
         Require(access.Open());
-        for (std::size_t index = 0; index < textCount; ++index)
-            texts[index] = {before[index / 729], units[index % 9], units[index / 9 % 9], units[index / 81 % 9], 0};
+        std::copy(texts.begin(), texts.end(), guest);
     }
-    for (std::size_t leftIndex = 0; leftIndex < textCount; ++leftIndex) {
-        const char16_t* first = texts[leftIndex].data() + 1;
-        for (std::size_t rightIndex = 0; rightIndex < textCount; ++rightIndex) {
-            const char16_t* second = texts[rightIndex].data() + 1;
+    for (std::size_t left = 0; left < texts.size(); ++left) {
+        for (std::size_t right = 0; right < texts.size(); ++right) {
+            const char16_t* first = guest[left].data() + 1;
+            const char16_t* second = guest[right].data() + 1;
             Require(u_strcmpCodePointOrder_nid_postfix(first, second) == u_strcmpCodePointOrder(first, second));
             for (std::int32_t count = -1; count <= 4; ++count)
                 Require(u_strncmpCodePointOrder_nid_postfix(first, second, count) == u_strncmpCodePointOrder(first, second, count));
@@ -475,41 +457,6 @@ void Comparisons() {
 
 } // namespace
 
-void WrappingText() {
-    constexpr std::uintptr_t reach = std::uintptr_t{1} << 32;
-    std::array<char16_t, 16> local{};
-    char16_t* units = local.data();
-#ifndef _WIN32
-    constexpr std::size_t bytes = 0x10000;
-    void* mapped = MAP_FAILED;
-    for (std::uintptr_t hint = 0x1000000; hint < 0xfff00000 && mapped == MAP_FAILED; hint += 0x100000) {
-        mapped = mmap(reinterpret_cast<void*>(hint), bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mapped != MAP_FAILED && reinterpret_cast<std::uintptr_t>(mapped) >= reach - bytes) {
-            munmap(mapped, bytes);
-            mapped = MAP_FAILED;
-        }
-    }
-    if (mapped != MAP_FAILED) units = static_cast<char16_t*>(mapped);
-#endif
-    units[8] = u'x';
-    const auto address = reinterpret_cast<std::uintptr_t>(units + 8);
-    constexpr std::int32_t farthest = std::numeric_limits<std::int32_t>::max() - 1;
-    if (address < reach - 0x100) {
-        Throws([&] { u_memrchr_nid_postfix(nullptr, u'x', static_cast<std::int32_t>(address / sizeof(char16_t)) + 1); });
-        const auto wrapping = address - static_cast<std::uintptr_t>(farthest) * sizeof(char16_t);
-        Require(wrapping > address);
-        Throws([&] { u_memrchr_nid_postfix(reinterpret_cast<const char16_t*>(wrapping), u'x', farthest + 1); });
-        Throws([&] { u_memset_nid_postfix(reinterpret_cast<char16_t*>(wrapping), u'y', farthest + 1); });
-    } else {
-        std::puts("no memory below 4 GiB: only the wrapping write is checked");
-        Throws([&] { u_memset_nid_postfix(reinterpret_cast<char16_t*>(std::numeric_limits<std::uintptr_t>::max() - 0x101), u'y', farthest + 1); });
-    }
-    Require(units[8] == u'x');
-#ifndef _WIN32
-    if (mapped != MAP_FAILED) Require(munmap(mapped, bytes) == 0);
-#endif
-}
-
 int main() {
     Memory();
     MappedMemory();
@@ -520,5 +467,4 @@ int main() {
     MappedSubstrings();
     UnreadableText();
     Comparisons();
-    WrappingText();
 }

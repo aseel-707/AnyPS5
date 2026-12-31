@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -39,7 +38,7 @@ using NKWebKit::WtfAbi::Decoder;
 using NKWebKit::WtfAbi::AtomString;
 
 StringImpl* Retain(StringImpl* impl) {
-    if (impl) std::atomic_ref<unsigned>(impl->refCount).fetch_add(2, std::memory_order_relaxed);
+    if (impl) impl->refCount += 2;
     return impl;
 }
 

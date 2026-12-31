@@ -7,7 +7,6 @@
 #include <exception>
 #include <source_location>
 #include <stdexcept>
-#include <string_view>
 #include <type_traits>
 
 namespace UnumsysClose {
@@ -59,13 +58,6 @@ void Run() {
     RequireThrows([&] { unumsys_getName_nid_postfix(unumsys); });
     RequireThrows([] { unumsys_getName_nid_postfix(nullptr); });
     Require(Unchanged(storage));
-
-    std::int32_t status = 0;
-    auto* live = unumsys_open_nid_postfix("en", &status);
-    Require(live != nullptr && status <= 0);
-    const char* name = unumsys_getName_nid_postfix(live);
-    Require(name != nullptr && std::string_view{name} == "latn");
-    unumsys_close_nid_postfix(live);
 }
 
 } // namespace UnumsysGetName
@@ -85,12 +77,6 @@ void Run() {
     RequireThrows([&] { unumsys_isAlgorithmic_nid_postfix(unumsys); });
     RequireThrows([] { unumsys_isAlgorithmic_nid_postfix(nullptr); });
     Require(Unchanged(storage));
-
-    std::int32_t status = 0;
-    auto* live = unumsys_open_nid_postfix("en", &status);
-    Require(live != nullptr && status <= 0);
-    Require(unumsys_isAlgorithmic_nid_postfix(live) == 0);
-    unumsys_close_nid_postfix(live);
 }
 
 } // namespace UnumsysIsAlgorithmic
@@ -120,18 +106,12 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        auto* en = unumsys_open_nid_postfix("en", &status);
-        Require(en != nullptr && status <= 0);
-        unumsys_close_nid_postfix(en);
+        RequireThrows([&] { unumsys_open_nid_postfix("en", &status); });
+        Require(status == incoming);
 
         status = incoming;
-        auto* hanidec = unumsys_open_nid_postfix("en@numbers=hanidec", &status);
-        if (hanidec != nullptr) {
-            Require(status <= 0);
-            unumsys_close_nid_postfix(hanidec);
-        } else {
-            Require(status > 0);
-        }
+        RequireThrows([&] { unumsys_open_nid_postfix("en@numbers=hanidec", &status); });
+        Require(status == incoming);
     }
 
     RequireThrows([&] { unumsys_open_nid_postfix("en", nullptr); });
@@ -164,17 +144,12 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        auto* latn = unumsys_openByName_nid_postfix("latn", &status);
-        if (latn != nullptr) {
-            Require(status <= 0);
-            unumsys_close_nid_postfix(latn);
-        } else {
-            Require(status > 0);
-        }
+        RequireThrows([&] { unumsys_openByName_nid_postfix("latn", &status); });
+        Require(status == incoming);
 
         status = incoming;
-        auto* empty = unumsys_openByName_nid_postfix("", &status);
-        Require(empty == nullptr && status > 0);
+        RequireThrows([&] { unumsys_openByName_nid_postfix("", &status); });
+        Require(status == incoming);
     }
 
     RequireThrows([&] { unumsys_openByName_nid_postfix("latn", nullptr); });
@@ -200,13 +175,8 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        auto* names = unumsys_openAvailableNames_nid_postfix(&status);
-        if (names != nullptr) {
-            Require(status <= 0);
-            uenum_close_nid_postfix(names);
-        } else {
-            Require(status > 0);
-        }
+        RequireThrows([&] { unumsys_openAvailableNames_nid_postfix(&status); });
+        Require(status == incoming);
     }
 
     RequireThrows([&] { unumsys_openAvailableNames_nid_postfix(nullptr); });

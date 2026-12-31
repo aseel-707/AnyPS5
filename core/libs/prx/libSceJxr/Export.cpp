@@ -27,7 +27,6 @@
 //*@@@---@@@@******************************************************************
 
 #include "prx/libc/include/Api.hpp"
-#include "prx/libc/include/FileStream.hpp"
 #include "prx/libSceJxr/include/Api.hpp"
 #include "src/EncoderMetadata.hpp"
 #include <algorithm>
@@ -37,10 +36,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <optional>
 #include <stdexcept>
-#include <system_error>
-#include <utility>
+#include <string>
 #include "Stream.hpp"
 #include "Factory.hpp"
 #include "prx/libSceJxr/include/GuidExports.hpp"
@@ -124,18 +121,11 @@ std::int64_t AllocateZeroed(void** out, std::size_t size, void** createdOut = nu
 std::int64_t APS5_VABI CloseWS_File_nid_no_patch(Jxr::Stream** stream) {
     if (!stream || !*stream) APS5_INVALID_ARG_EX;
     auto* file = reinterpret_cast<FileStream*>((*stream)->state[0]);
-    const auto identity = static_cast<std::uint64_t>((*stream)->state[1]);
-    if (file) {
-        const auto expected = identity != 0 ? std::optional<std::uint64_t>{identity} : std::nullopt;
-        const FileStreamOperation_nid_no_patch operation(file, identity == 0, expected);
-        if (operation.Open()) {
-            fclose_nid_postfix(file);
-        }
-    }
+    if (file) fclose_nid_postfix(file);
     return WMPFree_nid_postfix(reinterpret_cast<void**>(stream));
 }
 
-std::int64_t OpenJxrFileStreamFromFilename(Jxr::Stream** stream, const char* filename, const char* mode, bool requireSeekableRegular) {
+std::int64_t APS5_VABI CreateStreamFromFilename_nid_no_patch(Jxr::Stream** stream, const char* filename, const char* mode) {
     const auto result = WMPAlloc_nid_postfix(reinterpret_cast<void**>(stream), sizeof(Jxr::Stream));
     if (result < 0) return result;
     auto* created = *stream;
@@ -145,42 +135,22 @@ std::int64_t OpenJxrFileStreamFromFilename(Jxr::Stream** stream, const char* fil
     created->write = WriteWS_File_nid_postfix;
     created->setPosition = SetPosWS_File_nid_postfix;
     created->getPosition = GetPosWS_File_nid_postfix;
-    std::uint64_t identity = 0;
-    auto* file = OpenFileStreamWithIdentity_nid_no_patch(filename, mode, &identity, requireSeekableRegular);
+    auto* file = fopen_nid_postfix(filename, mode);
     created->state[0] = reinterpret_cast<std::uintptr_t>(file);
-    created->state[1] = file ? static_cast<std::uintptr_t>(identity) : 0;
     return file ? WmpErrSuccess : WmpErrFileIo;
-}
-
-std::int64_t APS5_VABI CreateStreamFromFilename_nid_no_patch(Jxr::Stream** stream, const char* filename, const char* mode) {
-    return OpenJxrFileStreamFromFilename(stream, filename, mode, false);
 }
 
 std::int64_t APS5_VABI CloseWS_Memory_nid_no_patch(Jxr::Stream** stream) {
     return WMPFree_nid_postfix(reinterpret_cast<void**>(stream));
 }
 
-template<typename TCleanup>
-struct ScopeExit {
-    TCleanup cleanup;
-    bool active = true;
-
-    explicit ScopeExit(TCleanup action) : cleanup(std::move(action)) {}
-    ScopeExit(const ScopeExit&) = delete;
-    ScopeExit& operator=(const ScopeExit&) = delete;
-
-    ~ScopeExit() noexcept {
-        if (!active) return;
-        try {
-            cleanup();
-        } catch (...) {
-        }
+void DiscardDecoderFromFile(Jxr::Stream* stream, void* decoder) {
+    if (stream != nullptr) {
+        Jxr::Stream head{};
+        if (GuestCopyIn_nid_no_patch(&head, stream, sizeof(head)) && head.close != nullptr) head.close(&stream);
     }
-
-    void Dismiss() noexcept {
-        active = false;
-    }
-};
+    if (decoder != nullptr) PKFree_nid_postfix(&decoder);
+}
 }
 
 extern "C" {
@@ -346,96 +316,34 @@ std::int64_t APS5_VABI PKCodecFactory_CreateCodec_nid_postfix(const std::uint32_
 }
 
 std::int64_t APS5_VABI PKCodecFactory_CreateDecoderFromFile_nid_postfix(const char* filename, void** decoder) {
-    if (!filename || !decoder) APS5_INVALID_ARG_EX;
-    {
-        const int probeErrno = errno;
-        const bool writable = GuestWritable_nid_no_patch(decoder, sizeof(void*));
-        errno = probeErrno;
-        if (!writable) APS5_INVALID_ARG_EX;
-    }
-
-    std::string localFilename;
-    const int copyErrno = errno;
-    const int pathError = CopyGuestPath_nid_no_patch(filename, localFilename);
-    errno = copyErrno;
-    if (pathError == 14) APS5_INVALID_ARG_EX;
-    if (pathError == 12) return WmpErrOutOfMemory;
-    if (pathError != 0) return WmpErrFileIo;
-
-    const auto dot = localFilename.rfind('.');
-    if (dot == std::string::npos) return WmpErrUnsupportedFormat;
-    const char* extension = localFilename.c_str() + dot;
-
+    if (!filename) APS5_INVALID_ARG_EX;
+    std::string name;
+    if (CopyGuestPath_nid_no_patch(filename, name) != 0) APS5_INVALID_ARG_EX;
+    const char* extension = std::strrchr(name.c_str(), '.');
+    if (!extension) return WmpErrUnsupportedFormat;
     const std::uint32_t* iid = nullptr;
     auto result = GetImageDecodeIID_nid_postfix(extension, &iid);
     if (result < 0) return result;
-
     Jxr::Stream* stream = nullptr;
-    ScopeExit streamGuard{[&]() {
-        if (stream != nullptr && stream->close != nullptr) stream->close(&stream);
-    }};
-    try {
-        result = OpenJxrFileStreamFromFilename(&stream, localFilename.c_str(), "rb", true);
-    } catch (const std::system_error&) {
-        return WmpErrFileIo;
-    }
+    result = CreateStreamFromFilename_nid_no_patch(&stream, name.c_str(), "rb");
     if (result < 0) return result;
-
-    void* createdDecoder = nullptr;
-    result = PKCodecFactory_CreateCodec_nid_postfix(iid, &createdDecoder);
+    void* created = nullptr;
+    result = PKCodecFactory_CreateCodec_nid_postfix(iid, &created);
     if (result < 0) {
-        if (createdDecoder != nullptr) PKFree_nid_postfix(&createdDecoder);
-        const int writeErrno = errno;
-        const bool writeOk = GuestCopyOut_nid_no_patch(decoder, &createdDecoder, sizeof(createdDecoder));
-        errno = writeErrno;
-        if (!writeOk) APS5_INVALID_ARG_EX;
+        DiscardDecoderFromFile(stream, nullptr);
+        if (!GuestCopyOut_nid_no_patch(decoder, &created, sizeof(created))) APS5_INVALID_ARG_EX;
         return result;
     }
-
-    using DecoderInitialize = std::int64_t (APS5_VABI*)(void*, Jxr::Stream*);
-    using DecoderRelease = std::int64_t (APS5_VABI*)(void**);
-    static_assert(sizeof(DecoderInitialize) == sizeof(void*));
-    static_assert(sizeof(DecoderRelease) == sizeof(void*));
-
-    ScopeExit decoderGuard{[&]() {
-        if (createdDecoder == nullptr) return;
-        DecoderRelease release = nullptr;
-        const auto releaseAddress = GuestFieldAddress(createdDecoder, 10 * sizeof(void*), sizeof(release));
-        const int relReadErrno = errno;
-        const bool relReadOk = GuestCopyIn_nid_no_patch(&release, reinterpret_cast<const void*>(releaseAddress), sizeof(release));
-        errno = relReadErrno;
-        if (relReadOk && release) {
-            release(&createdDecoder);
-        } else {
-            PKFree_nid_postfix(&createdDecoder);
-        }
-    }};
-
-    DecoderInitialize initialize = nullptr;
-    const auto initializeAddress = GuestFieldAddress(createdDecoder, 0, sizeof(initialize));
-    const int initReadErrno = errno;
-    const bool initReadOk = GuestCopyIn_nid_no_patch(&initialize, reinterpret_cast<const void*>(initializeAddress), sizeof(initialize));
-    errno = initReadErrno;
-    if (!initReadOk || !initialize) APS5_INVALID_ARG_EX;
-
-    result = initialize(createdDecoder, stream);
+    if (!GuestCopyOut_nid_no_patch(decoder, &created, sizeof(created))) {
+        DiscardDecoderFromFile(stream, created);
+        APS5_INVALID_ARG_EX;
+    }
+    auto* value = static_cast<Jxr::ImageDecodeHead*>(created);
+    if (!value || !value->initialize) APS5_INVALID_ARG_EX;
+    value->streamOwner = 1;
+    result = value->initialize(value, stream);
     if (result < 0) return result;
-
-    constexpr std::uintptr_t streamOwnerOffset = 96;
-    const std::int32_t ownsStream = 1;
-    const auto streamOwnerAddress = GuestFieldAddress(createdDecoder, streamOwnerOffset, sizeof(ownsStream));
-    const int ownerErrno = errno;
-    const bool ownerOk = GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(streamOwnerAddress), &ownsStream, sizeof(ownsStream));
-    errno = ownerErrno;
-    if (!ownerOk) APS5_INVALID_ARG_EX;
-    streamGuard.Dismiss();
-
-    const int writeErrno = errno;
-    const bool writeOk = GuestCopyOut_nid_no_patch(decoder, &createdDecoder, sizeof(createdDecoder));
-    errno = writeErrno;
-    if (!writeOk) APS5_INVALID_ARG_EX;
-    decoderGuard.Dismiss();
-    return WmpErrSuccess;
+    return result;
 }
 
 std::int64_t APS5_VABI PKCodecFactory_CreateFormatConverter_nid_postfix(void** converter) {

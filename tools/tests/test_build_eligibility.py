@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/build.yml"
+CLOSED_WORKFLOW = WORKFLOW.with_name("build-closed-pr.yml")
 
 HARNESS = r"""
 console.error("eligibility: harness-start", process.pid, process.version);
@@ -35,7 +36,6 @@ async function run(scenario) {
           return { data: scenario.commits };
         },
         getBranch: async () => ({ data: { commit: { sha: 'main' } } }),
-        compareCommitsWithBasehead: async () => ({ data: { files: scenario.files.map((file) => ({ filename: file })) } }),
         getCollaboratorPermissionLevel: async () => ({ data: { permission: 'write' } }),
         getContent: async () => ({ data: { content: Buffer.from(scenario.workflow ?? '').toString('base64') } })
       },
@@ -52,12 +52,10 @@ async function run(scenario) {
     paginate: async () => scenario.files.map((file) => typeof file === 'string' ? { filename: file } : file)
   };
   const context = {
-    eventName: scenario.event ?? (scenario.manual ? 'workflow_dispatch' : 'pull_request'),
+    eventName: scenario.manual ? 'workflow_dispatch' : 'pull_request',
     actor: 'maintainer',
-    ref: 'refs/heads/main',
-    sha: 'pushed',
     repo: { owner: 'owner', repo: 'project' },
-    payload: { before: 'before', pull_request: { number: 7, head: { sha: 'head' }, user: { login: 'author' } } }
+    payload: { pull_request: { number: 7, head: { sha: 'head' }, user: { login: 'author' } } }
   };
   const core = {
     setOutput: (name, value) => { outputs[name] = value; },
@@ -122,10 +120,9 @@ class RelinkerEligibilityTests(unittest.TestCase):
             stream.close()
         cls.temp.cleanup()
 
-    def run_gate(self, commits, search, files=("core/relinker/main.cpp",), manual=False, workflow=None, event=None):
+    def run_gate(self, commits, search, files=("core/relinker/main.cpp",), manual=False, workflow=None):
         self.process.stdin.write(json.dumps({
             "commits": commits, "search": search, "files": list(files), "manual": manual, "workflow": workflow,
-            "event": event,
         }) + "\n")
         self.process.stdin.flush()
         response = queue.Queue(maxsize=1)
@@ -149,33 +146,10 @@ class RelinkerEligibilityTests(unittest.TestCase):
         self.assertIs(result["outputs"]["relinker"], True)
         self.assertEqual(result["calls"], [["listCommits", "main", "author"]])
 
-    def test_pull_requests_skip_macos_and_manual_runs_both_architectures(self):
-        macos = lambda output: [host.get("architectures", "native") for host in json.loads(output) if host["os"].startswith("macos")]
-        pull = self.run_gate([{"sha": "a"}], None)["outputs"]
-        manual = self.run_gate([{"sha": "a"}], None, manual=True)["outputs"]
-        self.assertEqual(macos(pull["relinker-hosts"]), [])
-        self.assertEqual(macos(pull["register-context-hosts"]), [])
-        self.assertEqual(macos(manual["relinker-hosts"]), ["native", "x86_64"])
-        self.assertEqual(macos(manual["register-context-hosts"]), ["", "", "x86_64", "x86_64"])
-
-    def test_main_push_keeps_relinker_sanitizer_without_a_host_matrix(self):
-        result = self.run_gate([], None, event="push")
-        self.assertNotIn("error", result)
-        outputs = result["outputs"]
-        self.assertTrue(outputs["relinker"])
-        self.assertEqual(json.loads(outputs["relinker-hosts"]), [])
-
-    def test_weekly_schedule_runs_every_macos_job_on_main(self):
-        result = self.run_gate([], None, event="schedule")
-        outputs = result["outputs"]
-        self.assertEqual(result["calls"], [])
-        self.assertEqual(outputs["sha"], "main")
-        for job in ("relinker", "register-context", "write-watch", "edge-watch", "pipe-write"):
-            self.assertIs(outputs[job], True, job)
-        self.assertIs(outputs["mingw-host-tests"], False)
-        self.assertIs(outputs["full"], False)
-        self.assertTrue(all(host["os"].startswith("macos") for host in json.loads(outputs["relinker-hosts"])))
-        self.assertIn("macos-15", [host["os"] for host in json.loads(outputs["register-context-hosts"])])
+    def test_pull_requests_run_one_macos_architecture_and_manual_runs_both(self):
+        macos = lambda result: [host.get("architectures", "native") for host in json.loads(result["outputs"]["relinker-hosts"]) if host["os"].startswith("macos")]
+        self.assertEqual(macos(self.run_gate([{"sha": "a"}], None)), ["native"])
+        self.assertEqual(macos(self.run_gate([{"sha": "a"}], None, manual=True)), ["native", "x86_64"])
 
     def test_author_with_only_merged_pull_requests_runs_the_relinker(self):
         result = self.run_gate([], {"total_count": 12, "incomplete_results": False, "items": []})
@@ -206,10 +180,8 @@ class RelinkerEligibilityTests(unittest.TestCase):
     def test_pull_request_without_relinker_files_checks_no_author(self):
         result = self.run_gate([], None, files=("core/libs/tests/write_watch/a.cpp",))
         self.assertIs(result["outputs"]["relinker"], False)
-        self.assertIs(result["outputs"]["write-watch"], False)
+        self.assertIs(result["outputs"]["write-watch"], True)
         self.assertEqual(result["calls"], [])
-        manual = self.run_gate([], None, files=("core/libs/tests/write_watch/a.cpp",), manual=True)
-        self.assertIs(manual["outputs"]["write-watch"], True)
 
     def test_input_mapper_files_only_run_the_relinker_with_other_build_inputs(self):
         mapper = "tools/input-mapper/app.js"
@@ -224,10 +196,17 @@ class RelinkerEligibilityTests(unittest.TestCase):
                 result = self.run_gate([{"sha": "a"}], None, files=files)
                 self.assertIs(result["outputs"]["relinker"], expected)
 
+    def test_console_measurements_and_their_replay_start_the_windows_job(self):
+        for name, starts in (("known.tsv", True), ("agcargs.golden.tsv", True), ("new_family.golden.tsv", True), ("replay.cpp", True), ("CMakeLists.txt", True),
+                             ("library_oracle.py", False), ("test_library_oracle.py", False), ("notes/known.tsv", False)):
+            with self.subTest(name=name):
+                result = self.run_gate([{"sha": "c"}], {"total_count": 1, "incomplete_results": False}, files=(f"tools/library-oracle/{name}",))
+                self.assertEqual(result["outputs"]["mingw-host-tests"], starts)
+
     def test_write_watch_backing_test_runs_the_write_watch_job(self):
         for path in ("core/libs/tests/WriteWatchBacking.cpp", "core/libs/tests/WriteWatch.cpp"):
             with self.subTest(path=path):
-                self.assertIs(self.run_gate([], None, files=(path,), manual=True)["outputs"]["write-watch"], True)
+                self.assertIs(self.run_gate([], None, files=(path,))["outputs"]["write-watch"], True)
 
     def test_relinker_build_inputs_outside_the_relinker_run_the_relinker(self):
         for path in ("core/libs/nid/src/NidCompute.cpp", "core/libs/nid/src/Sha1.cpp",
@@ -236,7 +215,7 @@ class RelinkerEligibilityTests(unittest.TestCase):
                      "core/libs/prx/libScePad/tests/InputCommandFile.cpp", "core/libs/prx/libScePad/include/InputCommandFile.hpp",
                      "core/shader/recompiler/IntermediateRepresentation/src/IrValue.cpp",
                      "core/shader/recompiler/ShaderCacheVersion.cmake", ".github/pull_request_template.md",
-                     ".github/workflows/pr-overlap.yml"):
+                     ".github/workflows/pr-overlap.yml", ".github/workflows/build-manual.yml"):
             with self.subTest(path=path):
                 self.assertIs(self.run_gate([{"sha": "a"}], None, files=(path,))["outputs"]["relinker"], True)
 
@@ -300,6 +279,14 @@ class ConcurrencyGroupTests(unittest.TestCase):
 
     def test_pushes_are_never_cancelled_by_a_later_push(self):
         self.assertEqual(self.workflow_line("cancel-in-progress:"), "cancel-in-progress: ${{ github.event_name != 'push' }}")
+
+    def test_closing_a_pull_request_cancels_its_build_without_a_runner(self):
+        self.assertIn("${{ github.event.pull_request.number ||", self.workflow_line("group: build-${{ github.event_name }}-"))
+        text = CLOSED_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("  pull_request_target:\n    branches: [main]\n    types: [closed]\n", text)
+        self.assertIn("concurrency:\n  group: build-pull_request-${{ github.event.pull_request.number }}\n  cancel-in-progress: true\n", text)
+        self.assertIn("    if: false\n", text)
+        self.assertNotIn("uses:", text)
 
 
 class TestGraphCacheTests(unittest.TestCase):

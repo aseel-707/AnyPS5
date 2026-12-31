@@ -287,12 +287,7 @@ std::int32_t APS5_VABI uloc_getLineOrientation_nid_postfix(const char* localeId,
         }
     }
     const auto outgoing = static_cast<std::int32_t>(local);
-    if (outgoing != incoming) {
-        const int savedErrno = errno;
-        const bool copied = GuestCopyOut_nid_no_patch(status, &outgoing, sizeof(outgoing));
-        errno = savedErrno;
-        if (!copied) GuestFault_nid_no_patch(__func__);
-    }
+    if (outgoing != incoming && !GuestCopyOut_nid_no_patch(status, &outgoing, sizeof(outgoing))) GuestFault_nid_no_patch(__func__);
     return result;
 }
 

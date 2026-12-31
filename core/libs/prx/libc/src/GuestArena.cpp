@@ -25,7 +25,6 @@
 #include <iterator>
 #include <limits>
 #include <map>
-#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <system_error>
@@ -279,54 +278,12 @@ public:
         _used.emplace(start, start + bytes);
     }
 
-    struct PreparedRelease {
-        std::uintptr_t start = 0;
-        std::uintptr_t end = 0;
-        std::map<std::uintptr_t, std::uintptr_t>::node_type splitNode;
-        std::vector<std::map<std::uintptr_t, std::uintptr_t>::node_type> holeNodes;
+    void Release(const void* pointer, std::size_t bytes) {
+        std::lock_guard lock(_lock);
+        const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+        const auto end = start + bytes;
 #ifdef __EMSCRIPTEN__
-        std::map<std::uintptr_t, std::uintptr_t>::node_type dirtyNode;
-#endif
-    };
-
-    std::unique_ptr<PreparedRelease> PrepareRelease(const void* pointer, std::size_t bytes) {
-        auto prepared = std::make_unique<PreparedRelease>();
-        prepared->start = reinterpret_cast<std::uintptr_t>(pointer);
-        prepared->end = prepared->start + bytes;
-        {
-            std::map<std::uintptr_t, std::uintptr_t> temp;
-            temp.emplace(0, 0);
-            prepared->splitNode = temp.extract(temp.begin());
-#ifdef __EMSCRIPTEN__
-            temp.emplace(0, 0);
-            prepared->dirtyNode = temp.extract(temp.begin());
-#endif
-        }
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> overlappingHoles;
-        {
-            std::lock_guard lock(_lock);
-            for (const auto& [holeStart, holeEnd] : _holes) {
-                if (holeStart < prepared->end && prepared->start < holeEnd) {
-                    overlappingHoles.emplace_back(holeStart, holeEnd);
-                }
-            }
-        }
-        if (!overlappingHoles.empty()) {
-            prepared->holeNodes.reserve(overlappingHoles.size());
-            std::map<std::uintptr_t, std::uintptr_t> temp;
-            for (const auto& [holeStart, holeEnd] : overlappingHoles) {
-                auto [inserted, ok] = temp.emplace(holeStart, holeEnd);
-                if (ok) prepared->holeNodes.push_back(temp.extract(inserted));
-            }
-        }
-        return prepared;
-    }
-
-    void CommitReleaseLocked(PreparedRelease& prepared) noexcept {
-        const auto start = prepared.start;
-        const auto end = prepared.end;
-#ifdef __EMSCRIPTEN__
-        NoteDirtyNoexceptLocked(start, end, prepared.dirtyNode);
+        NoteDirtyLocked(start, end);
 #endif
         _occupiedPrefixEnd = std::min(_occupiedPrefixEnd, std::max(_base, start));
         _occupiedDefaultPrefixEnd = std::min(_occupiedDefaultPrefixEnd, std::max(DefaultAllocationStart, start));
@@ -339,95 +296,13 @@ public:
                 ++it;
                 continue;
             }
-            if (rangeStart < start && rangeEnd > end) {
-                it->second = start;
-                if (prepared.splitNode) {
-                    prepared.splitNode.key() = end;
-                    prepared.splitNode.mapped() = rangeEnd;
-                    it = _used.insert(std::move(prepared.splitNode)).position;
-                }
-                ++it;
-            } else if (rangeStart < start) {
-                it->second = start;
-                ++it;
-            } else if (rangeEnd > end) {
-                auto next = std::next(it);
-                auto node = _used.extract(it);
-                node.key() = end;
-                node.mapped() = rangeEnd;
-                _used.insert(std::move(node));
-                it = next;
-            } else {
-                it = _used.erase(it);
-            }
+            it = _used.erase(it);
+            if (rangeStart < start) _used.emplace(rangeStart, start);
+            if (rangeEnd > end) _used.emplace(end, rangeEnd);
         }
-        for (auto& holeNode : prepared.holeNodes) {
-            if (holeNode) _used.insert(std::move(holeNode));
+        for (const auto& [holeStart, holeEnd] : _holes) {
+            if (holeStart < end && start < holeEnd) _used.emplace(holeStart, holeEnd);
         }
-    }
-
-    void CommitRelease(PreparedRelease& prepared) noexcept {
-        std::lock_guard lock(_lock);
-        CommitReleaseLocked(prepared);
-    }
-
-    bool ReleaseExactNoexcept(const void* pointer, std::size_t bytes) noexcept {
-        const auto start = reinterpret_cast<std::uintptr_t>(pointer);
-        const auto end = start + bytes;
-        std::lock_guard lock(_lock);
-        const auto it = _used.find(start);
-        if (it == _used.end() || it->second != end) return false;
-        const bool overlapsHole = std::any_of(_holes.begin(), _holes.end(), [&](const auto& hole) {
-            return hole.first < end && start < hole.second;
-        });
-        if (overlapsHole) return false;
-#ifdef __EMSCRIPTEN__
-        auto dirtyIt = _dirty.upper_bound(start);
-        if (dirtyIt != _dirty.begin() && std::prev(dirtyIt)->second >= start) --dirtyIt;
-        if (dirtyIt == _dirty.end() || dirtyIt->first > end) return false;
-        std::map<std::uintptr_t, std::uintptr_t>::node_type emptyNode;
-        NoteDirtyNoexceptLocked(start, end, emptyNode);
-#endif
-        _occupiedPrefixEnd = std::min(_occupiedPrefixEnd, std::max(_base, start));
-        _occupiedDefaultPrefixEnd = std::min(_occupiedDefaultPrefixEnd, std::max(DefaultAllocationStart, start));
-        _used.erase(it);
-        return true;
-    }
-
-    void Release(const void* pointer, std::size_t bytes) {
-        const auto start = reinterpret_cast<std::uintptr_t>(pointer);
-        const auto end = start + bytes;
-        {
-            std::lock_guard lock(_lock);
-            const bool overlapsHole = std::any_of(_holes.begin(), _holes.end(), [&](const auto& hole) {
-                return hole.first < end && start < hole.second;
-            });
-            bool needsSplit = false;
-            auto it = _used.upper_bound(start);
-            if (it != _used.begin()) --it;
-            for (; it != _used.end() && it->first < end; ++it) {
-                if (it->first < start && it->second > end) {
-                    needsSplit = true;
-                    break;
-                }
-            }
-#ifdef __EMSCRIPTEN__
-            auto dirtyIt = _dirty.upper_bound(start);
-            if (dirtyIt != _dirty.begin() && std::prev(dirtyIt)->second >= start) --dirtyIt;
-            const bool needsDirtyNode = dirtyIt == _dirty.end() || dirtyIt->first > end;
-#else
-            constexpr bool needsDirtyNode = false;
-#endif
-            if (!overlapsHole && !needsSplit && !needsDirtyNode) {
-                PreparedRelease empty{};
-                empty.start = start;
-                empty.end = end;
-                CommitReleaseLocked(empty);
-                return;
-            }
-        }
-        auto prepared = PrepareRelease(pointer, bytes);
-        CommitRelease(*prepared);
     }
 
 private:
@@ -613,26 +488,6 @@ private:
         _dirty.emplace(start, end);
     }
 
-    void NoteDirtyNoexceptLocked(std::uintptr_t start, std::uintptr_t end, std::map<std::uintptr_t, std::uintptr_t>::node_type& node) noexcept {
-        auto it = _dirty.upper_bound(start);
-        if (it != _dirty.begin() && std::prev(it)->second >= start) --it;
-        std::map<std::uintptr_t, std::uintptr_t>::node_type reused;
-        while (it != _dirty.end() && it->first <= end) {
-            start = std::min(start, it->first);
-            end = std::max(end, it->second);
-            auto next = std::next(it);
-            if (!reused) reused = _dirty.extract(it);
-            else _dirty.erase(it);
-            it = next;
-        }
-        auto& target = reused ? reused : node;
-        if (target) {
-            target.key() = start;
-            target.mapped() = end;
-            _dirty.insert(std::move(target));
-        }
-    }
-
 public:
     void NoteDirty(const void* pointer, std::size_t bytes) {
         std::lock_guard lock(_lock);
@@ -785,25 +640,6 @@ void GuestArenaMarkUsed_nid_postfix(const void* pointer, std::size_t bytes) {
 
 void GuestArenaRelease_nid_postfix(const void* pointer, std::size_t bytes) {
     Arena::Get().Release(pointer, bytes);
-}
-
-bool GuestArenaReleaseExact_nid_no_patch(const void* pointer, std::size_t bytes) noexcept {
-    return Arena::Get().ReleaseExactNoexcept(pointer, bytes);
-}
-
-void* GuestArenaPrepareRelease_nid_no_patch(const void* pointer, std::size_t bytes) {
-    return Arena::Get().PrepareRelease(pointer, bytes).release();
-}
-
-void GuestArenaCommitRelease_nid_no_patch(void* prepared) noexcept {
-    if (prepared == nullptr) return;
-    auto* state = static_cast<Arena::PreparedRelease*>(prepared);
-    Arena::Get().CommitRelease(*state);
-    delete state;
-}
-
-void GuestArenaDestroyRelease_nid_no_patch(void* prepared) noexcept {
-    delete static_cast<Arena::PreparedRelease*>(prepared);
 }
 
 void GuestArenaRange_nid_postfix(std::uintptr_t* base, std::size_t* bytes) {
@@ -1125,8 +961,8 @@ bool GuestArenaStoreOwned_nid_no_patch(std::uintptr_t destination, const void* s
 
 bool GuestArenaStoreGuarded_nid_no_patch(std::uintptr_t destination, const void* source, std::size_t bytes) {
     if (bytes == 0) return true;
-    const auto guardBytes = std::max<std::size_t>(bytes, 16);
-    return destination != 0 && source != nullptr && guardBytes <= std::numeric_limits<std::uintptr_t>::max() - destination && GuardedStore(destination, source, bytes) == 0;
+    if (destination == 0 || source == nullptr || bytes > std::numeric_limits<std::uintptr_t>::max() - destination) return false;
+    return GuardedStore(destination, source, bytes) == 0;
 }
 
 bool GuestArenaRecoverWrite_nid_no_patch(EXCEPTION_POINTERS* exception) {
@@ -1154,8 +990,8 @@ bool GuestArenaRecoverRead_nid_no_patch(EXCEPTION_POINTERS* exception) {
     if (!avx2 && !digest && at != GuardedCopyWideLoad && at != GuardedCopyByteLoad && at != GuardedCompareWideLoad && at != GuardedCompareByteLoad) return false;
     const auto address = static_cast<std::uintptr_t>(record->ExceptionInformation[1]);
     if (address < context->Rcx || address >= context->R9) return false;
-    if (resolveGuardedReadTraps && code == EXCEPTION_ACCESS_VIOLATION &&
-        (GuestArenaHandleRead_nid_postfix(address) || GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(address, false))) {
+    if (code == EXCEPTION_ACCESS_VIOLATION &&
+        (GuestArenaHandleRead_nid_postfix(address) || (resolveGuardedReadTraps && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(address, false)))) {
         return true;
     }
     context->Rip = reinterpret_cast<DWORD64>(avx2 ? GuardedReadFailedAvx2 : GuardedReadFailed);
@@ -1188,6 +1024,16 @@ bool GuestArenaHandleWrite_nid_postfix(std::uintptr_t address) {
 
 bool GuestArenaHandleRead_nid_postfix(std::uintptr_t address) {
     return WindowsMappings::Get().HandleRead(address);
+}
+
+bool GuestArenaQuerySettled_nid_no_patch(std::uintptr_t address, MEMORY_BASIC_INFORMATION* memory) {
+    if (!Arena::Get().Contains(reinterpret_cast<const void*>(address), 1)) return false;
+    *memory = WindowsMappings::Get().QuerySettled(address);
+    return true;
+}
+
+bool GuestArenaReadSettled_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes) {
+    return Arena::Get().Contains(reinterpret_cast<const void*>(source), bytes) && WindowsMappings::Get().ReadSettled(source, destination, bytes);
 }
 
 void GuestArenaPinWritable_nid_postfix(const void* pointer, std::size_t bytes) {
@@ -1331,15 +1177,10 @@ void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_
     noteAccess(pointer, bytes);
 }
 
-void GuestArenaResetChecked_nid_no_patch(void* pointer, std::size_t bytes, std::size_t* resetBytes) {
-    if (resetBytes != nullptr) *resetBytes = 0;
+void GuestArenaReset_nid_postfix(void* pointer, std::size_t bytes) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("reset", pointer, bytes);
     const TrapFence fence(pointer, bytes);
-    WindowsMappings::Get().Reset(pointer, bytes, resetBytes);
-}
-
-void GuestArenaReset_nid_postfix(void* pointer, std::size_t bytes) {
-    GuestArenaResetChecked_nid_no_patch(pointer, bytes, nullptr);
+    WindowsMappings::Get().Reset(pointer, bytes);
 }
 
 void GuestArenaMap_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection) {
@@ -1359,8 +1200,7 @@ void GuestArenaMapZero_nid_postfix(void* pointer, std::size_t bytes) {
     noteAccess(pointer, bytes);
 }
 
-void GuestArenaMapDirectChecked_nid_no_patch(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection, bool* mutated) {
-    if (mutated != nullptr) *mutated = false;
+void GuestArenaMapDirect_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("direct memory mapping", pointer, bytes);
     const TrapFence fence(pointer, bytes);
     const SectionTrapFence sectionFence(section, offset, bytes);
@@ -1368,7 +1208,7 @@ void GuestArenaMapDirectChecked_nid_no_patch(void* pointer, std::size_t bytes, v
     std::vector<std::pair<std::uintptr_t, std::size_t>> created;
     std::exception_ptr failure;
     try {
-        WindowsMappings::Get().Map(pointer, bytes, section, offset, protection, Arena::Get().WriteWatched(), true, PAGE_EXECUTE_READWRITE, SIZE_MAX, &created, mutated);
+        WindowsMappings::Get().Map(pointer, bytes, section, offset, protection, Arena::Get().WriteWatched(), true, PAGE_EXECUTE_READWRITE, SIZE_MAX, &created);
     } catch (...) {
         failure = std::current_exception();
     }
@@ -1382,10 +1222,6 @@ void GuestArenaMapDirectChecked_nid_no_patch(void* pointer, std::size_t bytes, v
     }
     if (failure != nullptr) std::rethrow_exception(failure);
     noteAccess(pointer, bytes);
-}
-
-void GuestArenaMapDirect_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection) {
-    GuestArenaMapDirectChecked_nid_no_patch(pointer, bytes, section, offset, protection, nullptr);
 }
 
 void GuestArenaMapFile_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection, std::uint32_t viewProtection, std::size_t sectionBytes) {
@@ -1403,6 +1239,18 @@ void* GuestArenaMapAlias_nid_postfix(std::uintptr_t address, std::size_t bytes) 
 void* GuestArenaMapAliasForImport_nid_no_patch(std::uintptr_t address, std::size_t bytes, bool* boundsRefused) {
     ForgetTrapsOverResidentRuns(address, bytes);
     return WindowsMappings::Get().MapAlias(address, bytes, boundsRefused);
+}
+
+bool GuestArenaAliasable_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    return WindowsMappings::Get().Aliasable(address, bytes);
+}
+
+void GuestArenaKeepTracking_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    WindowsMappings::Get().KeepTracking(address, bytes);
+}
+
+bool GuestArenaMappedOnce_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    return WindowsMappings::Get().MappedOnce(address, bytes);
 }
 
 void GuestArenaUnmapAlias_nid_postfix(void* alias) {
@@ -1442,6 +1290,10 @@ void GuestArenaComparedPages_nid_no_patch(std::uintptr_t address, std::size_t by
 
 void GuestArenaTakeUnreportedPages_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count) {
     WindowsMappings::Get().ComparedPages(address, bytes, pages, count, true);
+}
+
+void GuestArenaSetCollectEvidenceHook_nid_no_patch(CollectEvidenceHook hook) {
+    WindowsMappings::Get().SetCollectEvidenceHook(hook);
 }
 
 void GuestArenaKnownZero_nid_no_patch(std::uintptr_t address, std::size_t bytes, void (*zero)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
@@ -1802,8 +1654,8 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 }
 
 #ifdef _WIN32
-bool GuestArenaBeginPointerImport_nid_no_patch(const void* pointer, std::size_t bytes) {
-    return WindowsMappings::Get().BeginPointerImport(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+bool GuestArenaBeginPointerImport_nid_no_patch(const void* pointer, std::size_t bytes, bool fence) {
+    return WindowsMappings::Get().BeginPointerImport(reinterpret_cast<std::uintptr_t>(pointer), bytes, fence);
 }
 
 void GuestArenaEndPointerImport_nid_no_patch(const void* pointer, std::size_t bytes) {
@@ -1812,6 +1664,10 @@ void GuestArenaEndPointerImport_nid_no_patch(const void* pointer, std::size_t by
 
 bool GuestArenaHostStoresOverlap_nid_no_patch(const void* pointer, std::size_t bytes) {
     return WindowsMappings::Get().HostStoresOverlap(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+}
+
+std::uint64_t GuestArenaHostStoresEnded_nid_no_patch() {
+    return WindowsMappings::Get().HostStoresEnded();
 }
 #endif
 

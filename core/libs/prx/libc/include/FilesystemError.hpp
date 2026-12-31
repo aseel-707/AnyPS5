@@ -139,21 +139,9 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
 
 extern "C" bool ExecutePermission_nid_no_patch(const std::filesystem::path& native);
 
-inline int ResolvePathError_nid_no_patch(const char* path, std::filesystem::path& resolved, bool module = false, bool archived = false) {
+inline int ResolvePathError_nid_no_patch(const char* path, std::filesystem::path& resolved, bool module = false, bool archived = false, bool followFinal = true) {
     try {
-        resolved = archived ? ResolveArchivedPath_nid_no_patch(path, module) : module ? ResolvePathOrRelinkedModule_nid_no_patch(path) : ResolvePath_nid_no_patch(path);
-        return 0;
-    } catch (const GuestPathAmbiguityError&) {
-        return 2;
-    } catch (const std::filesystem::filesystem_error& error) {
-        if (error.code() == std::errc::illegal_byte_sequence) return 2;
-        return FilesystemError(error.code());
-    }
-}
-
-inline int ResolvePathNoFollowError_nid_no_patch(const char* path, std::filesystem::path& resolved, bool module = false, bool archived = false) {
-    try {
-        resolved = ResolvePathNoFollow_nid_no_patch(path, module, archived);
+        resolved = !followFinal ? ResolveLinkPath_nid_no_patch(path, module, archived) : archived ? ResolveArchivedPath_nid_no_patch(path, module) : module ? ResolvePathOrRelinkedModule_nid_no_patch(path) : ResolvePath_nid_no_patch(path);
         return 0;
     } catch (const GuestPathAmbiguityError&) {
         return 2;

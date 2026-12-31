@@ -2,6 +2,17 @@
 
 #include "SceTypes.hpp"
 
+struct SaveDataMountPs4 {
+    std::int32_t user_id;
+    std::int32_t pad;
+    const void* title_id;
+    const SceSaveDataDirName* dir_name;
+    const void* fingerprint;
+    std::uint64_t blocks;
+    std::uint32_t mount_mode;
+    std::uint8_t reserved[32];
+};
+
 extern "C" {
 
 int APS5_VABI sceSaveDataCommit(const SaveDataCommitParam* param);
@@ -37,6 +48,9 @@ int APS5_VABI sceSaveDataDebugRemoveSaveDataRoot();
 int APS5_VABI sceSaveDataDebugTarget();
 int APS5_VABI sceSaveDataInitialize(const void* init);
 int APS5_VABI sceSaveDataMount(const SaveDataMountPs4* mount, SaveDataMountResult* mountResult);
+int APS5_VABI sceSaveDataMountInternal(const SaveDataMountPs4* mount, SaveDataMountResult* mountResult);
+int APS5_VABI sceSaveDataMountSys(const SaveDataMountPs4* mount, SaveDataMountResult* mountResult);
+int APS5_VABI sceSaveDataUmountSys(const SaveDataMountPoint* mountPoint);
 int APS5_VABI sceSaveDataUmount(const SaveDataMountPoint* mountPoint);
 int APS5_VABI sceSaveDataSetupSaveDataMemory(std::int32_t userId, std::size_t memorySize, const SaveDataParam* param);
 int APS5_VABI sceSaveDataGetSaveDataMemory(std::int32_t userId, void* buf, std::size_t bufSize, std::int64_t offset);
