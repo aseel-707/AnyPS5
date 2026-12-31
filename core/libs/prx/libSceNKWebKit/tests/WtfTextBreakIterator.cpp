@@ -1,4 +1,4 @@
-#include "prx/libSceIcu/BreakIterator.hpp"
+#include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfTextBreakIteratorExports.hpp"
 #include "tests/GuardedBuffer.hpp"
@@ -34,13 +34,13 @@ StringView View(std::u16string_view text) {
     return {text.data(), static_cast<unsigned>(text.size()), false};
 }
 
-std::vector<int> Boundaries(void* iterator) {
+std::vector<int> Boundaries(UBreakIterator* iterator) {
     std::vector<int> boundaries;
     for (int offset = ubrk_first(iterator); offset != Done; offset = ubrk_next(iterator)) boundaries.push_back(offset);
     return boundaries;
 }
 
-std::vector<int> BackwardBoundaries(void* iterator) {
+std::vector<int> BackwardBoundaries(UBreakIterator* iterator) {
     std::vector<int> boundaries;
     for (int offset = ubrk_last(iterator); offset != Done; offset = ubrk_previous(iterator)) boundaries.insert(boundaries.begin(), offset);
     return boundaries;
