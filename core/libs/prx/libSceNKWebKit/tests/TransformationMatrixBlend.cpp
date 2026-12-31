@@ -28,7 +28,7 @@ static bool Near(const TransformationMatrix& matrix, const TransformationMatrix&
 
 static TransformationMatrix Rotation(double x, double y, double z, double angle) {
     TransformationMatrix matrix;
-    Require(&_ZN7WebCore20TransformationMatrix8rotate3dEdddd(&matrix, x, y, z, angle) == &matrix);
+    Require(_ZN7WebCore20TransformationMatrix8rotate3dEdddd(&matrix, x, y, z, angle) == &matrix);
     return matrix;
 }
 
@@ -41,7 +41,7 @@ static void TestRotateAndScale() {
     Require(Near(Rotation(1e-200, 0, 0, 90), {}));
 
     TransformationMatrix matrix = Rotation(1, 1, 1, 120);
-    Require(&_ZN7WebCore20TransformationMatrix7scale3dEddd(&matrix, 2, 3, 4) == &matrix);
+    Require(_ZN7WebCore20TransformationMatrix7scale3dEddd(&matrix, 2, 3, 4) == &matrix);
     Require(Near(matrix, {{{0, 2, 0, 0}, {0, 0, 3, 0}, {4, 0, 0, 0}, {0, 0, 0, 1}}}));
 }
 
