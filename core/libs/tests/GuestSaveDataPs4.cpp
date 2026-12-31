@@ -316,6 +316,26 @@ void TestMountPs4() {
     Check(sceSaveDataUmount(&result.mount_point) == 0, "umount mounted point succeeds");
     Check(sceSaveDataUmount(&result.mount_point) == SaveDataErrorNotMounted, "umount unmounted point is NOT_MOUNTED");
 
+    SceSaveDataTitleId title{};
+    std::strcpy(title.data, "CUSA00002");
+    mount.title_id = &title;
+    std::memset(&result, 0x5a, sizeof(result));
+    SaveDataMountResult untouched{};
+    std::memcpy(&untouched, &result, sizeof(result));
+    errno = EBUSY;
+    Check(sceSaveDataMount(&mount, &result) == SaveDataErrorNotFound, "foreign title cannot mount the running title's save");
+    Check(errno == EBUSY, "foreign title changed errno");
+    Check(std::memcmp(&result, &untouched, sizeof(result)) == 0, "foreign title changed the mount result");
+    mount.title_id = reinterpret_cast<const void*>(0x10);
+    errno = EBUSY;
+    Check(sceSaveDataMount(&mount, &result) == SaveDataErrorParameter, "unreadable title id is PARAMETER");
+    Check(errno == EBUSY, "unreadable title id changed errno");
+    Check(std::memcmp(&result, &untouched, sizeof(result)) == 0, "unreadable title id changed the mount result");
+    std::strcpy(title.data, "CUSA00001");
+    mount.title_id = &title;
+    Check(sceSaveDataMount(&mount, &result) == 0, "explicit running title mounts its existing save");
+    Check(sceSaveDataUmount(&result.mount_point) == 0, "umount explicit running title");
+
     for (const char* invalid : {"", ".", "..", "a/b", "a\\b", "c:d"}) {
         SceSaveDataDirName badDir{};
         std::strcpy(badDir.data, invalid);
@@ -363,6 +383,8 @@ void TestMountPs4() {
 int main() {
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-savedata-ps4-" + std::to_string(std::random_device{}()));
     std::filesystem::create_directories(root / "_sd" / "kept");
+    std::filesystem::create_directories(root / "app0" / "sce_sys");
+    std::ofstream(root / "app0" / "sce_sys" / "param.json") << R"({"titleId":"CUSA00001","localizedParameters":{"en-US":{"titleName":"Mount test"}}})";
     const auto previous = std::filesystem::current_path();
     std::filesystem::current_path(root);
 

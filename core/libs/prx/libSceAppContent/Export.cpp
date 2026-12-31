@@ -161,6 +161,21 @@ std::vector<AddonEntry>& AddonEntries() {
     return entries;
 }
 
+static bool IsDownloadLink(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const auto error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return false;
+        throw std::filesystem::filesystem_error("cannot inspect download path", path,
+                                                 std::error_code(static_cast<int>(error), std::system_category()));
+    }
+    return (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    return std::filesystem::is_symlink(std::filesystem::symlink_status(path));
+#endif
+}
+
 static void ClearDirectory(const std::filesystem::path& directory) {
     for (const auto& entry : std::filesystem::directory_iterator(directory)) RemoveTree(entry.path());
     RecordWrittenPath_nid_no_patch(directory);
@@ -185,6 +200,7 @@ static std::uint64_t UsedKb(const std::filesystem::path& root) {
         for (std::filesystem::directory_iterator entry(directory, error), end; !error && entry != end; entry.increment(error)) {
             std::error_code entryError;
             const auto status = entry->symlink_status(entryError);
+            if (!entryError && std::filesystem::is_symlink(status)) continue;
             if (std::filesystem::is_directory(status)) {
                 pending.push_back(entry->path());
                 continue;
@@ -347,9 +363,17 @@ int APS5_VABI sceAppContentAppParamGetInt(uint32_t param_id, int32_t* value) {
     case APPPARAM_ID_SKU_FLAG:
         result = SKU_FLAG_FULL;
         break;
-    case 1: case 2: case 3: case 4:
-        result = GetAppUserDefinedParam_nid_postfix(param_id - 1);
+    case 1: case 2: case 3: case 4: {
+        const int savedErrno = errno;
+        try {
+            result = GetAppUserDefinedParam_nid_postfix(param_id - 1);
+        } catch (const AppMetadataNotFound&) {
+            errno = savedErrno;
+            return SCE_APP_CONTENT_ERROR_NOT_FOUND;
+        }
+        errno = savedErrno;
         break;
+    }
     default:
         return SCE_APP_CONTENT_ERROR_PARAMETER;
     }
@@ -364,6 +388,7 @@ int APS5_VABI sceAppContentDownloadDataFormat(const AppContentMountPoint* mount_
     if (!mount) return SCE_APP_CONTENT_ERROR_PARAMETER;
     if (!IsDownloadMountPoint(*mount)) return SCE_APP_CONTENT_ERROR_NOT_MOUNTED;
     const auto directory = ResolvePath_nid_no_patch(mount->data);
+    if (IsDownloadLink(directory)) return SCE_APP_CONTENT_ERROR_NOT_MOUNTED;
     if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
     ClearDirectory(directory);
     return 0;
@@ -391,10 +416,14 @@ int APS5_VABI sceAppContentDownloadDataGetAvailableSpaceKb(const AppContentMount
         errno = savedErrno;
         return copied;
     };
+    const auto directory = ResolvePath_nid_no_patch(mount->data);
+    if (IsDownloadLink(directory)) {
+        errno = savedErrno;
+        return SCE_APP_CONTENT_ERROR_NOT_MOUNTED;
+    }
     if (quotaKb == 0) {
         return writeOut(0) ? 0 : SCE_APP_CONTENT_ERROR_PARAMETER;
     }
-    const auto directory = ResolvePath_nid_no_patch(mount->data);
     if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
     const std::uint64_t usedKb = UsedKb(directory);
     const std::uint64_t hostKb = std::filesystem::space(directory).available / 1024u;
