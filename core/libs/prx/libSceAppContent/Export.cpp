@@ -387,7 +387,7 @@ int APS5_VABI sceAppContentDownloadDataFormat(const AppContentMountPoint* mount_
     const auto mount = CopyMountPoint(mount_point);
     if (!mount) return SCE_APP_CONTENT_ERROR_PARAMETER;
     if (!IsDownloadMountPoint(*mount)) return SCE_APP_CONTENT_ERROR_NOT_MOUNTED;
-    const auto directory = ResolvePathNoFollow_nid_no_patch(mount->data);
+    const auto directory = ResolvePath_nid_no_patch(mount->data);
     if (IsDownloadLink(directory)) return SCE_APP_CONTENT_ERROR_NOT_MOUNTED;
     if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
     ClearDirectory(directory);
@@ -416,7 +416,7 @@ int APS5_VABI sceAppContentDownloadDataGetAvailableSpaceKb(const AppContentMount
         errno = savedErrno;
         return copied;
     };
-    const auto directory = ResolvePathNoFollow_nid_no_patch(mount->data);
+    const auto directory = ResolvePath_nid_no_patch(mount->data);
     if (IsDownloadLink(directory)) {
         errno = savedErrno;
         return SCE_APP_CONTENT_ERROR_NOT_MOUNTED;
