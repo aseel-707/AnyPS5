@@ -61,87 +61,25 @@
 
 using namespace WebRtcSdpStorage;
 
-extern "C" {
+namespace {
 
-void APS5_VABI _ZN6webrtc14SdpVideoFormatC1ERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEERKNS1_3mapIS7_S7_NS1_4lessIS7_EENS5_INS1_4pairIS8_S7_EEEEEERKN4absl13InlinedVectorINS_15ScalabilityModeELm34ENS5_ISL_EEEE_nid_postfix(WebRtcSdpVideoFormat* format, const WebRtcGuestString* name, const WebRtcStringMap* parameters, const WebRtcScalabilityModeVector* scalabilityModes) {
-    constexpr const char* message = "SdpVideoFormat constructor requires valid objects";
-    RequireWritable(format, sizeof(*format), message);
-    WebRtcGuestString nameSnapshot{};
-    CopyInChecked(&nameSnapshot, name, sizeof(nameSnapshot), message);
-    WebRtcStringMap paramsSnapshot{};
-    CopyInChecked(&paramsSnapshot, parameters, sizeof(paramsSnapshot), message);
-    WebRtcScalabilityModeVector modesSnapshot{};
-    CopyInChecked(&modesSnapshot, scalabilityModes, sizeof(modesSnapshot), message);
-
-    ValidateString(nameSnapshot, message);
-    ValidateModes(modesSnapshot, message);
+void Construct(WebRtcSdpVideoFormat* format, const WebRtcGuestString& name, const WebRtcStringMap& parameters,
+               const WebRtcStringMapNode* parametersEnd, const WebRtcScalabilityModeVector& scalabilityModes, const char* message) {
+    ValidateString(name, message);
+    ValidateModes(scalabilityModes, message);
 
     StringGuard nameGuard;
-    CopyString(nameSnapshot, nameGuard.value, message);
-    nameGuard.active = true;
-
-    const auto* const sourceEnd = reinterpret_cast<const WebRtcStringMapNode*>(reinterpret_cast<std::uintptr_t>(parameters) + offsetof(WebRtcStringMap, root));
-    WebRtcStringMap clonedMap{};
-    NodeGuard mapGuard{CloneMap(paramsSnapshot, sourceEnd, clonedMap, message)};
-
-    struct ModesGuard {
-        WebRtcScalabilityModeVector modes{};
-        bool active = false;
-
-        ~ModesGuard() {
-            if (active && ModesAllocated(modes))
-                GuestStringStorage::Deallocate(modes.allocated.data, modes.allocated.capacity);
-        }
-    };
-    ModesGuard modesGuard;
-    const bool hasModes = ModeCount(modesSnapshot) != 0;
-    if (hasModes) {
-        CopyModes(modesSnapshot, modesGuard.modes);
-        modesGuard.active = true;
-    }
-
-    auto* const destEnd = reinterpret_cast<WebRtcStringMapNode*>(reinterpret_cast<std::uintptr_t>(format) + offsetof(WebRtcSdpVideoFormat, parameters) + offsetof(WebRtcStringMap, root));
-    if (clonedMap.size == 0)
-        clonedMap.beginNode = destEnd;
-    else
-        clonedMap.root->links.parent = destEnd;
-
-    WebRtcSdpVideoFormat host{};
-    host.name = nameGuard.value;
-    host.parameters = clonedMap;
-    if (hasModes)
-        host.scalabilityModes = modesGuard.modes;
-    else
-        host.scalabilityModes.sizeAndIsAllocated = 0;
-
-    ErrnoGuard guard;
-    if (!GuestCopyOut_nid_no_patch(format, &host, sizeof(host)))
-        throw std::invalid_argument(message);
-    nameGuard.active = false;
-    mapGuard.active = false;
-    modesGuard.active = false;
-}
-
-void APS5_VABI _ZN6webrtc14SdpVideoFormatC1ERKS0__nid_postfix(WebRtcSdpVideoFormat* format, const WebRtcSdpVideoFormat* other) {
-    constexpr const char* message = "SdpVideoFormat copy constructor requires valid objects";
-    RequireWritable(format, sizeof(*format), message);
-    WebRtcSdpVideoFormat snapshot{};
-    CopyInChecked(&snapshot, other, sizeof(snapshot), message);
-    ValidateString(snapshot.name, message);
-    ValidateModes(snapshot.scalabilityModes, message);
-
-    StringGuard nameGuard;
-    CopyString(snapshot.name, nameGuard.value, message);
+    CopyString(name, nameGuard.value, message);
     nameGuard.active = true;
 
     WebRtcStringMap clonedMap{};
-    CloneMap(snapshot.parameters, EndNode(other->parameters), clonedMap, message);
+    CloneMap(parameters, parametersEnd, clonedMap, message);
 
-    const bool hasModes = ModeCount(snapshot.scalabilityModes) != 0;
+    const bool hasModes = ModeCount(scalabilityModes) != 0;
     WebRtcScalabilityModeVector modes{};
     if (hasModes) {
         try {
-            CopyModes(snapshot.scalabilityModes, modes);
+            CopyModes(scalabilityModes, modes);
         } catch (...) {
             std::vector<WebRtcStringMapNode*> nodes;
             ValidateMapNodes(clonedMap, message, nodes);
@@ -161,6 +99,31 @@ void APS5_VABI _ZN6webrtc14SdpVideoFormatC1ERKS0__nid_postfix(WebRtcSdpVideoForm
         format->scalabilityModes = modes;
     else
         format->scalabilityModes.sizeAndIsAllocated = 0;
+}
+
+}
+
+extern "C" {
+
+void APS5_VABI _ZN6webrtc14SdpVideoFormatC1ERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEERKNS1_3mapIS7_S7_NS1_4lessIS7_EENS5_INS1_4pairIS8_S7_EEEEEERKN4absl13InlinedVectorINS_15ScalabilityModeELm34ENS5_ISL_EEEE_nid_postfix(
+    WebRtcSdpVideoFormat* format, const WebRtcGuestString* name, const WebRtcStringMap* parameters, const WebRtcScalabilityModeVector* scalabilityModes) {
+    constexpr const char* message = "SdpVideoFormat constructor requires valid objects";
+    RequireWritable(format, sizeof(*format), message);
+    WebRtcGuestString nameSnapshot{};
+    CopyInChecked(&nameSnapshot, name, sizeof(nameSnapshot), message);
+    WebRtcStringMap parametersSnapshot{};
+    CopyInChecked(&parametersSnapshot, parameters, sizeof(parametersSnapshot), message);
+    WebRtcScalabilityModeVector modesSnapshot{};
+    CopyInChecked(&modesSnapshot, scalabilityModes, sizeof(modesSnapshot), message);
+    Construct(format, nameSnapshot, parametersSnapshot, EndNode(*parameters), modesSnapshot, message);
+}
+
+void APS5_VABI _ZN6webrtc14SdpVideoFormatC1ERKS0__nid_postfix(WebRtcSdpVideoFormat* format, const WebRtcSdpVideoFormat* other) {
+    constexpr const char* message = "SdpVideoFormat copy constructor requires valid objects";
+    RequireWritable(format, sizeof(*format), message);
+    WebRtcSdpVideoFormat snapshot{};
+    CopyInChecked(&snapshot, other, sizeof(snapshot), message);
+    Construct(format, snapshot.name, snapshot.parameters, EndNode(other->parameters), snapshot.scalabilityModes, message);
 }
 
 void APS5_VABI _ZN6webrtc14SdpVideoFormatC1EOS0__nid_postfix(WebRtcSdpVideoFormat* format, WebRtcSdpVideoFormat* other) {

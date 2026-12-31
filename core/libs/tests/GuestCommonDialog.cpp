@@ -3,7 +3,6 @@
 #include "prx/libSceCommonDialog/CommonDialog.hpp"
 #include "prx/libSceCommonDialog/include/DialogUse.hpp"
 #include "prx/libSceCommonDialog/include/Exports.hpp"
-#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <array>
 #include <cerrno>
@@ -12,7 +11,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
-#include <string_view>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -50,18 +48,6 @@ bool ThrowsRuntimeError(Fn&& fn) {
         return false;
     } catch (const std::runtime_error&) {
         return true;
-    }
-}
-
-template <typename Fn>
-bool ThrowsGuestFault(Fn&& fn) {
-    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
-    try {
-        fn();
-        return false;
-    } catch (const std::runtime_error& error) {
-        return std::string_view(error.what()).find(" called with an input the console module faults on") != std::string_view::npos &&
-            NotImplementedCalls_nid_no_patch() == before;
     }
 }
 
@@ -196,10 +182,17 @@ int main() {
     std::memcpy(straddling + offsetof(CommonDialogBaseParam, magic), &wrongMagic, sizeof(wrongMagic));
     errno = 71;
     Require(libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch(straddling) == COMMON_DIALOG_ERROR_INVALID_ARGUMENT && errno == 71);
+    const std::uint32_t goodMagic = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(straddling)) - 1060003575u;
+    std::memcpy(straddling + offsetof(CommonDialogBaseParam, magic), &goodMagic, sizeof(goodMagic));
     errno = 71;
-    Require(ThrowsInvalidArgument([] { libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch(nullptr); }) && errno == 71);
+    Require(Faults("libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch", [&] { libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch(straddling); }));
+    Require(errno == 71);
     errno = 71;
-    Require(ThrowsInvalidArgument([] { libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch(reinterpret_cast<const void*>(std::uintptr_t{0x10})); }) && errno == 71);
+    Require(Faults("libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch", [] { libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch(nullptr); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch", [] { libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch(reinterpret_cast<const void*>(std::uintptr_t{0x10})); }));
+    Require(errno == 71);
 
     Require(libSceCommonDialogUnknown_D_minus_V35OhFeIM_nid_no_patch() == 0);
     Require(libSceCommonDialogUnknown_p9TTq4bLdFU_nid_no_patch() == 0);
@@ -298,10 +291,6 @@ int main() {
     Require(Faults("_ZN3sce16CommonDialogUtil6ClientD2Ev", [] { _ZN3sce16CommonDialogUtil6ClientD2Ev(reinterpret_cast<void*>(std::uintptr_t{0x10})); }));
     Require(errno == 71);
     errno = 71;
-    Require(ThrowsGuestFault([&] { _ZN3sce16CommonDialogUtil6ClientD0Ev(client.data()); }) && errno == 71);
-    errno = 71;
-    Require(ThrowsGuestFault([] { _ZN3sce16CommonDialogUtil6ClientD0Ev(nullptr); }) && errno == 71);
-    errno = 71;
     Require(Faults("_ZN3sce16CommonDialogUtil6ClientD0Ev", [&] { _ZN3sce16CommonDialogUtil6ClientD0Ev(client.data()); }));
     Require(errno == 71);
     errno = 71;
@@ -311,8 +300,6 @@ int main() {
     Require(Faults("_ZN3sce16CommonDialogUtil6ClientD0Ev", [&] { _ZN3sce16CommonDialogUtil6ClientD0Ev(reinterpret_cast<void*>(std::uintptr_t{0x10})); }));
     Require(errno == 71);
     client[1] = 1;
-    errno = 71;
-    Require(ThrowsGuestFault([&] { _ZN3sce16CommonDialogUtil6ClientD0Ev(client.data()); }) && errno == 71);
     Require(ThrowsRuntimeError([&] { _ZN3sce16CommonDialogUtil6ClientD1Ev(client.data()); }));
     Require(ThrowsRuntimeError([&] { _ZN3sce16CommonDialogUtil6ClientD2Ev(client.data()); }));
     client[1] = 0;

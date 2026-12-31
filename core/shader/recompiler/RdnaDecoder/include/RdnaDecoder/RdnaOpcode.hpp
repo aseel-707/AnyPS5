@@ -1013,20 +1013,20 @@ enum class RdnaOpcode : std::uint16_t {
     DsMaxSrc2F32,
     DsAddSrc2F32,
     DsAddSrc2U64,
-    DsSubSrc2U64,
-    DsRsubSrc2U64,
-    DsIncSrc2U64,
-    DsDecSrc2U64,
-    DsMinSrc2I64,
-    DsMaxSrc2I64,
-    DsMinSrc2U64,
-    DsMaxSrc2U64,
     DsAndSrc2B64,
-    DsOrSrc2B64,
-    DsXorSrc2B64,
-    DsWriteSrc2B64,
-    DsMinSrc2F64,
+    DsDecSrc2U64,
+    DsIncSrc2U64,
     DsMaxSrc2F64,
+    DsMaxSrc2I64,
+    DsMaxSrc2U64,
+    DsMinSrc2F64,
+    DsMinSrc2I64,
+    DsMinSrc2U64,
+    DsOrSrc2B64,
+    DsRsubSrc2U64,
+    DsSubSrc2U64,
+    DsWriteSrc2B64,
+    DsXorSrc2B64,
     DsNop,
     DsReadU8D16,
     DsReadU8D16Hi,
@@ -1166,6 +1166,12 @@ enum class RdnaOpcode : std::uint16_t {
     DsGwsBarrier,
     DsOrderedCount,
     VRsqClampF32,
+    VMinLegacyF32,
+    VMaxLegacyF32,
+    VRcpClampF32,
+    VRcpLegacyF32,
+    VRsqLegacyF32,
+    VLogClampF32,
     Count
 };
 
@@ -1174,6 +1180,11 @@ enum class RdnaOpcode : std::uint16_t {
 [[nodiscard]] bool IsVectorAluOpcode(RdnaOpcode opcode);
 [[nodiscard]] bool IsBranchOpcode(RdnaOpcode opcode);
 [[nodiscard]] bool IsScalarMemoryOpcode(RdnaOpcode opcode);
+[[nodiscard]] bool IsScalarMemoryStoreOpcode(RdnaOpcode opcode);
+[[nodiscard]] bool IsScalarMemoryAtomicOpcode(RdnaOpcode opcode);
+[[nodiscard]] bool IsScalarBufferMemoryOpcode(RdnaOpcode opcode);
+[[nodiscard]] std::uint32_t ScalarMemoryAtomicReturnDwords(RdnaOpcode opcode);
+[[nodiscard]] std::uint32_t ScalarMemoryDataDwords(RdnaOpcode opcode);
 [[nodiscard]] bool IsBufferMemoryOpcode(RdnaOpcode opcode);
 [[nodiscard]] bool IsImageOpcode(RdnaOpcode opcode);
 [[nodiscard]] bool IsExportOpcode(RdnaOpcode opcode);

@@ -662,53 +662,6 @@ struct AudioOutSystemState {
 };
 static_assert(sizeof(AudioOutSystemState) == 32);
 
-struct AudioOutHandleStatusInfo {
-    std::int32_t handle;
-    std::int32_t type;
-    std::uint32_t channels;
-    std::uint32_t samplingFreq;
-    std::uint32_t samplesNum;
-    std::int32_t volume;
-    std::uint32_t active;
-    std::uint32_t reserved;
-};
-
-struct AudioOutExSystemInfo {
-    std::uint32_t supportedModesMask;
-    std::uint32_t activeMode;
-    std::uint32_t reserved[6];
-};
-
-struct AudioOutExOutputInfo {
-    std::uint32_t activeMode;
-    std::uint32_t activeTarget;
-    std::uint32_t reserved[6];
-};
-
-struct AudioOutSysHdmiMonitorInfo {
-    std::uint32_t supportedModesMask;
-    std::uint32_t reserved[7];
-};
-
-struct AudioOutSysSystemInfo {
-    std::uint32_t supportedModesMask;
-    std::uint32_t activeMode;
-    std::uint32_t reserved[6];
-};
-
-struct AudioOutSysOutputInfo {
-    std::uint32_t activeMode;
-    std::uint32_t activeTarget;
-    std::uint32_t reserved[6];
-};
-
-struct AudioOut2DebugMemoryInfo {
-    std::uint32_t liveContexts;
-    std::uint32_t livePorts;
-    std::size_t totalContextMemoryBytes;
-    std::uint64_t reserved[2];
-};
-
 struct Audio3dOpenParameters {
     std::uint64_t size_this;
     std::uint32_t granularity;
@@ -1778,17 +1731,6 @@ struct SaveDataMount2 {
     int pad2;
 };
 
-struct SaveDataMountPs4 {
-    std::int32_t user_id;
-    std::int32_t pad;
-    const void* title_id;
-    const SceSaveDataDirName* dir_name;
-    const void* fingerprint;
-    std::uint64_t blocks;
-    std::uint32_t mount_mode;
-    std::uint8_t reserved[32];
-};
-
 struct SaveDataDirNameSearchCond {
     std::int32_t user_id;
     std::int32_t pad;
@@ -1846,6 +1788,13 @@ struct SaveDataMemorySet2 {
     std::uint32_t data_num;
     std::uint32_t slot_id;
     std::uint8_t reserved[24];
+};
+
+struct SaveDataMemorySync {
+    std::int32_t user_id;
+    std::uint32_t slot_id;
+    std::uint32_t option;
+    std::uint8_t reserved[28];
 };
 
 struct SaveDataTransferringMount {

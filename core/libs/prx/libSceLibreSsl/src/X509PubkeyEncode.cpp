@@ -1,5 +1,4 @@
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
-#include "prx/libSceLibreSsl/include/X509Internal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -169,7 +168,10 @@ void AppendType(std::vector<unsigned char>& out, const LibreSslAsn1TypeValue* gu
 
 }
 
-std::vector<unsigned char> LibreSslEncodePubkey_nid_no_patch(const LibreSslX509Pubkey* guestKey) {
+extern "C" {
+
+int APS5_VABI i2d_X509_PUBKEY_nid_postfix(const LibreSslX509Pubkey* guestKey, unsigned char** output) {
+    if (!guestKey) return 0;
     const LibreSslX509Pubkey key = CopyIn(guestKey, "i2d_X509_PUBKEY");
     if (!key.algor) throw std::invalid_argument("i2d_X509_PUBKEY: null algorithm");
     if (!key.publicKey) throw std::invalid_argument("i2d_X509_PUBKEY: null public key");
@@ -185,5 +187,30 @@ std::vector<unsigned char> LibreSslEncodePubkey_nid_no_patch(const LibreSslX509P
     std::vector<unsigned char> encoded{0x30};
     AppendLength(encoded, spki.size());
     encoded.insert(encoded.end(), spki.begin(), spki.end());
-    return encoded;
+    const int length = static_cast<int>(encoded.size());
+    if (!output) return length;
+    unsigned char* target = nullptr;
+    const int savedErrno = errno;
+    const bool readable = GuestCopyIn_nid_no_patch(&target, output, sizeof(target));
+    errno = savedErrno;
+    if (!readable) throw std::invalid_argument("i2d_X509_PUBKEY: unreadable output pointer");
+    unsigned char* next = nullptr;
+    unsigned char* allocated = nullptr;
+    if (target) {
+        if (!GuestCopyOut_nid_no_patch(target, encoded.data(), encoded.size()))
+            throw std::invalid_argument("i2d_X509_PUBKEY: unwritable output buffer");
+        next = target + encoded.size();
+    } else {
+        allocated = static_cast<unsigned char*>(malloc_nid_postfix(encoded.size()));
+        if (!allocated) return -1;
+        std::memcpy(allocated, encoded.data(), encoded.size());
+        next = allocated;
+    }
+    if (!GuestCopyOut_nid_no_patch(output, &next, sizeof(next))) {
+        if (allocated) free_nid_postfix(allocated);
+        throw std::invalid_argument("i2d_X509_PUBKEY: unwritable output pointer");
+    }
+    return length;
+}
+
 }

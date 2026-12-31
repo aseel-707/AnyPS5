@@ -131,7 +131,6 @@ static_assert(std::is_standard_layout_v<FileStreamHostProbeLayout>);
 static_assert(offsetof(FileStreamHostProbeLayout, handle) == 256);
 
 static constexpr const char* FOPEN_EXT_VERT = ".vert";
-static constexpr const char* FOPEN_MSG_NULL_ARG = "null argument";
 static constexpr const char* FOPEN_MSG_NOT_FOUND = "file not found";
 static constexpr const char* FOPEN_MSG_OPEN_FAILED = "open failed";
 
@@ -147,14 +146,11 @@ struct FileStreamGate {
 
 extern "C" std::recursive_mutex& FileStreamRegistryMutex_nid_no_patch();
 extern "C" FileStream*& FileStreamRegistryHead_nid_no_patch();
-void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<FileStreamGate> preallocatedGate = {},
-    std::uint64_t* identityOut = nullptr);
+extern "C" bool FileStreamIsClosed_nid_no_patch(FileStream* stream);
+void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<FileStreamGate> preallocatedGate = {});
 void UnlinkFileStream_nid_no_patch(FileStream* stream);
-std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream* stream, bool allowRetiredStatic = false,
-    std::optional<std::uint64_t> expectedIdentity = std::nullopt);
-extern "C" void PinFileStreamIfValidInto_nid_no_patch(FileStream* stream, bool allowRetiredStatic,
-    bool hasExpectedIdentity, std::uint64_t expectedIdentity, std::shared_ptr<std::recursive_mutex>* gateOut);
-extern "C" void UnpinFileStream_nid_no_patch(FileStream* stream);
+std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream* stream, bool allowRetiredStatic = false);
+void UnpinFileStream_nid_no_patch(FileStream* stream);
 void RetireFileStream_nid_no_patch(FileStream* stream);
 std::optional<std::uint64_t> ReserveFileStreamReopen_nid_no_patch(FileStream* stream);
 void PublishFileStreamReopen_nid_no_patch(FileStream* stream, std::uint64_t reservation);
@@ -185,9 +181,6 @@ class FileStream {
     bool guestError = false;
     bool randomDevice = false;
     bool directory = false;
-#ifdef _WIN32
-    bool directoryDescriptor = false;
-#endif
     bool archivedDirectory = false;
     std::atomic<int> _orientation{0};
     char16_t lowSurrogate = 0;
@@ -199,9 +192,9 @@ class FileStream {
     bool _registered_nid_no_patch = false;
     bool _retired_nid_no_patch = false;
 
-    friend void RegisterFileStream_nid_no_patch(FileStream*, std::shared_ptr<FileStreamGate>, std::uint64_t*);
+    friend void RegisterFileStream_nid_no_patch(FileStream*, std::shared_ptr<FileStreamGate>);
     friend void UnlinkFileStream_nid_no_patch(FileStream*);
-    friend std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream*, bool, std::optional<std::uint64_t>);
+    friend std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream*, bool);
     friend void UnpinFileStream_nid_no_patch(FileStream*);
     friend void RetireFileStream_nid_no_patch(FileStream*);
     friend std::optional<std::uint64_t> ReserveFileStreamReopen_nid_no_patch(FileStream*);
@@ -340,8 +333,8 @@ public:
         if (_registered_nid_no_patch) UnlinkFileStream_nid_no_patch(this);
     }
 
-    void Register_nid_no_patch(std::shared_ptr<FileStreamGate> preallocatedGate = {}, std::uint64_t* identityOut = nullptr) {
-        RegisterFileStream_nid_no_patch(this, std::move(preallocatedGate), identityOut);
+    void Register_nid_no_patch(std::shared_ptr<FileStreamGate> preallocatedGate = {}) {
+        RegisterFileStream_nid_no_patch(this, std::move(preallocatedGate));
     }
 
     static std::recursive_mutex& RegistryMutex_nid_no_patch() { return FileStreamRegistryMutex_nid_no_patch(); }
@@ -408,10 +401,6 @@ public:
         StoreHandleAtomic_nid_no_patch(nullptr);
         _guest.flags = 0;
         _guest.descriptor = -1;
-        directory = false;
-#ifdef _WIN32
-        directoryDescriptor = false;
-#endif
         lowSurrogate = 0;
         pushedBack = 0;
         seekableCache = -1;
@@ -448,13 +437,6 @@ public:
         directory = true;
     }
 
-#ifdef _WIN32
-    void MarkDirectoryDescriptor() {
-        directory = true;
-        directoryDescriptor = true;
-    }
-#endif
-
     void MarkArchivedDirectory() {
         directory = true;
         archivedDirectory = true;
@@ -475,9 +457,6 @@ public:
         lowSurrogate = 0;
         pushedBack = 0;
         directory = false;
-#ifdef _WIN32
-        directoryDescriptor = false;
-#endif
         archivedDirectory = false;
         seekableCache = -1;
         if (!handle) {
@@ -558,8 +537,7 @@ public:
         std::wstring wideMode;
         for (const char character : std::string_view(mode)) wideMode.push_back(static_cast<unsigned char>(character));
         const int replaced = previous ? _fileno(previous) : -1;
-        directory = false;
-        if (std::exchange(directoryDescriptor, false)) ForgetDirectoryStream_nid_no_patch(replaced);
+        if (std::exchange(directory, false)) ForgetDirectoryStream_nid_no_patch(replaced);
         auto* const standard = HostStandardHandle_nid_no_patch(replaced);
         GuestFileLockForget_nid_no_patch(replaced);
         const int error = errno;
@@ -720,6 +698,22 @@ public:
         return SwitchToReadingUnlocked();
     }
 
+    bool ReadyToReadUnlocked() {
+        if (!SwitchToReadingUnlocked()) return false;
+#ifdef _WIN32
+        const bool ended = std::feof(GetHandle()) != 0;
+#else
+        const bool ended = feof_unlocked(GetHandle()) != 0;
+#endif
+        if (ended) RefreshUnlockedStatus();
+        return !ended;
+    }
+
+    bool ReadyToRead() {
+        const NativeStreamLock lock(GetHandle());
+        return ReadyToReadUnlocked();
+    }
+
     bool OpenForReading() {
 #ifdef _WIN32
         constexpr long UcrtReading = 0x0001;
@@ -751,7 +745,7 @@ public:
     }
 
     bool SwitchToReadingUnlocked() {
-        if ((directory && pushedBack == 0) || archivedDirectory) {
+        if (archivedDirectory) {
             guestError = true;
             SyncUnlockedStatus();
             errno = EISDIR;
@@ -866,6 +860,18 @@ public:
         state->pointer = state->base;
         state->count = 0;
     }
+
+    bool HasUnreadInput() const {
+        constexpr long UcrtWriting = 0x0002;
+        auto* state = reinterpret_cast<UcrtStreamState*>(GetHandle());
+        return (std::atomic_ref<long>(state->flags).load() & UcrtWriting) == 0 && state->count > 0;
+    }
+
+    void ClearEndOfFile() {
+        constexpr long UcrtEndOfFile = 0x0008;
+        std::atomic_ref<long>(reinterpret_cast<UcrtStreamState*>(GetHandle())->flags).fetch_and(~UcrtEndOfFile);
+        SyncStatus();
+    }
 #endif
 
     void KeepDirectoryReadError(bool failed) {
@@ -917,7 +923,7 @@ public:
 #ifdef _WIN32
         const int descriptor = ::_fileno(native);
         GuestFileLockForget_nid_no_patch(descriptor);
-        if (std::exchange(directoryDescriptor, false)) ForgetDirectoryStream_nid_no_patch(descriptor);
+        if (std::exchange(directory, false)) ForgetDirectoryStream_nid_no_patch(descriptor);
         const ClosingDescriptor closing(native, descriptor);
 #else
         const ClosingDescriptor closing(native, ::fileno(native));
@@ -931,7 +937,6 @@ public:
         StoreHandleAtomic_nid_no_patch(nullptr);
         _guest.flags = 0;
         _guest.descriptor = -1;
-        directory = false;
         _orientation.store(0, std::memory_order_relaxed);
         lowSurrogate = 0;
         pushedBack = 0;
@@ -984,11 +989,8 @@ public:
     bool Valid() const { return _stream != nullptr && _gate != nullptr; }
 };
 
-inline FileStreamLease_nid_no_patch AcquireFileStreamLease_nid_no_patch(FileStream* stream, bool allowRetiredStatic = false,
-    std::optional<std::uint64_t> expectedIdentity = std::nullopt) {
-    std::shared_ptr<std::recursive_mutex> gate;
-    PinFileStreamIfValidInto_nid_no_patch(stream, allowRetiredStatic, expectedIdentity.has_value(),
-        expectedIdentity.value_or(0), &gate);
+inline FileStreamLease_nid_no_patch AcquireFileStreamLease_nid_no_patch(FileStream* stream, bool allowRetiredStatic = false) {
+    auto gate = PinFileStreamIfValid_nid_no_patch(stream, allowRetiredStatic);
     FileStream* const pinned = gate ? stream : nullptr;
     return FileStreamLease_nid_no_patch(pinned, std::move(gate));
 }
@@ -997,9 +999,8 @@ class FileStreamOperation_nid_no_patch {
     FileStreamLease_nid_no_patch _lease;
     std::unique_lock<std::recursive_mutex> _lock;
 public:
-    explicit FileStreamOperation_nid_no_patch(FileStream* stream, bool allowRetiredStatic = true,
-        std::optional<std::uint64_t> expectedIdentity = std::nullopt)
-        : _lease(AcquireFileStreamLease_nid_no_patch(stream, allowRetiredStatic, expectedIdentity)) {
+    explicit FileStreamOperation_nid_no_patch(FileStream* stream)
+        : _lease(AcquireFileStreamLease_nid_no_patch(stream, true)) {
         if (_lease.Valid()) _lock = std::unique_lock<std::recursive_mutex>(*_lease.Gate());
     }
     FileStreamOperation_nid_no_patch(const FileStreamOperation_nid_no_patch&) = delete;
@@ -1019,7 +1020,5 @@ extern FileStream* __stdinp_nid_postfix;
 extern FileStream _Stdout_nid_postfix;
 extern FileStream _Stderr_nid_postfix;
 }
-
-extern "C" FileStream* OpenFileStreamWithIdentity_nid_no_patch(const char* filename, const char* mode, std::uint64_t* identityOut, bool requireSeekableRegular = false);
 
 #endif

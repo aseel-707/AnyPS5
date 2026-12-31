@@ -504,7 +504,7 @@ bool TranslationContext::emitMemory(const RdnaInstruction& inst) {
     case RdnaOpcode::DsXorSrc2B64:
         return dsSrc264(inst, IrOpcode::SharedAtomicXor64);
     case RdnaOpcode::DsWriteSrc2B64:
-        return dsSrc264(inst, IrOpcode::WriteSharedU32);
+        return dsSrc264(inst, IrOpcode::WriteSharedU32x2);
     case RdnaOpcode::DsMinSrc2F64:
         return dsSrc264(inst, IrOpcode::SharedAtomicFMin64);
     case RdnaOpcode::DsMaxSrc2F64:

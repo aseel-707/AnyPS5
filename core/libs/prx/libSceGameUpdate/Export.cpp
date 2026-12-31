@@ -1,4 +1,5 @@
 #include "prx/libSceGameUpdate/include/Api.hpp"
+#include <cerrno>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -6,9 +7,7 @@
 #include <cstddef>
 #include <cstring>
 #include <mutex>
-#include <new>
 #include <stdexcept>
-#include <string>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -84,26 +83,6 @@ static bool hasNonZeroReserved(const GameUpdateCheckParam* param) {
     return false;
 }
 
-static int validateCheckArguments(const GameUpdateCheckParam* param, GameUpdateCheckResult* result, GameUpdateCheckParam& localParam, GameUpdateCheckResult& localResult, int savedErrno) {
-    if (param == nullptr || result == nullptr) {
-        return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
-    }
-    if (!GuestCopyIn_nid_no_patch(&localParam, param, sizeof(localParam)) ||
-        !GuestCopyIn_nid_no_patch(&localResult, result, sizeof(localResult))) {
-        errno = savedErrno;
-        return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
-    }
-    if (localParam.size != sizeof(GameUpdateCheckParam) || localResult.size != sizeof(GameUpdateCheckResult)) {
-        errno = savedErrno;
-        return SCE_GAME_UPDATE_ERROR_INVALID_SIZE;
-    }
-    if (localParam.option != 0 || hasNonZeroReserved(&localParam)) {
-        errno = savedErrno;
-        return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
-    }
-    return 0;
-}
-
 extern "C" {
 
 int APS5_VABI sceGameUpdateAbortRequest(int requestId) {
@@ -121,10 +100,23 @@ int APS5_VABI sceGameUpdateCheck(int requestId, const GameUpdateCheckParam* para
     if (requestId <= 0) {
         return SCE_GAME_UPDATE_ERROR_REQUEST_NOT_FOUND;
     }
+    if (param == nullptr || result == nullptr) {
+        return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
+    }
     GameUpdateCheckParam localParam{};
     GameUpdateCheckResult localResult{};
-    if (int error = validateCheckArguments(param, result, localParam, localResult, savedErrno); error != 0) {
-        return error;
+    if (!GuestCopyIn_nid_no_patch(&localParam, param, sizeof(localParam)) ||
+        !GuestCopyIn_nid_no_patch(&localResult, result, sizeof(localResult))) {
+        errno = savedErrno;
+        return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
+    }
+    if (localParam.size != sizeof(GameUpdateCheckParam) || localResult.size != sizeof(GameUpdateCheckResult)) {
+        errno = savedErrno;
+        return SCE_GAME_UPDATE_ERROR_INVALID_SIZE;
+    }
+    if (localParam.option != 0 || hasNonZeroReserved(&localParam)) {
+        errno = savedErrno;
+        return SCE_GAME_UPDATE_ERROR_INVALID_ARGUMENT;
     }
     std::lock_guard lock(stateMutex);
     Request* request = nullptr;

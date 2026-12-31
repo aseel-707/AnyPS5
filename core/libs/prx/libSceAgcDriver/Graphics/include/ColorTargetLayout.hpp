@@ -91,8 +91,6 @@ public:
     void Tile(std::span<const std::byte> source, std::span<std::byte> destination) const;
 
 private:
-    template<bool toTiled>
-    void transferColorTarget(std::span<const std::byte> source, std::span<std::byte> destination) const;
     std::size_t offset(std::uint32_t x, std::uint32_t y) const;
     std::uint32_t width;
     std::uint32_t height;

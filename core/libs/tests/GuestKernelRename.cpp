@@ -263,8 +263,8 @@ int main() {
     Require(std::filesystem::is_directory(srcDir));
     Require(RemoveDirectoryW(ExtendedPath(junc).c_str()) != 0);
 
-    const auto longRoot = root / "long";
-    const auto longTarget = root / "long-target";
+    const auto longRoot = std::filesystem::absolute(root) / "long";
+    const auto longTarget = std::filesystem::absolute(root) / "long-target";
     Require(CreateDirectoryW(ExtendedPath(longTarget).c_str(), nullptr) != 0);
     auto deep = longRoot;
     while (deep.native().size() < MAX_PATH + 16) deep /= std::wstring(40, L'a');
@@ -276,15 +276,15 @@ int main() {
     CreateLongJunction(longJunc, longTarget);
     const auto fileHandle = CreateFileW(ExtendedPath(longFile).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     Require(fileHandle != INVALID_HANDLE_VALUE && CloseHandle(fileHandle) != 0);
-    Require(rename_nid_postfix(longJunc.generic_string().c_str(), longFile.generic_string().c_str()) == 0);
+    Require(rename_nid_postfix(longJunc.string().c_str(), longFile.string().c_str()) == 0);
     Require(GetFileAttributesW(ExtendedPath(longJunc).c_str()) == INVALID_FILE_ATTRIBUTES);
     const DWORD replacedAttrs = GetFileAttributesW(ExtendedPath(longFile).c_str());
     Require(replacedAttrs != INVALID_FILE_ATTRIBUTES && (replacedAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
-    Require(rename_nid_postfix(longFile.generic_string().c_str(), longMoved.generic_string().c_str()) == 0);
+    Require(rename_nid_postfix(longFile.string().c_str(), longMoved.string().c_str()) == 0);
     Require(GetFileAttributesW(ExtendedPath(longFile).c_str()) == INVALID_FILE_ATTRIBUTES);
     const DWORD movedAttrs = GetFileAttributesW(ExtendedPath(longMoved).c_str());
     Require(movedAttrs != INVALID_FILE_ATTRIBUTES && (movedAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
-    Require(::rename_nid_postfix(longMoved.generic_string().c_str(), longFile.generic_string().c_str()) == 0);
+    Require(::rename_nid_postfix(longMoved.string().c_str(), longFile.string().c_str()) == 0);
     Require(GetFileAttributesW(ExtendedPath(longMoved).c_str()) == INVALID_FILE_ATTRIBUTES);
     const DWORD restoredAttrs = GetFileAttributesW(ExtendedPath(longFile).c_str());
     Require(restoredAttrs != INVALID_FILE_ATTRIBUTES && (restoredAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0);

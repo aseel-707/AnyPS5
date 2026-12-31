@@ -1,4 +1,3 @@
-#include "prx/libSceIcu/CurrencyBackend.hpp"
 #include "prx/libSceIcu/NumberFormatBackend.hpp"
 #include "unicode/decimfmt.h"
 #include "unicode/numfmt.h"
@@ -6,7 +5,6 @@
 #include "unicode/unum.h"
 #include <cstdint>
 #include <cstring>
-#include <shared_mutex>
 
 namespace Icu::NumberFormatBackend {
 
@@ -15,7 +13,6 @@ static_assert(sizeof(FieldPositionData) == sizeof(UFieldPosition));
 
 void* Open(std::int32_t style, const char16_t* pattern, std::int32_t patternLength, const char* locale,
            ParseErrorData* parseError, std::int32_t* status) {
-    std::shared_lock currencyLock(Icu::CurrencyBackend::RegistryMutex());
     auto local = static_cast<UErrorCode>(*status);
     UParseError hostParseError{};
     UParseError* parseErrorPtr = nullptr;
@@ -45,7 +42,6 @@ void Close(void* fmt) {
 }
 
 void* Clone(const void* fmt, std::int32_t* status) {
-    std::shared_lock currencyLock(Icu::CurrencyBackend::RegistryMutex());
     auto local = static_cast<UErrorCode>(*status);
     UNumberFormat* cloned = unum_clone(static_cast<const UNumberFormat*>(fmt), &local);
     *status = static_cast<std::int32_t>(local);
@@ -54,7 +50,6 @@ void* Clone(const void* fmt, std::int32_t* status) {
 
 std::int32_t FormatDouble(const void* fmt, double number, char16_t* result, std::int32_t resultLength,
                           FieldPositionData* position, std::int32_t* status) {
-    std::shared_lock currencyLock(Icu::CurrencyBackend::RegistryMutex());
     auto local = static_cast<UErrorCode>(*status);
     UFieldPosition hostPos{};
     UFieldPosition* posPtr = nullptr;
@@ -73,7 +68,6 @@ std::int32_t FormatDouble(const void* fmt, double number, char16_t* result, std:
 
 std::int32_t FormatDoubleForFields(const void* fmt, double number, char16_t* result, std::int32_t resultLength,
                                    void* fpositer, std::int32_t* status) {
-    std::shared_lock currencyLock(Icu::CurrencyBackend::RegistryMutex());
     auto local = static_cast<UErrorCode>(*status);
     const std::int32_t len = unum_formatDoubleForFields(
         static_cast<const UNumberFormat*>(fmt), number, result, resultLength,
@@ -84,7 +78,6 @@ std::int32_t FormatDoubleForFields(const void* fmt, double number, char16_t* res
 
 std::int32_t FormatDecimal(const void* fmt, const char* number, std::int32_t length, char16_t* result,
                            std::int32_t resultLength, FieldPositionData* position, std::int32_t* status) {
-    std::shared_lock currencyLock(Icu::CurrencyBackend::RegistryMutex());
     auto local = static_cast<UErrorCode>(*status);
     UFieldPosition hostPos{};
     UFieldPosition* posPtr = nullptr;
@@ -103,7 +96,6 @@ std::int32_t FormatDecimal(const void* fmt, const char* number, std::int32_t len
 
 std::int32_t GetSymbol(const void* fmt, std::int32_t symbol, char16_t* buffer, std::int32_t size,
                        std::int32_t* status) {
-    std::shared_lock currencyLock(Icu::CurrencyBackend::RegistryMutex());
     auto local = static_cast<UErrorCode>(*status);
     const std::int32_t len = unum_getSymbol(static_cast<const UNumberFormat*>(fmt),
                                             static_cast<UNumberFormatSymbol>(symbol), buffer, size, &local);
@@ -113,7 +105,6 @@ std::int32_t GetSymbol(const void* fmt, std::int32_t symbol, char16_t* buffer, s
 
 std::int32_t GetTextAttribute(const void* fmt, std::int32_t tag, char16_t* result, std::int32_t resultLength,
                               std::int32_t* status) {
-    std::shared_lock currencyLock(Icu::CurrencyBackend::RegistryMutex());
     auto local = static_cast<UErrorCode>(*status);
     const std::int32_t len = unum_getTextAttribute(static_cast<const UNumberFormat*>(fmt),
                                                    static_cast<UNumberFormatTextAttribute>(tag), result, resultLength,
@@ -123,13 +114,11 @@ std::int32_t GetTextAttribute(const void* fmt, std::int32_t tag, char16_t* resul
 }
 
 void SetAttribute(void* fmt, std::int32_t attr, std::int32_t newValue) {
-    std::shared_lock currencyLock(Icu::CurrencyBackend::RegistryMutex());
     unum_setAttribute(static_cast<UNumberFormat*>(fmt), static_cast<UNumberFormatAttribute>(attr), newValue);
 }
 
 void SetTextAttribute(void* fmt, std::int32_t tag, const char16_t* newValue, std::int32_t newValueLength,
                       std::int32_t* status) {
-    std::shared_lock currencyLock(Icu::CurrencyBackend::RegistryMutex());
     auto local = static_cast<UErrorCode>(*status);
     unum_setTextAttribute(static_cast<UNumberFormat*>(fmt), static_cast<UNumberFormatTextAttribute>(tag),
                           newValue, newValueLength, &local);

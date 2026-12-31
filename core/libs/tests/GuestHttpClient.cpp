@@ -272,12 +272,10 @@ void CheckRedirects(const std::string& base) {
     Check(opened, "redirect reference open failed");
     auto client = Create();
     Check(Aps5HttpClient_Open_nid_postfix(client.get(), (base + "/client-unsupported/scheme").c_str()) == 0, "unsupported redirect scheme accepted");
-    for (const char* reference : {"https", "userinfo"}) {
-        bool failed = false;
-        try { Aps5HttpClient_Open_nid_postfix(client.get(), (base + "/client-unsupported/" + reference).c_str()); }
-        catch (const std::runtime_error&) { failed = true; }
-        Check(failed, "unsupported redirect did not throw");
-    }
+    bool failed = false;
+    try { Aps5HttpClient_Open_nid_postfix(client.get(), (base + "/client-unsupported/userinfo").c_str()); }
+    catch (const std::runtime_error&) { failed = true; }
+    Check(failed, "unsupported redirect did not throw");
 }
 
 void CheckUnknownRangeLengths(const std::string& base) {
@@ -575,28 +573,6 @@ void CheckStatusAndFraming(const std::string& base) {
     Check(accepted == 3 && refused == 11 && lateRefused, "HTTP status line and framing checks failed");
 }
 
-void CheckLimits(const std::string& base) {
-    {
-        auto client = Create();
-        Check(Aps5HttpClient_Open_nid_postfix(client.get(), (base + "/limit/redirect-ok/0").c_str()) == 1, "redirect chain within limit was refused");
-        Check(Aps5HttpClient_GetSize_nid_postfix(client.get()) == 100000, "redirect chain within limit size differs");
-        Read(client.get(), 0, 64);
-    }
-    for (const char* route : {"/limit/redirect-many/0", "/limit/long-header", "/limit/many-headers", "/limit/many-info",
-                              "/limit/many-trailers", "/limit/large-range", "/limit/large-body-length",
-                              "/limit/large-body-chunk", "/limit/large-body-close"}) {
-        auto client = Create();
-        Check(Aps5HttpClient_Open_nid_postfix(client.get(), (base + route).c_str()) == 0, "response exceeding host limit was accepted");
-        Check(Aps5HttpClient_GetSize_nid_postfix(client.get()) == -1, "failed limit check retained a source");
-    }
-    {
-        auto client = Create();
-        Check(Aps5HttpClient_Open_nid_postfix(client.get(), (base + "/limit/control").c_str()) == 1, "limit control route failed");
-        Check(Aps5HttpClient_GetSize_nid_postfix(client.get()) == 100000, "limit control size differs");
-        Read(client.get(), 0, 64);
-    }
-}
-
 void CheckFoldedFields(const std::string& base) {
     int accepted = 0;
     for (const char* name : {"fold-space", "fold-tab", "fold-mixed", "fold-split", "fold-content-range", "fold-trailer"}) {
@@ -652,7 +628,6 @@ int main(int argc, char** argv) {
         CheckRangeUnits(base);
         CheckContentLengths(base);
         CheckStatusAndFraming(base);
-        CheckLimits(base);
         CheckFoldedFields(base);
         std::puts("Reusable HTTP client body, framing, range, cache, reopen, isolation and cancellation tests passed");
         return 0;

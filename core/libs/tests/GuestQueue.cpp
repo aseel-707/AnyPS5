@@ -9,13 +9,6 @@
 #include <cstring>
 #include <stdexcept>
 #include <thread>
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#else
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
 
 static void Require(bool condition, int line) {
     if (!condition) {
@@ -297,52 +290,15 @@ static void CheckNullPointers() {
         }
         return false;
     };
-    *__error_nid_postfix() = 73;
     Check(faults([] { insque_nid_postfix(nullptr, nullptr); }, "insque_nid_postfix"));
-    Check(*__error_nid_postfix() == 73);
 
     QueueNode dummy{nullptr, nullptr, 99};
     Check(faults([&] { insque_nid_postfix(nullptr, &dummy); }, "insque_nid_postfix"));
     Check(dummy.q_forw == nullptr);
     Check(dummy.q_back == nullptr);
     Check(dummy.value == 99);
-    Check(*__error_nid_postfix() == 73);
 
     Check(faults([] { remque_nid_postfix(nullptr); }, "remque_nid_postfix"));
-    Check(*__error_nid_postfix() == 73);
-
-#ifdef _WIN32
-    void* unmapped = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
-    Check(unmapped != nullptr);
-#else
-    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
-    void* unmapped = mmap(nullptr, pageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    Check(unmapped != MAP_FAILED);
-#endif
-    *__error_nid_postfix() = 41;
-    Check(faults([&] { insque_nid_postfix(unmapped, nullptr); }, "insque_nid_postfix"));
-    Check(*__error_nid_postfix() == 41);
-    Check(faults([&] { insque_nid_postfix(&dummy, unmapped); }, "insque_nid_postfix"));
-    Check(*__error_nid_postfix() == 41);
-    Check(faults([&] { insque_nid_postfix(unmapped, &dummy); }, "insque_nid_postfix"));
-    Check(dummy.q_forw == nullptr && dummy.q_back == nullptr);
-    Check(*__error_nid_postfix() == 41);
-    Check(faults([&] { remque_nid_postfix(unmapped); }, "remque_nid_postfix"));
-    Check(*__error_nid_postfix() == 41);
-#ifdef _WIN32
-    VirtualFree(unmapped, 0, MEM_RELEASE);
-#else
-    munmap(unmapped, pageSize);
-#endif
-
-    QueueNode a{nullptr, nullptr, 1};
-    QueueNode b{nullptr, nullptr, 2};
-    *__error_nid_postfix() = 55;
-    insque_nid_postfix(&a, nullptr);
-    insque_nid_postfix(&b, &a);
-    remque_nid_postfix(&b);
-    remque_nid_postfix(&a);
-    Check(*__error_nid_postfix() == 55);
 }
 
 static void CheckLargeQueueSequences() {

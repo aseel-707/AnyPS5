@@ -13,6 +13,7 @@
 #include "common/DnsOverride.hpp"
 #include "prx/libSceHttp/include/Client.hpp"
 #include "prx/libSceHttp/src/ClientParsing.hpp"
+#include "prx/libSceHttp/src/ClientTls.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <array>
@@ -34,6 +35,7 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include <mbedtls/net_sockets.h>
 
 namespace {
 
@@ -43,12 +45,6 @@ public:
 };
 
 constexpr std::array<std::string_view, 12> HttpMonths{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-constexpr std::size_t MaxLineBytes = 65536;
-constexpr std::size_t MaxHeaderBytes = 65536;
-constexpr std::size_t MaxTrailerBytes = 65536;
-constexpr std::size_t MaxInformationalResponses = 8;
-constexpr std::size_t MaxRedirects = 10;
-constexpr std::uint64_t MaxFullBodyBytes = 64 * 1024 * 1024;
 
 std::string Lower(std::string text) {
     for (char& byte : text) if (byte >= 'A' && byte <= 'Z') byte += 'a' - 'A';
@@ -155,6 +151,7 @@ std::pair<std::string, std::string> Field(const std::string& text) {
 }
 
 struct Url {
+    bool secure = false;
     std::string authority;
     std::string host;
     std::string port;
@@ -162,18 +159,20 @@ struct Url {
 };
 
 Url Parse(const std::string& text) {
-    if (Lower(text.substr(0, 8)) == "https://") NotImplemented_nid_no_patch("HTTP client HTTPS sources");
-    if (Lower(text.substr(0, 7)) != "http://") throw HttpFailure("unsupported HTTP source scheme");
+    const bool secure = Lower(text.substr(0, 8)) == "https://";
+    if (!secure && Lower(text.substr(0, 7)) != "http://") throw HttpFailure("unsupported HTTP source scheme");
     for (const unsigned char byte : text) {
         if (byte >= 0x80) NotImplemented_nid_no_patch("HTTP client non-ASCII HTTP URLs");
         if (byte <= 0x20 || byte == 0x7f) throw HttpFailure("invalid HTTP URL byte");
     }
-    const auto end = text.find_first_of("/?#", 7);
+    const std::size_t start = secure ? 8 : 7;
+    const auto end = text.find_first_of("/?#", start);
     Url url;
-    url.authority = text.substr(7, end == std::string::npos ? end : end - 7);
+    url.secure = secure;
+    url.authority = text.substr(start, end == std::string::npos ? end : end - start);
     if (url.authority.find('@') != std::string::npos) NotImplemented_nid_no_patch("HTTP client HTTP URL user information");
     if (url.authority.empty()) throw HttpFailure("invalid HTTP authority");
-    url.port = "80";
+    url.port = secure ? "443" : "80";
     std::size_t colon;
     if (url.authority.front() == '[') {
         const auto close = url.authority.find(']');
@@ -201,9 +200,12 @@ std::string Redirect(const Url& base, std::string location) {
     const auto fragment = location.find('#');
     if (fragment != std::string::npos) location.erase(fragment);
     std::string authority = base.authority;
+    std::string scheme = base.secure ? "https:" : "http:";
     std::string target;
     if (location.find(':') < location.find_first_of("/?") || location.starts_with("//")) {
-        auto redirected = Parse(location.starts_with("//") ? "http:" + location : location);
+        auto redirected = Parse(location.starts_with("//") ? scheme + location : location);
+        if (base.secure && !redirected.secure) throw HttpFailure("HTTPS source redirected to HTTP");
+        if (redirected.secure) scheme = "https:";
         authority = std::move(redirected.authority);
         target = std::move(redirected.target);
     } else if (location.empty()) target = base.target;
@@ -235,7 +237,7 @@ std::string Redirect(const Url& base, std::string location) {
             input.erase(0, next == std::string::npos ? input.size() : next);
         }
     }
-    return "http://" + authority + output + query;
+    return scheme + "//" + authority + output + query;
 }
 
 class Connection {
@@ -288,21 +290,32 @@ public:
     }
 
     ~Connection() {
+        if (tls) tls->Close();
         Close();
+    }
+
+    void Secure(const HttpTls::Credentials& credentials, const std::string& host) {
+        try {
+            tls.emplace(credentials, host, this, SendEncrypted, ReceiveEncrypted);
+        } catch (const std::invalid_argument&) {
+            throw HttpFailure("invalid HTTPS host");
+        }
+        if (Complete([&] { return tls->Handshake(); }) != 0) throw HttpFailure("HTTPS handshake failed");
+        if (!tls->Verified()) throw HttpFailure("HTTPS certificate verification failed");
     }
 
     void Send(const std::string& data) {
         std::size_t sent = 0;
         while (sent < data.size()) {
-            Wait(true);
-#ifdef MSG_NOSIGNAL
-            constexpr int flags = MSG_NOSIGNAL;
-#else
-            constexpr int flags = 0;
-#endif
-            const auto length = static_cast<int>(std::min<std::size_t>(data.size() - sent, std::numeric_limits<int>::max()));
-            const auto result = ::send(socket, data.data() + sent, length, flags);
-            if (result < 0 && Retry()) continue;
+            const auto* const next = data.data() + sent;
+            const auto length = data.size() - sent;
+            int result;
+            if (tls) result = Complete([&] { return tls->Write(next, length); });
+            else {
+                Wait(true);
+                result = Transmit(next, length);
+                if (result < 0 && Retry()) continue;
+            }
             if (result <= 0) throw HttpFailure("HTTP request failed");
             sent += static_cast<std::size_t>(result);
         }
@@ -312,31 +325,26 @@ public:
         for (;;) {
             const auto end = pending.find("\r\n");
             if (end != std::string::npos) {
-                if (end > MaxLineBytes) throw HttpFailure("HTTP line exceeds limit");
                 auto line = pending.substr(0, end);
                 pending.erase(0, end + 2);
                 return line;
             }
-            if (pending.size() > MaxLineBytes + (pending.ends_with('\r') ? 1 : 0)) throw HttpFailure("HTTP line exceeds limit");
             if (!Receive()) throw HttpFailure("truncated HTTP headers");
         }
     }
 
-    std::string FieldLine(std::size_t limit, const char* excess) {
+    std::string FieldLine() {
         auto line = Line();
-        if (line.size() + 2 > limit) throw HttpFailure(excess);
         while (!line.empty()) {
             if (pending.empty() && !Receive()) throw HttpFailure("truncated HTTP headers");
             if (pending.front() != ' ' && pending.front() != '\t') break;
             line += ' ';
             line += Trim(Line());
-            if (line.size() + 2 > limit) throw HttpFailure(excess);
         }
         return line;
     }
 
-    void Append(std::vector<std::uint8_t>& body, std::uint64_t size, std::uint64_t maxSize) {
-        if (body.size() > maxSize || size > maxSize - body.size()) throw HttpFailure("HTTP body exceeds limit");
+    void Append(std::vector<std::uint8_t>& body, std::uint64_t size) {
         while (size != 0) {
             if (pending.empty() && !Receive()) throw HttpFailure("truncated HTTP body");
             const auto take = static_cast<std::size_t>(std::min<std::uint64_t>(size, pending.size()));
@@ -346,10 +354,8 @@ public:
         }
     }
 
-    void UntilClosed(std::vector<std::uint8_t>& body, std::uint64_t maxSize) {
-        if (body.size() > maxSize) throw HttpFailure("HTTP body exceeds limit");
+    void UntilClosed(std::vector<std::uint8_t>& body) {
         do {
-            if (pending.size() > maxSize - body.size()) throw HttpFailure("HTTP body exceeds limit");
             body.insert(body.end(), pending.begin(), pending.end());
             pending.clear();
         } while (Receive());
@@ -358,6 +364,17 @@ public:
 private:
     bool Receive() {
         std::array<char, 8192> bytes{};
+        if (tls) {
+            int count;
+            do {
+                count = Complete([&] { return tls->Read(bytes.data(), bytes.size()); });
+                if (count == 0 && ended) throw HttpFailure("HTTPS stream ended without close_notify");
+            } while (count == 0);
+            if (count == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return false;
+            if (count < 0) throw HttpFailure("HTTPS read failed");
+            pending.append(bytes.data(), static_cast<std::size_t>(count));
+            return true;
+        }
         for (;;) {
             Wait(false);
             const auto count = ::recv(socket, bytes.data(), static_cast<int>(bytes.size()), 0);
@@ -366,6 +383,45 @@ private:
             pending.append(bytes.data(), static_cast<std::size_t>(count));
             return count != 0;
         }
+    }
+
+    int Transmit(const char* data, std::size_t size) const {
+#ifdef MSG_NOSIGNAL
+        constexpr int flags = MSG_NOSIGNAL;
+#else
+        constexpr int flags = 0;
+#endif
+        return static_cast<int>(::send(socket, data, static_cast<int>(std::min<std::size_t>(size, std::numeric_limits<int>::max())), flags));
+    }
+
+    static int SendEncrypted(void* argument, const unsigned char* data, std::size_t size) {
+        const int result = static_cast<Connection*>(argument)->Transmit(reinterpret_cast<const char*>(data), size);
+        if (result >= 0) return result;
+        return Retry() ? MBEDTLS_ERR_SSL_WANT_WRITE : MBEDTLS_ERR_NET_SEND_FAILED;
+    }
+
+    static int ReceiveEncrypted(void* argument, unsigned char* data, std::size_t size) {
+        auto& connection = *static_cast<Connection*>(argument);
+        const auto count = ::recv(connection.socket, reinterpret_cast<char*>(data),
+            static_cast<int>(std::min<std::size_t>(size, std::numeric_limits<int>::max())), 0);
+        if (count == 0) connection.ended = true;
+        if (count >= 0) return static_cast<int>(count);
+        return Retry() ? MBEDTLS_ERR_SSL_WANT_READ : MBEDTLS_ERR_NET_RECV_FAILED;
+    }
+
+    template<typename TAction>
+    int Complete(TAction action) {
+        for (;;) {
+            CheckStop();
+            const int result = action();
+            if (result == MBEDTLS_ERR_SSL_WANT_READ) Wait(false);
+            else if (result == MBEDTLS_ERR_SSL_WANT_WRITE) Wait(true);
+            else return result;
+        }
+    }
+
+    void CheckStop() const {
+        if (stop.load()) throw HttpFailure("HTTP source stopped");
     }
 
     static bool Retry() {
@@ -379,7 +435,7 @@ private:
 
     void Wait(bool write) {
         for (;;) {
-            if (stop.load()) throw HttpFailure("HTTP source stopped");
+            CheckStop();
 #ifdef _WIN32
             WSAPOLLFD entry{socket, static_cast<short>(write ? POLLWRNORM : POLLRDNORM), 0};
             const int result = WSAPoll(&entry, 1, 100);
@@ -416,7 +472,9 @@ private:
     int socket = invalid;
 #endif
     std::string pending;
+    bool ended = false;
     std::atomic_bool& stop;
+    std::optional<HttpTls::Session> tls;
 };
 
 struct HttpClientState : Aps5HttpClient {
@@ -430,6 +488,7 @@ struct HttpClientState : Aps5HttpClient {
     std::uint64_t size = 0;
     bool initialized = false;
     std::atomic_bool stopped = false;
+    std::unique_ptr<HttpTls::Credentials> credentials;
 
     void Reset(const char* source) {
         url = source;
@@ -452,20 +511,18 @@ struct HttpClientState : Aps5HttpClient {
         auto requestUrl = url;
         bool full = false;
         std::set<std::string> visited;
-        std::size_t redirects = 0;
         for (;;) {
             if (!visited.insert(requestUrl).second) throw HttpFailure("HTTP redirect loop");
             const auto parsed = Parse(requestUrl);
+            if (parsed.secure && !credentials) credentials = std::make_unique<HttpTls::Credentials>();
             Connection connection(parsed, stopped);
+            if (parsed.secure) connection.Secure(*credentials, parsed.host);
             const auto range = full ? std::string() : "\r\nRange: bytes=" + std::to_string(start) + "-" + std::to_string(start + length - 1) + (validator.empty() ? "" : "\r\nIf-Range: " + validator);
             connection.Send("GET " + parsed.target + " HTTP/1.1\r\nHost: " + parsed.authority + range + "\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
             std::map<std::string, std::string> headers;
             int status;
-            std::size_t informationalResponses = 0;
             for (;;) {
                 const auto line = connection.Line();
-                std::size_t headerBytes = line.size() + 2;
-                if (headerBytes > MaxHeaderBytes) throw HttpFailure("HTTP headers exceed limit");
                 if (line.size() < 12 || (!line.starts_with("HTTP/1.1 ") && !line.starts_with("HTTP/1.0 ")) ||
                     (line.size() > 12 && line[12] != ' ')) throw HttpFailure("invalid HTTP status line");
                 for (std::size_t index = 13; index < line.size(); ++index) {
@@ -476,8 +533,7 @@ struct HttpClientState : Aps5HttpClient {
                 const auto responseTime = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
                 headers.clear();
                 for (;;) {
-                    const auto field = connection.FieldLine(MaxHeaderBytes - headerBytes, "HTTP headers exceed limit");
-                    headerBytes += field.size() + 2;
+                    const auto field = connection.FieldLine();
                     if (field.empty()) break;
                     auto [name, value] = Field(field);
                     if (name != "content-range" && name != "content-length" && name != "content-encoding" && name != "transfer-encoding" && name != "location" && name != "etag" && name != "last-modified" && name != "date") continue;
@@ -491,14 +547,11 @@ struct HttpClientState : Aps5HttpClient {
                 if (status == 101) throw HttpFailure("HTTP upgrade is not a media file");
                 if (line.starts_with("HTTP/1.0 ") || headers.contains("transfer-encoding") || headers.contains("content-length"))
                     throw HttpFailure("invalid HTTP informational response");
-                if (++informationalResponses > MaxInformationalResponses) throw HttpFailure("too many HTTP informational responses");
             }
             if (status == 203) status = 200;
             if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
                 if (!headers.contains("location")) throw HttpFailure("HTTP redirect has no location");
                 if (initialized) throw HttpFailure("HTTP source redirected after opening");
-                if (redirects >= MaxRedirects) throw HttpFailure("HTTP redirect limit exceeded");
-                ++redirects;
                 requestUrl = Redirect(parsed, headers.at("location"));
                 continue;
             }
@@ -518,7 +571,6 @@ struct HttpClientState : Aps5HttpClient {
             }
             std::vector<std::uint8_t> body;
             std::optional<std::string> trailerEtag;
-            const std::uint64_t maxBodySize = status == 206 ? length : MaxFullBodyBytes;
             if (headers.contains("transfer-encoding")) {
                 if (headers.contains("content-length")) throw HttpFailure("conflicting HTTP message framing");
                 if (Lower(headers.at("transfer-encoding")) != "chunked") NotImplemented_nid_no_patch("HTTP client HTTP transfer coding");
@@ -528,10 +580,8 @@ struct HttpClientState : Aps5HttpClient {
                     if (!parsedSize) throw HttpFailure("invalid HTTP chunk size");
                     const auto count = *parsedSize;
                     if (count == 0) {
-                        std::size_t trailerBytes = 0;
                         for (;;) {
-                            const auto field = connection.FieldLine(MaxTrailerBytes - trailerBytes, "HTTP trailers exceed limit");
-                            trailerBytes += field.size() + 2;
+                            const auto field = connection.FieldLine();
                             if (field.empty()) break;
                             auto [name, value] = Field(field);
                             if (name != "etag") continue;
@@ -540,11 +590,11 @@ struct HttpClientState : Aps5HttpClient {
                         }
                         break;
                     }
-                    connection.Append(body, count, maxBodySize);
+                    connection.Append(body, count);
                     if (!connection.Line().empty()) throw HttpFailure("invalid HTTP chunk terminator");
                 }
-            } else if (headers.contains("content-length")) connection.Append(body, ContentLength(headers.at("content-length")), maxBodySize);
-            else connection.UntilClosed(body, maxBodySize);
+            } else if (headers.contains("content-length")) connection.Append(body, ContentLength(headers.at("content-length")));
+            else connection.UntilClosed(body);
             if (empty) body.clear();
             auto responseEtag = std::move(trailerEtag);
             if (headers.contains("etag")) {

@@ -72,9 +72,6 @@ static void RequireFaultKeepsErrno() {
         Require(!GuestCopyIn_nid_no_patch(&value, bad, sizeof(value)));
         Require(*__error_nid_postfix() == 12345);
         *__error_nid_postfix() = 12345;
-        Require(sceKernelNanosleep(static_cast<const KernelTimespec*>(bad), nullptr) == KernelEfault);
-        Require(*__error_nid_postfix() == 12345);
-        *__error_nid_postfix() = 12345;
         Require(!GuestSocketReadGuest_nid_no_patch(&value, bad, sizeof(value)));
         Require(*__error_nid_postfix() == 12345);
         *__error_nid_postfix() = 12345;

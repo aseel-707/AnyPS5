@@ -294,6 +294,20 @@ class ScanTests(unittest.TestCase):
         self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Lower.cpp", 1), ("Ir/Lower.cpp", 6), ("Ir/Lower.cpp", 7), ("Top.cpp", 1)])
         self.assertEqual(sites[0]["message"], "Unsupported image type")
 
+    def test_unsupported_throws_ignore_throws_quoted_inside_literals(self):
+        source = ('const char* example = R"probe(\n'
+                  '    throw UnsupportedInstructionError(op);\n'
+                  ')probe";\n'
+                  'const char* plain = "throw UnsupportedInstructionError(op);";\n'
+                  'void b() { throw UnsupportedInstructionError(1'"'"'024); }\n')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "core/shader/recompiler/Ir/Examples.cpp"
+            path.parent.mkdir(parents=True)
+            path.write_text(source, encoding="utf-8")
+            sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
+        self.assertEqual([(s["file"], s["line"], s["message"]) for s in sites],
+                         [("Ir/Examples.cpp", 5, "throw UnsupportedInstructionError(1'024);")])
+
     def test_unsupported_throws_match_digit_separators(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "core/shader/recompiler/Ir/Separator.cpp"
@@ -326,19 +340,6 @@ class ScanTests(unittest.TestCase):
             write_tree(directory, tables=[e for e in shader_scan.REQUIRED_TABLES if e != "SOP1"])
             with self.assertRaisesRegex(shader_scan.ScanError, "no SOP1 opcode table"):
                 shader_scan.measure(directory, ISA)
-
-    def test_a_case_that_only_throws_is_not_translated(self):
-        files = {"core/shader/recompiler/Translation/Dispatch.cpp":
-                 "bool TranslationContext::emitScalar(const RdnaInstruction& inst) { switch (inst.op) {\n"
-                 "case RdnaOpcode::SNop: return true;\n"
-                 "case RdnaOpcode::SCodeEnd:\n case RdnaOpcode::SRfeB64: throw std::runtime_error(\"unsupported\");\n"
-                 "case RdnaOpcode::SSleep: { throw std::runtime_error(\"unsupported\"); }\n"
-                 "case RdnaOpcode::SWait: if (inst.gds) throw std::runtime_error(\"unsupported\"); return true;\n"
-                 "} }\n"
-                 "bool TranslationContext::emitVector(const RdnaInstruction& inst) { switch (inst.op) { case RdnaOpcode::VNop: return true; } }\n"
-                 "bool TranslationContext::emitMemory(const RdnaInstruction& inst) { switch (inst.op) { case RdnaOpcode::DsNop: return true; } }\n"
-                 "bool TranslationContext::emitInterpolation(const RdnaInstruction& inst) { switch (inst.op) { case RdnaOpcode::VInterp: return true; } }\n"}
-        self.assertEqual(shader_scan.translator_cases(files), {"SNop", "SWait", "VNop", "DsNop", "VInterp"})
 
     def test_a_missing_translator_stops_the_scan(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -532,6 +533,17 @@ class ReportTests(unittest.TestCase):
         texts = re.findall(r'<text x="([\d.]+)" y="([\d.]+)" font-family="[\w-]+" font-size="\d+" fill="#ffffff" text-anchor="(\w+)">([^<]*)</text>', svg)
         return [(float(x), float(y), float(w), fill) for x, y, w, fill in rows], [(float(x), float(y), anchor, value) for x, y, anchor, value in texts]
 
+    def test_still_needed_panel_starts_below_both_shader_maps(self):
+        profile = {key: self.SOURCE[key] for key in ("instructions", "dpp", "forms", "untranslated")}
+        both = {**self.SOURCE, "profiles": {"gfx1013": {"isa": "LLVM gfx1013 reference", **profile}}}
+
+        def heading_y(svg, title):
+            return float(re.search(r'<text x="[^"]+" y="([^"]+)"[^>]*>' + re.escape(title), svg).group(1))
+
+        for source, offset in ((both, 0.0), (self.SOURCE, float(progress.HEADER + progress.MAP_HEIGHT))):
+            svg = progress.render(dict(self.GROUP), dict(self.GROUP), source)
+            self.assertEqual(heading_y(svg, "Unsupported-throw sites by area") - heading_y(svg, "Instruction forms still needed"), offset)
+
     def test_still_needed_panel_lists_names_and_draws_the_bars(self):
         svg = progress.render(dict(self.GROUP), dict(self.GROUP), self.SOURCE)
         bars, texts = self.panel(svg)
@@ -582,9 +594,9 @@ class ReportTests(unittest.TestCase):
         html = progress.summary(dict(self.GROUP), dict(self.GROUP), self.SOURCE)
         for expected in ("<h2>Still needed</h2>", "<code>S_NEW</code>", "<code>V_A, V_B</code>", '<div class="cols">'):
             self.assertIn(expected, html)
-        throws = re.findall(r'<td>(Translation|Recompiler)</td><td><div class="bar" aria-hidden="true"><i style="width:([\d.]+)%;background:#d29922"></i></div></td><td class="n">(\d+)</td>', html)
+        throws = re.findall(r'<td>(Translation|Recompiler)</td><td><div class="bar"><i style="width:([\d.]+)%;background:#d29922"></i></div></td><td class="n">(\d+)</td>', html)
         self.assertEqual(throws, [("Translation", "66.67", "2"), ("Recompiler", "33.33", "1")])
-        formats = re.findall(r'<td>(Sampled|Typed buffer|Vulkan host format)</td><td><div class="bar" aria-hidden="true"><i style="width:([\d.]+)%;background:#2ea043"></i></div></td><td class="n">(\d+/10)</td>', html)
+        formats = re.findall(r'<td>(Sampled|Typed buffer|Vulkan host format)</td><td><div class="bar"><i style="width:([\d.]+)%;background:#2ea043"></i></div></td><td class="n">(\d+/10)</td>', html)
         self.assertEqual(formats, [("Sampled", "60.00", "6/10"), ("Typed buffer", "50.00", "5/10"), ("Vulkan host format", "40.00", "4/10")])
         self.assertEqual(re.findall(r"\.bar\{background:(#[0-9a-f]+)", html), ["#6e7681"])
         section = re.search(r"<h2>Still needed</h2>.*?</div>\n</div>", html, re.S).group(0)

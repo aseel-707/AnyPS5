@@ -30,7 +30,6 @@
 #include "SceTypes.hpp"
 #include "LoadExec.hpp"
 #include "prx/libc/include/General.hpp"
-#include "prx/libc/include/HostEnvironment.hpp"
 #include "prx/libc/include/HostExecutable.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
@@ -108,23 +107,10 @@ constexpr wchar_t MainExecutableVariableWide[] = L"APS5_EBOOT";
     throw std::runtime_error("sceSystemServiceLoadExec: " + message);
 }
 
-std::filesystem::path ValidatedMainExecutable(const std::filesystem::path& own, const std::filesystem::path& candidate) {
-    if (!candidate.has_filename()) UnconvertedExecutable("invalid " + std::string(MainExecutableVariable));
-    std::error_code error;
-    const auto canonicalDirectory = std::filesystem::canonical(own.parent_path(), error);
-    if (error) UnconvertedExecutable("cannot resolve the executable directory");
-    const auto candidateParent = candidate.has_parent_path() ? candidate.parent_path() : std::filesystem::current_path(error);
-    if (error) UnconvertedExecutable("invalid " + std::string(MainExecutableVariable));
-    const auto canonicalParent = std::filesystem::canonical(candidateParent, error);
-    if (error) UnconvertedExecutable("invalid " + std::string(MainExecutableVariable));
-    HostExecutable::RequireBeside(canonicalDirectory, canonicalParent / candidate.filename(), MainExecutable, UnconvertedExecutable);
-    const auto canonicalCandidate = std::filesystem::canonical(candidate, error);
-    if (error) UnconvertedExecutable("invalid " + std::string(MainExecutableVariable));
-    HostExecutable::RequireBeside(canonicalDirectory, canonicalCandidate, MainExecutable, UnconvertedExecutable);
-    if (!std::filesystem::is_regular_file(canonicalCandidate, error) || error) {
-        UnconvertedExecutable("invalid " + std::string(MainExecutableVariable));
+void RequireExecutableBeside(const std::filesystem::path& directory, const std::filesystem::path& target, const char* guestPath) {
+    if (target.lexically_normal().parent_path() != directory.lexically_normal()) {
+        UnconvertedExecutable(std::string("an executable outside /app0 (") + guestPath + ")");
     }
-    return canonicalCandidate;
 }
 
 #if defined(_WIN32)
@@ -139,18 +125,12 @@ HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
     const std::filesystem::path ownPath(own);
     std::wstring recorded(32768, L'\0');
     const DWORD recordedLength = GetEnvironmentVariableW(MainExecutableVariableWide, recorded.data(), static_cast<DWORD>(recorded.size()));
-    const bool hasRecorded = recordedLength > 0 && recordedLength < recorded.size();
-    const std::filesystem::path configured = hasRecorded
-        ? std::filesystem::path(recorded.substr(0, recordedLength))
-        : ownPath;
+    const std::filesystem::path main = recordedLength > 0 && recordedLength < recorded.size() ? std::filesystem::path(recorded.substr(0, recordedLength)) : ownPath;
     if (std::strcmp(path, MainExecutable) == 0) {
-        const std::filesystem::path main = hasRecorded
-            ? ValidatedMainExecutable(ownPath, configured)
-            : ownPath;
         launch.executable = main.wstring();
     } else {
-        const auto target = ownPath.parent_path() / (HostExecutable::Wide(HostExecutable::ConvertedName(path, UnconvertedExecutable), "sceSystemServiceLoadExec") + configured.extension().wstring());
-        HostExecutable::RequireBeside(ownPath.parent_path(), target, path, UnconvertedExecutable);
+        const auto target = ownPath.parent_path() / (HostExecutable::Wide(HostExecutable::ConvertedName(path, UnconvertedExecutable), "sceSystemServiceLoadExec") + main.extension().wstring());
+        RequireExecutableBeside(ownPath.parent_path(), target, path);
         if (!std::filesystem::is_regular_file(target)) {
             UnconvertedExecutable(std::string(path) + " without its converted executable; relink with --executable " + (path + std::size(ApplicationRoot) - 1));
         }
@@ -186,22 +166,21 @@ struct HostLaunch {
 
 HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
     const auto own = HostExecutable::Own("sceSystemServiceLoadExec");
-    std::string recorded;
-    const bool hasRecorded = ReadHostEnvironment_nid_no_patch(MainExecutableVariable, recorded);
-    const std::filesystem::path configured = hasRecorded ? std::filesystem::path(recorded) : own;
+    const char* recorded = std::getenv(MainExecutableVariable);
+    const bool hasMain = recorded != nullptr && *recorded != '\0';
+    const std::filesystem::path main = hasMain ? std::filesystem::path(recorded) : own;
     HostLaunch launch;
     if (std::strcmp(path, MainExecutable) == 0) {
-        const std::filesystem::path main = hasRecorded ? ValidatedMainExecutable(own, configured) : own;
         launch.executable = main.string();
     } else {
-        const auto target = own.parent_path() / (HostExecutable::ConvertedName(path, UnconvertedExecutable) + configured.extension().string());
-        HostExecutable::RequireBeside(own.parent_path(), target, path, UnconvertedExecutable);
+        const auto target = own.parent_path() / (HostExecutable::ConvertedName(path, UnconvertedExecutable) + main.extension().string());
+        RequireExecutableBeside(own.parent_path(), target, path);
         if (!std::filesystem::is_regular_file(target)) {
             UnconvertedExecutable(std::string(path) + " without its converted executable; relink with --executable " + (path + std::size(ApplicationRoot) - 1));
         }
         launch.executable = target.string();
     }
-    if (!SetHostEnvironmentIfAbsent_nid_no_patch(MainExecutableVariable, own.c_str())) {
+    if (!hasMain && setenv(MainExecutableVariable, own.c_str(), 1) != 0) {
         throw std::runtime_error(std::string("sceSystemServiceLoadExec: cannot set ") + MainExecutableVariable);
     }
     launch.arguments.push_back(launch.executable);
@@ -346,6 +325,19 @@ int ListRunningBigApp(const std::string& caller, std::int32_t* appIds, std::uint
     GuestCopyOut_nid_no_patch(count, &one, sizeof(one));
     errno = savedErrno;
     return SYSTEM_SERVICE_OK;
+}
+
+constexpr std::uint32_t LocalProcessListCapacityLimit = 16;
+
+int ListLocalProcesses(LncLocalProcessStatus* statuses, std::uint32_t capacity, std::uint32_t* count) {
+    if (statuses == nullptr || count == nullptr) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
+    if (capacity > LocalProcessListCapacityLimit) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
+    if (!LncUtilReady()) return LNC_UTIL_ERROR_NOT_INITIALIZED;
+    const int savedErrno = errno;
+    const std::uint32_t none = 0;
+    const bool copied = GuestCopyOut_nid_no_patch(count, &none, sizeof(none));
+    errno = savedErrno;
+    return copied ? SYSTEM_SERVICE_OK : LNC_UTIL_ERROR_INVALID_ARGUMENT;
 }
 
 constexpr std::uint32_t GpuLoadEmulationModeOff = 0;
@@ -822,11 +814,6 @@ int APS5_VABI sceLncUtilInitialize() {
  return SYSTEM_SERVICE_OK;
 }
 
-int APS5_VABI sceLncUtilTerminate() {
- LncUtilInitialized.store(false, std::memory_order_relaxed);
- return SYSTEM_SERVICE_OK;
-}
-
 int APS5_VABI sceSystemServiceGetAppIdOfRunningBigApp(void) {
  return SYSTEM_SERVICE_RUNNING_APP_ID;
 }
@@ -878,6 +865,14 @@ int APS5_VABI sceLncUtilGetAppIdListOfBigApp(std::int32_t* appIds, std::uint32_t
 
 int APS5_VABI sceSystemServiceGetAppIdListOfBigApp(std::int32_t* appIds, std::uint32_t capacity, std::uint32_t* count) {
  return sceLncUtilGetAppIdListOfBigApp(appIds, capacity, count);
+}
+
+int APS5_VABI sceLncUtilGetLocalProcessStatusList(LncLocalProcessStatus* statuses, std::uint32_t capacity, std::uint32_t* count) {
+    return ListLocalProcesses(statuses, capacity, count);
+}
+
+int APS5_VABI sceSystemServiceGetLocalProcessStatusList(SystemServiceLocalProcessStatus* statuses, std::uint32_t capacity, std::uint32_t* count) {
+    return sceLncUtilGetLocalProcessStatusList(reinterpret_cast<LncLocalProcessStatus*>(statuses), capacity, count);
 }
 
 int APS5_VABI sceLncUtilGetAppCategoryType(std::int32_t appId, std::uint32_t* categoryType) {

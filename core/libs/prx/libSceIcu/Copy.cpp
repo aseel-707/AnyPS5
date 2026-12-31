@@ -1,107 +1,52 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
-#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
-#include <array>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
-#include <vector>
 
 namespace {
 
-struct ErrnoGuard {
-    int saved = errno;
-    ~ErrnoGuard() noexcept { errno = saved; }
+constexpr std::size_t Unbounded = std::numeric_limits<std::size_t>::max();
+
+struct SourceSpan {
+    std::size_t units;
+    bool terminated;
 };
 
-bool ValidSpan(const void* pointer, std::size_t bytes) {
-    if (bytes == 0) return true;
-    if (!pointer) return false;
-    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
-    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
+constexpr std::uintptr_t PageBytes = 0x1000;
+
+std::size_t UnitsLeftInPage(const char16_t* base, std::size_t index) {
+    const auto offset = (reinterpret_cast<std::uintptr_t>(base) + index * sizeof(char16_t)) % PageBytes;
+    return (std::max)(std::size_t{1}, static_cast<std::size_t>((PageBytes - offset) / sizeof(char16_t)));
 }
 
-std::size_t Bytes(std::size_t units, const char* function) {
-    if (units > std::numeric_limits<std::size_t>::max() / sizeof(char16_t)) GuestFault_nid_no_patch(function);
-    return units * sizeof(char16_t);
-}
-
-void CopyInUnits(char16_t* destination, const char16_t* source, std::size_t units, const char* function) {
-    const auto bytes = Bytes(units, function);
-    if (!ValidSpan(source, bytes)) GuestFault_nid_no_patch(function);
-    const ErrnoGuard saved;
-    if (!GuestCopyIn_nid_no_patch(destination, source, bytes)) GuestFault_nid_no_patch(function);
-}
-
-void WriteUnits(char16_t* destination, const char16_t* source, std::size_t units, const char* function) {
-    const auto bytes = Bytes(units, function);
-    if (!ValidSpan(destination, bytes)) GuestFault_nid_no_patch(function);
-    const ErrnoGuard saved;
-    const GuestArena::HostWrite access(destination, bytes);
-    if (!access.Open() || !GuestWritable_nid_no_patch(destination, bytes) ||
-        !GuestCopyOut_nid_no_patch(destination, source, bytes))
-        GuestFault_nid_no_patch(function);
-}
-
-std::vector<char16_t> ReadTerminated(const char16_t* source, const char* function) {
-    constexpr std::uintptr_t pageBytes = 0x1000;
-    const auto base = reinterpret_cast<std::uintptr_t>(source);
-    std::array<char16_t, pageBytes / sizeof(char16_t)> chunk{};
-    std::vector<char16_t> result;
-    for (;;) {
-        if (result.size() > (std::numeric_limits<std::uintptr_t>::max() - base) / sizeof(char16_t))
-            GuestFault_nid_no_patch(function);
-        const auto address = base + result.size() * sizeof(char16_t);
-        const auto count = (std::max)(std::size_t{1}, static_cast<std::size_t>((pageBytes - address % pageBytes) / sizeof(char16_t)));
-        CopyInUnits(chunk.data(), reinterpret_cast<const char16_t*>(address), count, function);
-        const auto end = std::find(chunk.begin(), chunk.begin() + count, char16_t{0});
-        if (end != chunk.begin() + count) {
-            result.insert(result.end(), chunk.begin(), end + 1);
-            return result;
+SourceSpan CopyString(char16_t* destination, const char16_t* source, std::size_t limit, const char* function) {
+    Icu::GuestUnitReader text(source, function);
+    char16_t run[Icu::GuestChunkUnits];
+    std::size_t done = 0;
+    while (done < limit) {
+        const auto units = (std::min)({limit - done, Icu::GuestChunkUnits, UnitsLeftInPage(source, done),
+                                       UnitsLeftInPage(destination, done)});
+        std::size_t read = 0;
+        bool terminated = false;
+        while (read < units && !terminated) {
+            run[read] = text[done + read];
+            terminated = run[read++] == 0;
         }
-        result.insert(result.end(), chunk.begin(), chunk.begin() + count);
+        Icu::StoreGuestUnits(destination + done, run, read, function);
+        done += read;
+        if (terminated) return {done, true};
     }
+    return {done, false};
 }
 
-std::vector<char16_t> ReadBounded(const char16_t* source, std::size_t limit, bool includeTerminator, const char* function) {
-    constexpr std::uintptr_t pageBytes = 0x1000;
-    const auto base = reinterpret_cast<std::uintptr_t>(source);
-    std::array<char16_t, pageBytes / sizeof(char16_t)> chunk{};
-    std::vector<char16_t> result;
-    while (result.size() < limit) {
-        if (result.size() > (std::numeric_limits<std::uintptr_t>::max() - base) / sizeof(char16_t))
-            GuestFault_nid_no_patch(function);
-        const auto address = base + result.size() * sizeof(char16_t);
-        const auto pageUnits = (std::max)(std::size_t{1}, static_cast<std::size_t>((pageBytes - address % pageBytes) / sizeof(char16_t)));
-        const auto count = (std::min)(limit - result.size(), pageUnits);
-        CopyInUnits(chunk.data(), reinterpret_cast<const char16_t*>(address), count, function);
-        const auto end = std::find(chunk.begin(), chunk.begin() + count, char16_t{0});
-        if (end != chunk.begin() + count) {
-            result.insert(result.end(), chunk.begin(), includeTerminator ? end + 1 : end);
-            return result;
-        }
-        result.insert(result.end(), chunk.begin(), chunk.begin() + count);
-    }
-    return result;
-}
-
-std::size_t FindTerminatorOffset(const char16_t* source, const char* function) {
-    constexpr std::uintptr_t pageBytes = 0x1000;
-    const auto base = reinterpret_cast<std::uintptr_t>(source);
-    std::array<char16_t, pageBytes / sizeof(char16_t)> chunk{};
-    std::size_t offset = 0;
-    for (;;) {
-        if (offset > (std::numeric_limits<std::uintptr_t>::max() - base) / sizeof(char16_t))
-            GuestFault_nid_no_patch(function);
-        const auto address = base + offset * sizeof(char16_t);
-        const auto count = (std::max)(std::size_t{1}, static_cast<std::size_t>((pageBytes - address % pageBytes) / sizeof(char16_t)));
-        CopyInUnits(chunk.data(), reinterpret_cast<const char16_t*>(address), count, function);
-        const auto end = std::find(chunk.begin(), chunk.begin() + count, char16_t{0});
-        if (end != chunk.begin() + count) return offset + static_cast<std::size_t>(end - chunk.begin());
-        offset += count;
-    }
+std::size_t End(const char16_t* destination, const char* function) {
+    Icu::GuestUnitReader text(destination, function);
+    std::size_t end = 0;
+    while (text[end] != 0) ++end;
+    return end;
 }
 
 } // namespace
@@ -109,35 +54,30 @@ std::size_t FindTerminatorOffset(const char16_t* source, const char* function) {
 extern "C" {
 
 char16_t* APS5_VABI u_strcpy_nid_postfix(char16_t* destination, const char16_t* source) {
-    if (!destination || !source) GuestFault_nid_no_patch(__func__);
-    const auto units = ReadTerminated(source, __func__);
-    WriteUnits(destination, units.data(), units.size(), __func__);
+    CopyString(destination, source, Unbounded, __func__);
     return destination;
 }
 
 char16_t* APS5_VABI u_strncpy_nid_postfix(char16_t* destination, const char16_t* source, std::int32_t count) {
     if (count <= 0) return destination;
-    if (!destination || !source) GuestFault_nid_no_patch(__func__);
-    const auto units = ReadBounded(source, static_cast<std::size_t>(count), true, __func__);
-    WriteUnits(destination, units.data(), units.size(), __func__);
+    CopyString(destination, source, static_cast<std::size_t>(count), __func__);
     return destination;
 }
 
 char16_t* APS5_VABI u_strcat_nid_postfix(char16_t* destination, const char16_t* source) {
-    if (!destination || !source) GuestFault_nid_no_patch(__func__);
-    const auto endOffset = FindTerminatorOffset(destination, __func__);
-    const auto units = ReadTerminated(source, __func__);
-    WriteUnits(destination + endOffset, units.data(), units.size(), __func__);
+    const auto end = End(destination, __func__);
+    CopyString(destination + end, source, Unbounded, __func__);
     return destination;
 }
 
 char16_t* APS5_VABI u_strncat_nid_postfix(char16_t* destination, const char16_t* source, std::int32_t count) {
     if (count <= 0) return destination;
-    if (!destination || !source) GuestFault_nid_no_patch(__func__);
-    const auto endOffset = FindTerminatorOffset(destination, __func__);
-    auto units = ReadBounded(source, static_cast<std::size_t>(count), false, __func__);
-    units.push_back(0);
-    WriteUnits(destination + endOffset, units.data(), units.size(), __func__);
+    const auto end = End(destination, __func__);
+    const auto span = CopyString(destination + end, source, static_cast<std::size_t>(count), __func__);
+    if (!span.terminated) {
+        constexpr char16_t terminator = 0;
+        Icu::StoreGuestUnits(destination + end + span.units, &terminator, 1, __func__);
+    }
     return destination;
 }
 

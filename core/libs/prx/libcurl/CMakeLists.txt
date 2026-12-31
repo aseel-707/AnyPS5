@@ -73,14 +73,6 @@ if(APPLE)
     list(APPEND curlBackendOptions -DCMAKE_OSX_ARCHITECTURES:STRING=${curlBackendArchitectures} -DHAVE_POLL_FINE:BOOL=ON)
 endif()
 
-set(ANYPS5_CURL_CONFIGURE_SEED "" CACHE FILEPATH "Initial cache with curl's configure check results")
-if(ANYPS5_CURL_CONFIGURE_SEED)
-    get_filename_component(curlConfigureSeed "${ANYPS5_CURL_CONFIGURE_SEED}" ABSOLUTE BASE_DIR "${CMAKE_BINARY_DIR}")
-    if(EXISTS "${curlConfigureSeed}")
-        list(PREPEND curlBackendOptions -C ${curlConfigureSeed})
-    endif()
-endif()
-
 ExternalProject_Add(anyps5_curl_build
     SOURCE_DIR ${curlSourceDir}
     BINARY_DIR ${curlBackendDir}
@@ -115,9 +107,9 @@ endif()
 add_library(libcurl SHARED EXCLUDE_FROM_ALL
     Export.cpp
     src/CurlFiles.cpp
+    src/CurlFormat.cpp
     src/CurlSockets.cpp
     src/FormFree.cpp
-    src/MPrintf.cpp
 )
 if(WIN32)
     target_compile_definitions(libcurl PRIVATE FD_SETSIZE=1024)
@@ -153,7 +145,7 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libcurl>")
     endif()
 
-    set(curlTestTopics Utility Url SlistMime Options Handles Transfers MimeCallback Allocators Sockets MPrintf FormatStreams Https)
+    set(curlTestTopics Utility Url SlistMime Options Handles HandleReuse Transfers MimeCallback Allocators Sockets Format FormatStreams Https)
     foreach(test_topic IN LISTS curlTestTopics)
         set(test_name guest_curl_${test_topic}_tests)
         string(TOLOWER "${test_topic}" test_slug)
@@ -162,6 +154,9 @@ if(BUILD_TESTING)
         target_link_libraries(${test_name} PRIVATE libcurl libkernel libc)
         if(test_topic MATCHES "^(Transfers|MimeCallback)$")
             target_link_libraries(${test_name} PRIVATE anyps5_curl_backend)
+        endif()
+        if(test_topic STREQUAL "MimeCallback")
+            target_link_libraries(${test_name} PRIVATE zarchive)
         endif()
         if(test_topic STREQUAL "Transfers" AND WIN32)
             target_sources(${test_name} PRIVATE src/CurlFiles.cpp)

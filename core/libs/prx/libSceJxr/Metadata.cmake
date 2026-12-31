@@ -2,7 +2,6 @@ add_library(jxr_metadata_native STATIC
     src/MetadataGlue.c
     src/NativeMetadata.c)
 configure_jxr_native(jxr_metadata_native)
-target_include_directories(jxr_metadata_native BEFORE PRIVATE ${JXR_PATCHED_DIR})
 target_link_libraries(jxr_metadata_native PRIVATE jxr)
 target_sources(libSceJxr PRIVATE src/Metadata.cpp)
 target_link_libraries(libSceJxr PRIVATE jxr_metadata_native)
@@ -34,7 +33,7 @@ if(BUILD_TESTING)
         $<TARGET_FILE:libc> $<TARGET_FILE:libSceJxr> FreeDescMetadata_nid_postfix)
     add_test(NAME guest_jxr_metadata_patched COMMAND guest_jxr_metadata_tests
         ${LIBC_PATCHED} ${PATCHED_DIR}/libSceJxr.prx "XmDuKlVaRuo")
-    set_tests_properties(guest_jxr_metadata guest_jxr_metadata_patched PROPERTIES TIMEOUT 60)
+    set_tests_properties(guest_jxr_metadata guest_jxr_metadata_patched PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_jxr_metadata PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceJxr>")

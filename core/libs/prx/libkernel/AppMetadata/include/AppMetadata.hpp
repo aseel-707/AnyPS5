@@ -2,12 +2,6 @@
 #define CORE_LIBS_PRX_LIBKERNEL_APPMETADATA_INCLUDE_APPMETADATA_HPP
 
 #include <cstdint>
-#include <stdexcept>
-
-class AppMetadataNotFound final : public std::runtime_error {
-public:
-    AppMetadataNotFound() : std::runtime_error("param.json or param.sfo not found") {}
-};
 
 struct AppTitle {
     char value[128];
@@ -31,6 +25,7 @@ extern "C" {
 AppTitle GetAppTitle_nid_postfix();
 AppTitleId GetAppTitleId_nid_postfix();
 bool HasAppParamJson_nid_no_patch();
+bool HasAppMetadata_nid_no_patch();
 AppContentVersion GetAppContentVersion_nid_no_patch();
 bool GetAppCategoryType_nid_no_patch(std::uint32_t* categoryType);
 bool HasAppIcon_nid_postfix();

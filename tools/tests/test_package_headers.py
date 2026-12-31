@@ -9,7 +9,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import cpp_lexer
 import package_headers
 
 
@@ -302,8 +301,8 @@ class StripCommentsAndRawTests(unittest.TestCase):
         self.assertEqual(len(stripped), len(text))
 
     def test_blank_span_pads_every_line_of_a_multiline_span(self):
-        self.assertEqual(cpp_lexer.blank_span("abc\nde", " "), "   \n  ")
-        self.assertEqual(cpp_lexer.blank_span("/*x*/", " "), "     ")
+        self.assertEqual(package_headers._blank_span("abc\nde", 0, 6), "   \n  ")
+        self.assertEqual(package_headers._blank_span("/*x*/", 0, 5), "     ")
 
 
 class PackageHeadersPublicAndResolvedTests(unittest.TestCase):

@@ -10,8 +10,10 @@
 #include <filesystem>
 #include <fstream>
 #include <array>
+#include <atomic>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #ifndef _WIN32
 #include <sys/mman.h>
 #endif
@@ -24,6 +26,41 @@ static constexpr int ErrorBusy = static_cast<int>(0x80D90003);
 static constexpr int ErrorNotMounted = static_cast<int>(0x80D90004);
 static constexpr int ErrorGetStoreCountry = static_cast<int>(0x80D91000);
 static void Require(bool value) { if (!value) std::abort(); }
+
+static void QuerySpaceWhileFilesChange(const AppContentMountPoint& mount, const std::filesystem::path& directory) {
+    std::filesystem::create_directories(directory / "kept");
+    { std::ofstream file(directory / "kept" / "data.bin"); file << std::string(64 * 1024, 'k'); }
+    std::atomic<bool> stop = false;
+    std::atomic<unsigned> rounds = 0;
+    std::thread writer([&] {
+        while (!stop) {
+            for (int index = 0; index < 8; ++index) {
+                const auto folder = directory / ("part" + std::to_string(index));
+                std::error_code error;
+                std::filesystem::create_directory(folder, error);
+                { std::ofstream file(folder / "chunk.tmp"); file << "chunk"; }
+                { std::ofstream file(directory / ("chunk" + std::to_string(index))); file << "chunk"; }
+                std::filesystem::remove(directory / ("chunk" + std::to_string(index)), error);
+                std::filesystem::create_directory(directory / ("chunk" + std::to_string(index)), error);
+                std::filesystem::remove(directory / ("chunk" + std::to_string(index)), error);
+                std::filesystem::remove(folder / "chunk.tmp", error);
+                std::filesystem::remove(folder, error);
+            }
+            ++rounds;
+        }
+    });
+    while (rounds == 0) std::this_thread::yield();
+    const unsigned firstRound = rounds;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    for (unsigned queries = 0; queries < 20 || rounds < firstRound + 10 || std::chrono::steady_clock::now() < deadline; ++queries) {
+        std::size_t available = 0;
+        Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0);
+        Require(available <= 2048 - 64 && available >= 2048 - 64 - 16);
+    }
+    stop = true;
+    writer.join();
+    Require(sceAppContentDownloadDataFormat(&mount) == 0);
+}
 
 int main() {
     static std::array<std::byte, 64> process{};
@@ -86,6 +123,12 @@ int main() {
     Require(std::filesystem::create_directory(directory));
     std::filesystem::current_path(directory);
     std::filesystem::create_directories("app0/sce_sys");
+    {
+        std::ofstream param("app0/sce_sys/param.json", std::ios::binary);
+        param << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}},"downloadDataSize":0,)"
+              R"("userDefinedParam1":23566,"userDefinedParam2":-7,"userDefinedParam3":0,"userDefinedParam4":2147483647})";
+        Require(static_cast<bool>(param));
+    }
     AppContentInitParam init{};
     AppContentBootParam boot{};
     Require(sceAppContentInitialize(nullptr, &boot) == ErrorParameter);
@@ -109,30 +152,6 @@ int main() {
     Require(sceAppContentInitialize(&init, &boot) == 0);
     Require(boot.attr == 0);
     Require(sceAppContentInitialize(nullptr, nullptr) == ErrorBusy);
-    std::int32_t missingValue = 0x5a5a5a5a;
-    Require(sceAppContentAppParamGetInt(1, nullptr) == ErrorParameter);
-    Require(sceAppContentAppParamGetInt(5, &missingValue) == ErrorParameter);
-    for (std::uint32_t id = 1; id <= 4; ++id) {
-        errno = EBUSY;
-        Require(sceAppContentAppParamGetInt(id, &missingValue) == ErrorNotFound);
-        Require(errno == EBUSY);
-        Require(missingValue == 0x5a5a5a5a);
-    }
-    Require(sceAppContentAppParamGetInt(0, &missingValue) == 0 && missingValue == 3);
-    std::ofstream("app0/sce_sys/param.json", std::ios::binary) << "{";
-    bool malformed = false;
-    try {
-        sceAppContentAppParamGetInt(1, &missingValue);
-    } catch (const std::runtime_error& error) {
-        malformed = std::strcmp(error.what(), "unexpected end of param.json") == 0;
-    }
-    Require(malformed && missingValue == 3);
-    {
-        std::ofstream param("app0/sce_sys/param.json", std::ios::binary);
-        param << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}},"downloadDataSize":0,)"
-              R"("userDefinedParam1":23566,"userDefinedParam2":-7,"userDefinedParam3":0,"userDefinedParam4":2147483647})";
-        Require(static_cast<bool>(param));
-    }
     sdkVersion = 0x01400000;
     std::memcpy(process.data() + 16, &sdkVersion, sizeof(sdkVersion));
     Require(sceAppContentInitialize(nullptr, &boot) == 0);
@@ -237,6 +256,7 @@ int main() {
     Require(sceAppContentDownload2Expand(1024 * 1024) == 0);
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download2Mount, &download2Space) == 0);
     Require(download2Space == 2048);
+    QuerySpaceWhileFilesChange(download2Mount, download2Data);
     AppContentMountPoint download1Mount{};
     std::memcpy(download1Mount.data, "/download1", 11);
     const auto download1Data = ResolvePath_nid_no_patch("/download1");

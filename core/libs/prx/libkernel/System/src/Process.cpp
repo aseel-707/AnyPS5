@@ -15,6 +15,10 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/syscall.h>
+#include <sys/uio.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #endif
 #endif
 #if defined(__linux__) && defined(__x86_64__)
@@ -30,10 +34,10 @@
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
-#include "prx/libc/include/HostEnvironment.hpp"
 #include "prx/libc/include/HostExecutable.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
@@ -111,8 +115,79 @@ bool StoreGuestId(std::uint32_t* output) {
             return false;
         cursor = std::min(end, info.end);
     }
+    const GuestArena::HostWrite guard(output, sizeof(*output));
+    if (!guard.Open()) return false;
     constexpr std::uint32_t zero = 0;
-    return GuestCopyOut_nid_no_patch(output, &zero, sizeof(zero));
+#ifdef _WIN32
+    SIZE_T written = 0;
+    return WriteProcessMemory(GetCurrentProcess(), output, &zero, sizeof(zero), &written) != 0 && written == sizeof(zero);
+#elif defined(__linux__)
+    iovec local{const_cast<std::uint32_t*>(&zero), sizeof(zero)};
+    iovec remote{output, sizeof(zero)};
+    const int saved = errno;
+    const auto copied = ::process_vm_writev(::getpid(), &local, 1, &remote, 1, 0);
+    if (copied < 0 && errno == EFAULT) errno = saved;
+    return copied == static_cast<ssize_t>(sizeof(zero));
+#elif defined(__APPLE__)
+    return ::mach_vm_write(::mach_task_self(), reinterpret_cast<mach_vm_address_t>(output),
+        reinterpret_cast<vm_offset_t>(const_cast<std::uint32_t*>(&zero)), sizeof(zero)) == KERN_SUCCESS;
+#else
+    *output = zero;
+    return true;
+#endif
+}
+
+bool GuestRange(const void* pointer, std::size_t bytes) {
+    const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+    return start != 0 && bytes <= std::numeric_limits<std::uintptr_t>::max() - start;
+}
+
+bool ReadGuest(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!GuestRange(source, bytes)) return false;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+#ifdef _WIN32
+    SIZE_T copied = 0;
+    return ReadProcessMemory(GetCurrentProcess(), source, destination, bytes, &copied) != 0 && copied == bytes;
+#elif defined(__linux__)
+    iovec local{destination, bytes};
+    iovec remote{const_cast<void*>(source), bytes};
+    const int saved = errno;
+    const auto copied = ::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0);
+    if (copied < 0 && errno != EFAULT) throw std::runtime_error("credentials: process_vm_readv failed with errno " + std::to_string(errno));
+    errno = saved;
+    return copied >= 0 && static_cast<std::size_t>(copied) == bytes;
+#elif defined(__APPLE__)
+    mach_vm_size_t copied = 0;
+    return ::mach_vm_read_overwrite(::mach_task_self(), reinterpret_cast<mach_vm_address_t>(source), bytes,
+        reinterpret_cast<mach_vm_address_t>(destination), &copied) == KERN_SUCCESS && copied == bytes;
+#else
+    throw std::runtime_error("credentials: checked guest reads are not implemented on this host");
+#endif
+}
+
+bool WriteGuest(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!GuestRange(destination, bytes)) return false;
+    const GuestArena::HostWrite guard(destination, bytes);
+    if (!guard.Open()) return false;
+#ifdef _WIN32
+    SIZE_T copied = 0;
+    return WriteProcessMemory(GetCurrentProcess(), destination, source, bytes, &copied) != 0 && copied == bytes;
+#elif defined(__linux__)
+    iovec local{const_cast<void*>(source), bytes};
+    iovec remote{destination, bytes};
+    const int saved = errno;
+    const auto copied = ::process_vm_writev(::getpid(), &local, 1, &remote, 1, 0);
+    if (copied < 0 && errno != EFAULT) throw std::runtime_error("credentials: process_vm_writev failed with errno " + std::to_string(errno));
+    errno = saved;
+    return copied >= 0 && static_cast<std::size_t>(copied) == bytes;
+#elif defined(__APPLE__)
+    return ::mach_vm_write(::mach_task_self(), reinterpret_cast<mach_vm_address_t>(destination),
+        reinterpret_cast<vm_offset_t>(source), static_cast<mach_msg_type_number_t>(bytes)) == KERN_SUCCESS;
+#else
+    throw std::runtime_error("credentials: checked guest writes are not implemented on this host");
+#endif
 }
 
 std::atomic<std::uint32_t> gpoBits{0};
@@ -325,11 +400,9 @@ bool ExecProgramFound(std::string_view name, bool search, int& error, std::strin
 std::filesystem::path ExecConvertedTarget(const std::string& guest) {
     const auto own = HostExecutable::Own("exec");
     if (guest == ExecMainExecutable) return own;
-    const auto fail = [](const std::string& reason) { NotImplemented_nid_no_patch(("exec: " + reason).c_str()); };
     std::error_code error;
-    const auto name = std::filesystem::path(reinterpret_cast<const char8_t*>((HostExecutable::ConvertedName(guest, fail) + own.extension().string()).c_str()));
+    const auto name = std::filesystem::path(reinterpret_cast<const char8_t*>((HostExecutable::ConvertedName(guest, [](const std::string& reason) { NotImplemented_nid_no_patch(("exec: " + reason).c_str()); }) + own.extension().string()).c_str()));
     const auto target = own.parent_path() / name;
-    HostExecutable::RequireBeside(own.parent_path(), target, guest, fail);
     if (!std::filesystem::is_regular_file(target, error))
         NotImplemented_nid_no_patch((std::string("exec: ") + guest + " without its converted executable; relink with --executable " +
                                      std::string(guest.substr(ExecApplicationRoot.size())))
@@ -378,13 +451,48 @@ bool ExecWindowsImage(const std::filesystem::path& target) {
                                      char* const* environment) {
     constexpr wchar_t ParentVariable[] = L"ANYPS5_LOADEXEC_PARENT=";
     constexpr wchar_t SkipVariable[] = L"ANYPS5_LOADEXEC_ARGV_SKIP=";
+    const wchar_t* parentPrefix = ParentVariable;
+    const wchar_t* skipPrefix = SkipVariable;
+    const std::size_t parentPrefixLength = std::size(ParentVariable) - 1;
+    const std::size_t skipPrefixLength = std::size(SkipVariable) - 1;
     std::wstring command = HostExecutable::QuotedArgument(target.wstring());
     for (const auto& argument : arguments) {
         if (!command.empty()) command += L' ';
         command += HostExecutable::QuotedArgument(HostExecutable::Wide(argument, "exec"));
     }
     if (command.size() >= 32767) throw std::runtime_error("exec: command line is too long");
-    auto entries = HostEnvironment::BuildWindowsEnvironmentEntries(environment, !implicitEnvironment, "exec", HostEnvironment::LaunchKind::Replace);
+    std::vector<std::wstring> entries;
+    const std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> inherited(GetEnvironmentStringsW(), FreeEnvironmentStringsW);
+    if (!inherited) throw std::runtime_error("exec: cannot read the process environment");
+    for (const wchar_t* at = inherited.get(); *at;) {
+        const std::wstring entry(at);
+        at += entry.size() + 1;
+        entries.push_back(std::move(entry));
+    }
+    if (!implicitEnvironment) {
+        const auto name = [](const std::wstring& entry) {
+            const std::size_t separator = entry.find(L'=');
+            return separator == std::wstring::npos ? entry : entry.substr(0, separator);
+        };
+        for (std::size_t index = 0; environment[index] != nullptr; ++index) {
+            std::wstring replaced = HostExecutable::Wide(environment[index], "exec");
+            const std::wstring replacedName = name(replaced);
+            for (std::size_t existing = 0; existing < entries.size();) {
+                if (name(entries[existing]) == replacedName) {
+                    entries.erase(entries.begin() + existing);
+                    continue;
+                }
+                ++existing;
+            }
+            entries.push_back(std::move(replaced));
+        }
+    }
+    entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                 [parentPrefix, parentPrefixLength, skipPrefix, skipPrefixLength](const std::wstring& entry) {
+                                     return _wcsnicmp(entry.c_str(), parentPrefix, parentPrefixLength) == 0 ||
+                                            _wcsnicmp(entry.c_str(), skipPrefix, skipPrefixLength) == 0;
+                                 }),
+                  entries.end());
     std::unique_ptr<void, void (*)(HANDLE)> parent(nullptr, ExecCloseHandle);
     {
         HANDLE shared = nullptr;
@@ -423,9 +531,14 @@ bool ExecWindowsImage(const std::filesystem::path& target) {
     value << ParentVariable << std::hex << reinterpret_cast<std::uintptr_t>(parent.get());
     entries.push_back(value.str());
     entries.push_back(std::wstring(SkipVariable) + L"1");
-    auto block = HostEnvironment::EncodeWindowsEnvironmentBlock(std::move(entries));
+    std::sort(entries.begin(), entries.end(), [](const auto& left, const auto& right) { return _wcsicmp(left.c_str(), right.c_str()) < 0; });
+    std::vector<wchar_t> block;
+    for (const auto& entry : entries) {
+        block.insert(block.end(), entry.begin(), entry.end());
+        block.push_back(0);
+    }
+    block.push_back(0);
     const auto directory = HostExecutable::LaunchDirectory("exec");
-    LogFileRelease_nid_no_patch();
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(target.c_str(), command.data(), nullptr, nullptr, TRUE,
                         CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, block.data(), directory.c_str(),
@@ -483,7 +596,8 @@ int APS5_VABI getpid_nid_postfix(void) {
     return static_cast<int>(pid);
 }
 
-int APS5_VABI sceKernelGetProcessAbiType(int pid) {
+namespace {
+std::optional<int> GuestProcessAbiType(int pid) {
     if (pid == -1 || pid == getpid_nid_postfix()) return 1;
     if (pid == 0) return 0;
     if (pid > 0 && pid == getppid_nid_postfix()) return 1;
@@ -498,9 +612,18 @@ int APS5_VABI sceKernelGetProcessAbiType(int pid) {
         case 10:
             return 0;
         default:
-            *__error_nid_postfix() = errnoNoSuchProcess;
-            return SCE_KERNEL_ERROR_ESRCH;
+            return std::nullopt;
     }
+}
+}
+
+int APS5_VABI sceKernelGetProcessAbiType(int pid) {
+    const auto type = GuestProcessAbiType(pid);
+    if (!type) {
+        *__error_nid_postfix() = errnoNoSuchProcess;
+        return SCE_KERNEL_ERROR_ESRCH;
+    }
+    return *type;
 }
 
 int APS5_VABI getsid_nid_postfix(int pid) {
@@ -555,29 +678,36 @@ int APS5_VABI getppid_nid_postfix(void) {
 }
 
 int APS5_VABI sceKernelGetAppInfo(int pid, void* info) {
-    const bool own = pid == getpid_nid_postfix();
-    if (!own && pid != 0) {
+    const int savedErrno = errno;
+    const int self = getpid_nid_postfix();
+    const bool own = pid == self;
+    if (pid < 0 || !GuestProcessAbiType(pid)) {
         *__error_nid_postfix() = errnoNoSuchProcess;
         return SCE_KERNEL_ERROR_ESRCH;
     }
-    if (info == nullptr) return 0;
+    if (info == nullptr) {
+        errno = savedErrno;
+        return 0;
+    }
     constexpr std::size_t StructureBytes = 0x58;
     constexpr std::size_t TitleIdOffset = 0x10;
     constexpr std::size_t TitleIdBytes = 10;
+    constexpr std::size_t Attribute3Offset = 0x4c;
     constexpr std::size_t MarkerOffset = 0x50;
     std::uint8_t record[StructureBytes]{};
-    if (own) {
+    if (own && HasAppMetadata_nid_no_patch()) {
         const auto titleId = GetAppTitleId_nid_postfix();
         char field[TitleIdBytes] = {};
         std::strncpy(field, titleId.value, sizeof(field) - 1);
         const std::uint32_t appId = 1;
         std::memcpy(record, &appId, sizeof(appId));
         std::memcpy(record + TitleIdOffset, field, TitleIdBytes);
+        const std::uint32_t attribute3 = GetAppAttribute3_nid_no_patch();
+        std::memcpy(record + Attribute3Offset, &attribute3, sizeof(attribute3));
     }
     const std::uint32_t marker = 0xffffffffu;
     std::memcpy(record + MarkerOffset, &marker, sizeof(marker));
-    const int savedErrno = errno;
-    const bool written = GuestCopyOut_nid_no_patch(info, record, sizeof(record));
+    const bool written = WriteGuest(info, record, sizeof(record));
     errno = savedErrno;
     if (!written) return SCE_KERNEL_ERROR_EFAULT;
     return 0;
@@ -687,7 +817,7 @@ int WaitProcess_nid_no_patch(int pid, int* status, int options, GuestResourceUsa
     }
     if (reaped == -1) return -1;
     if (reaped == 0) return 0;
-    if (status != nullptr && !GuestCopyOut_nid_no_patch(status, &encoded, sizeof(encoded))) {
+    if (status != nullptr && !WriteGuest(status, &encoded, sizeof(encoded))) {
         *__error_nid_postfix() = guestFault;
         return -1;
     }
@@ -695,7 +825,7 @@ int WaitProcess_nid_no_patch(int pid, int* status, int options, GuestResourceUsa
         GuestResourceUsage resources{};
         resources.ru_utime = TimevalFromHundredNanoseconds(times.user);
         resources.ru_stime = TimevalFromHundredNanoseconds(times.kernel);
-        if (!GuestCopyOut_nid_no_patch(usage, &resources, sizeof(resources))) {
+        if (!WriteGuest(usage, &resources, sizeof(resources))) {
             *__error_nid_postfix() = guestFault;
             return -1;
         }
@@ -774,13 +904,13 @@ int WaitProcess_nid_no_patch(int pid, int* status, int options, GuestResourceUsa
 #endif
         encoded = WIFSTOPPED(encoded) ? ((encoded & ~0xff00) | (guestSignal << 8)) : ((encoded & ~0x7f) | guestSignal);
     }
-    if (status != nullptr && !GuestCopyOut_nid_no_patch(status, &encoded, sizeof(encoded))) {
+    if (status != nullptr && !WriteGuest(status, &encoded, sizeof(encoded))) {
         *__error_nid_postfix() = guestFault;
         return -1;
     }
     if (usage != nullptr) {
         const auto resources = ResourceUsage(native);
-        if (!GuestCopyOut_nid_no_patch(usage, &resources, sizeof(resources))) {
+        if (!WriteGuest(usage, &resources, sizeof(resources))) {
             *__error_nid_postfix() = guestFault;
             return -1;
         }
@@ -872,12 +1002,26 @@ int ExecProgram(const char* file, char* const* arguments, char* const* environme
         ::close(descriptor);
         return fail(errnoAccess);
     }
-    auto merged = HostEnvironment::BuildPosixEnvironment(entries, !implicitEnvironment, HostEnvironment::LaunchKind::Replace);
+    std::vector<std::string> merged;
+    if (!implicitEnvironment)
+        for (std::size_t index = 0; entries[index] != nullptr; ++index) merged.emplace_back(entries[index]);
+    for (std::size_t index = 0; environ[index] != nullptr; ++index) {
+        const std::string_view entry = environ[index];
+        const std::size_t separator = entry.find('=');
+        const std::string_view name = separator == std::string_view::npos ? entry : entry.substr(0, separator);
+        bool overridden = false;
+        for (const auto& guest : merged) {
+            const std::size_t guestSeparator = guest.find('=');
+            if ((guestSeparator == std::string::npos ? std::string_view(guest) : std::string_view(guest).substr(0, guestSeparator)) == name) {
+                overridden = true;
+                break;
+            }
+        }
+        if (!overridden) merged.emplace_back(environ[index]);
+    }
     std::vector<char*> replacement;
-    replacement.reserve(merged.size() + 1);
     for (auto& entry : merged) replacement.push_back(entry.data());
     replacement.push_back(nullptr);
-    LogFileRelease_nid_no_patch();
     fexecve(descriptor, arguments, replacement.data());
     const int replaced = errno;
     ::close(descriptor);
@@ -1089,7 +1233,10 @@ int APS5_VABI sceKernelUuidCreate(std::uint32_t* uuid) {
     value[6] = static_cast<std::uint8_t>(time >> 48);
     value[7] = static_cast<std::uint8_t>(((time >> 56) & 0x0fu) | 0x10u);
     std::memcpy(value.data() + 8, clockAndNode.data(), clockAndNode.size());
-    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) return SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) {
+        *__error_nid_postfix() = guestFault;
+        return SCE_KERNEL_ERROR_EFAULT;
+    }
     return 0;
 }
 
@@ -1272,7 +1419,7 @@ int APS5_VABI getrusage_nid_postfix(int who, GuestResourceUsage* usage) {
             throw std::system_error(errno, std::generic_category(), "getrusage: getrusage failed");
         result = ResourceUsage(native);
 #endif
-        if (!GuestCopyOut_nid_no_patch(usage, &result, sizeof(result))) {
+        if (!WriteGuest(usage, &result, sizeof(result))) {
             *__error_nid_postfix() = guestFault;
             return -1;
         }
@@ -1328,7 +1475,7 @@ int APS5_VABI getrusage_nid_postfix(int who, GuestResourceUsage* usage) {
 #endif
     result = ResourceUsage(native);
 #endif
-    if (!GuestCopyOut_nid_no_patch(usage, &result, sizeof(result))) {
+    if (!WriteGuest(usage, &result, sizeof(result))) {
         *__error_nid_postfix() = guestFault;
         return -1;
     }
@@ -1406,7 +1553,7 @@ int APS5_VABI getrlimit_nid_postfix(int resource, GuestResourceLimit* limit) {
     default:
         throw std::runtime_error("getrlimit: unsupported resource " + std::to_string(resource));
     }
-    if (!GuestCopyOut_nid_no_patch(limit, &result, sizeof(result))) {
+    if (!WriteGuest(limit, &result, sizeof(result))) {
         *__error_nid_postfix() = guestFault;
         return -1;
     }
@@ -1471,13 +1618,17 @@ int APS5_VABI sceKernelHasTrinityMode(void) {
 }
 
 void APS5_VABI sceKernelGetOperationMode(int* mode, int* submode) {
-    if (!mode || !submode)
-        throw std::invalid_argument("sceKernelGetOperationMode: null output");
+    constexpr int invalidMode = -1;
+    if (!mode || !GuestWritable_nid_no_patch(mode, sizeof(invalidMode)) ||
+        !GuestCopyOut_nid_no_patch(mode, &invalidMode, sizeof(invalidMode)))
+        GuestFault_nid_no_patch(__func__);
+    if (!submode || !GuestWritable_nid_no_patch(submode, sizeof(invalidMode)))
+        GuestFault_nid_no_patch(__func__);
     constexpr int guestMode = 2;
     constexpr int guestSubmode = 0;
-    if (!GuestCopyOut_nid_no_patch(mode, &guestMode, sizeof(guestMode)) ||
-        !GuestCopyOut_nid_no_patch(submode, &guestSubmode, sizeof(guestSubmode)))
-        throw std::invalid_argument("sceKernelGetOperationMode: output is not writable");
+    if (!GuestCopyOut_nid_no_patch(submode, &guestSubmode, sizeof(guestSubmode)) ||
+        !GuestCopyOut_nid_no_patch(mode, &guestMode, sizeof(guestMode)))
+        GuestFault_nid_no_patch(__func__);
 }
 
 int APS5_VABI seteuid_nid_postfix(std::uint32_t euid) {
@@ -1556,7 +1707,7 @@ int APS5_VABI setgroups_nid_postfix(int count, const std::uint32_t* groups) {
     std::vector<std::uint32_t> requested;
     if (count > 0) {
         requested.resize(static_cast<std::size_t>(count));
-        if (!GuestCopyIn_nid_no_patch(requested.data(), groups, requested.size() * sizeof(requested[0]))) {
+        if (!ReadGuest(requested.data(), groups, requested.size() * sizeof(requested[0]))) {
             *__error_nid_postfix() = errnoBadAddress;
             return -1;
         }
@@ -1585,7 +1736,7 @@ int APS5_VABI getgroups_nid_postfix(int capacity, std::uint32_t* groups) {
         *__error_nid_postfix() = errnoBadAddress;
         return -1;
     }
-    if (!GuestCopyOut_nid_no_patch(groups, supplementaryGroups.data(), supplementaryGroups.size() * sizeof(supplementaryGroups[0]))) {
+    if (!WriteGuest(groups, supplementaryGroups.data(), supplementaryGroups.size() * sizeof(supplementaryGroups[0]))) {
         *__error_nid_postfix() = errnoBadAddress;
         return -1;
     }

@@ -141,27 +141,6 @@ void InvalidDashFromCairo() {
     cairo_set_dash(context, dashes.data(), count, 0.0);
     CHECK(aps5_cairo_status(reinterpret_cast<cairo_t*>(context)) == CAIRO_STATUS_INVALID_DASH);
     cairo_destroy(context);
-
-    context = CreateContext();
-    const std::array<double, 2> allZero{0.0, 0.0};
-    cairo_set_dash(context, allZero.data(), 2, 0.0);
-    CHECK(aps5_cairo_status(reinterpret_cast<cairo_t*>(context)) == CAIRO_STATUS_INVALID_DASH);
-    cairo_destroy(context);
-
-    context = CreateContext();
-    cairo_set_dash(context, reinterpret_cast<const double*>(std::uintptr_t{0x10}), -1, 0.0);
-    const cairo_status_t negativeCountStatus = aps5_cairo_status(reinterpret_cast<cairo_t*>(context));
-    CHECK(negativeCountStatus == CAIRO_STATUS_NO_MEMORY || negativeCountStatus == CAIRO_STATUS_INVALID_DASH);
-    cairo_destroy(context);
-
-    context = CreateContext();
-    const std::array<double, 2> valid{5.0, 2.0};
-    cairo_set_dash(context, valid.data(), 2, 1.0);
-    CHECK(cairo_get_dash_count(context) == 2);
-    cairo_set_dash(context, reinterpret_cast<const double*>(std::uintptr_t{0x10}), 0, 0.0);
-    CHECK(cairo_get_dash_count(context) == 0);
-    CHECK(aps5_cairo_status(reinterpret_cast<cairo_t*>(context)) == CAIRO_STATUS_SUCCESS);
-    cairo_destroy(context);
 }
 
 struct GuardedDoubles {
@@ -230,6 +209,17 @@ void UnreadableDashTail() {
     cairo_set_dash(context, guarded.data, count + 1, 0.0);
     CHECK(errno == 71);
     CHECK(aps5_cairo_status(reinterpret_cast<cairo_t*>(context)) == CAIRO_STATUS_INVALID_DASH);
+    cairo_destroy(context);
+}
+
+void NegativeDashCount() {
+    const GuardedDoubles guarded(1);
+    CairoContext* context = CreateContext();
+    const auto calls = NotImplementedCalls_nid_no_patch();
+    EXPECT_REJECTED(cairo_set_dash(context, guarded.data, -1, 0.0));
+    CHECK(NotImplementedCalls_nid_no_patch() == calls + 1);
+    CHECK(aps5_cairo_status(reinterpret_cast<cairo_t*>(context)) == CAIRO_STATUS_SUCCESS);
+    CHECK(cairo_get_dash_count(context) == 0);
     cairo_destroy(context);
 }
 
@@ -408,6 +398,7 @@ int main() {
     LongDashes();
     InvalidDashFromCairo();
     UnreadableDashTail();
+    NegativeDashCount();
     ContextInError();
     std::puts("guest Cairo context guest pointer tests passed");
 }

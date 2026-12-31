@@ -59,27 +59,14 @@ constexpr std::array<bool, 256> MakeUserinfoLut() {
     return lut;
 }
 
-constexpr std::array<bool, 256> MakeUnreservedLut() {
-    std::array<bool, 256> lut{};
-    for (int c = 'a'; c <= 'z'; ++c) lut[c] = true;
-    for (int c = 'A'; c <= 'Z'; ++c) lut[c] = true;
-    for (int c = '0'; c <= '9'; ++c) lut[c] = true;
-    lut[static_cast<unsigned char>('-')] = true;
-    lut[static_cast<unsigned char>('_')] = true;
-    lut[static_cast<unsigned char>('.')] = true;
-    lut[static_cast<unsigned char>('~')] = true;
+constexpr std::array<bool, 256> MakeUnreservedLut(char marker) {
+    auto lut = MakeHostLut();
+    lut[static_cast<unsigned char>(marker)] = true;
     return lut;
 }
 
 constexpr std::array<bool, 256> MakeOldSdkUnescapeLut() {
-    std::array<bool, 256> lut{};
-    for (int c = 'a'; c <= 'z'; ++c) lut[c] = true;
-    for (int c = 'A'; c <= 'Z'; ++c) lut[c] = true;
-    for (int c = '0'; c <= '9'; ++c) lut[c] = true;
-    lut[static_cast<unsigned char>('*')] = true;
-    lut[static_cast<unsigned char>('-')] = true;
-    lut[static_cast<unsigned char>('.')] = true;
-    lut[static_cast<unsigned char>('_')] = true;
+    auto lut = MakeUnreservedLut('*');
     lut[static_cast<unsigned char>('+')] = true;
     return lut;
 }
@@ -95,7 +82,8 @@ constexpr std::array<std::int8_t, 256> MakeHexValLut() {
 
 constexpr auto kHostLut = MakeHostLut();
 constexpr auto kUserinfoLut = MakeUserinfoLut();
-constexpr auto kUnreservedLut = MakeUnreservedLut();
+constexpr auto kUnreservedLut = MakeUnreservedLut('~');
+constexpr auto kOldSdkUnreservedLut = MakeUnreservedLut('*');
 constexpr auto kOldSdkUnescapeLut = MakeOldSdkUnescapeLut();
 constexpr auto kHexValLut = MakeHexValLut();
 
@@ -388,33 +376,6 @@ bool WriteUriField(char* dst, std::string_view value) {
 
 }
 
-int buildUriFromFields(char* out, size_t* requiredSize, size_t capacity, bool opaque, std::uint16_t port,
-                       bool hasSchemePointer, std::string_view scheme, std::string_view username, std::string_view password,
-                       std::string_view hostname, std::string_view path, std::string_view query, std::string_view fragment,
-                       uint32_t option) {
-    std::string uri;
-    if (option & URI_BUILD_WITH_SCHEME && !scheme.empty()) uri.append(scheme).push_back(':');
-    if (!opaque) uri.append("//");
-    uri.append(username);
-    if (!password.empty()) uri.append(":").append(password);
-    if (!username.empty() || !password.empty()) uri.push_back('@');
-    uri.append(hostname);
-    if (option & URI_BUILD_WITH_PORT && port != 0) {
-        std::uint16_t defaultSchemePort = 0;
-        if (scheme.size() >= 5 && equalsIgnoreCase(scheme.substr(0, 5), "https")) defaultSchemePort = 443;
-        else if ((scheme.size() >= 4 && equalsIgnoreCase(scheme.substr(0, 4), "http")) || (scheme.size() >= 3 && equalsIgnoreCase(scheme.substr(0, 3), "ttp"))) defaultSchemePort = 80;
-        if (port != defaultSchemePort) uri.append(":").append(std::to_string(port));
-    }
-    if (option & URI_BUILD_WITH_PATH) uri.append(path);
-    if (option & URI_BUILD_WITH_QUERY) uri.append(query);
-    if (option & URI_BUILD_WITH_FRAGMENT) uri.append(fragment);
-    const size_t size = uri.size() + 1 + ((option & URI_BUILD_WITH_SCHEME) && hasSchemePointer && scheme.empty());
-    if (requiredSize && !HttpGuest::Store(requiredSize, size)) return ERROR_INVALID_VALUE;
-    if (!out) return 0;
-    if (capacity < size) return ERROR_OUT_OF_MEMORY;
-    return HttpGuest::CopyOut(out, uri.c_str(), uri.size() + 1) ? 0 : ERROR_INVALID_VALUE;
-}
-
 extern "C" {
 
 int APS5_VABI sceHttpUriBuild(char* out, size_t* requiredSize, size_t capacity, const SceHttpUriElement* element, uint32_t option) {
@@ -485,12 +446,14 @@ int APS5_VABI sceHttpUriEscape(char* out, size_t* require, size_t prepare, const
     if (!CopyGuestCString(in, source)) return ERROR_INVALID_VALUE;
 
     static constexpr char hex[] = "0123456789ABCDEF";
+    const bool legacy = source.find_first_of("~*") != std::string::npos && ApplicationCompiledSdkVersion() < 0x1000000;
+    const auto& unreserved = legacy ? kOldSdkUnreservedLut : kUnreservedLut;
     std::string escaped;
     size_t spanStart = 0;
     const size_t len = source.size();
     for (size_t i = 0; i < len; ++i) {
         const auto value = static_cast<unsigned char>(source[i]);
-        if (kUnreservedLut[value]) continue;
+        if (unreserved[value]) continue;
         if (escaped.empty()) escaped.reserve(len + 16);
         if (i > spanStart) escaped.append(source.data() + spanStart, i - spanStart);
         escaped.push_back('%');
@@ -507,14 +470,12 @@ int APS5_VABI sceHttpUriEscape(char* out, size_t* require, size_t prepare, const
 
 int APS5_VABI sceHttpUriUnescape(char* out, size_t* requiredSize, size_t capacity, const char* input) {
     if (!input || (!out && !requiredSize)) return ERROR_INVALID_VALUE;
-    std::string copied;
-    if (!CopyGuestCString(input, copied)) return ERROR_INVALID_VALUE;
+    std::string source;
+    if (!CopyGuestCString(input, source)) return ERROR_INVALID_VALUE;
 
-    const std::string_view source(copied);
-    bool hasPercent = false;
-    for (size_t index = 0; index < source.size(); ++index) {
+    const size_t firstPercent = source.find('%');
+    for (size_t index = firstPercent; index < source.size(); ++index) {
         if (source[index] != '%') continue;
-        hasPercent = true;
         if (source.size() - index < 3 ||
             kHexValLut[static_cast<unsigned char>(source[index + 1])] < 0 ||
             kHexValLut[static_cast<unsigned char>(source[index + 2])] < 0) {
@@ -537,32 +498,28 @@ int APS5_VABI sceHttpUriUnescape(char* out, size_t* requiredSize, size_t capacit
         }
     }
 
-    std::string decodedBuf;
-    const std::string* resultPtr = &copied;
-    if (hasPercent) {
-        decodedBuf.reserve(source.size());
-        size_t spanStart = 0;
-        for (size_t index = 0; index < source.size(); ++index) {
-            if (source[index] != '%') continue;
-            if (index > spanStart) decodedBuf.append(source.data() + spanStart, index - spanStart);
-            const auto hi = kHexValLut[static_cast<unsigned char>(source[index + 1])];
-            const auto lo = kHexValLut[static_cast<unsigned char>(source[index + 2])];
-            decodedBuf.push_back(static_cast<char>((hi << 4) | lo));
-            index += 2;
-            spanStart = index + 1;
+    if (firstPercent != std::string::npos) {
+        size_t write = firstPercent;
+        for (size_t read = firstPercent; read < source.size(); ++read) {
+            if (source[read] != '%') {
+                source[write++] = source[read];
+                continue;
+            }
+            const auto hi = kHexValLut[static_cast<unsigned char>(source[read + 1])];
+            const auto lo = kHexValLut[static_cast<unsigned char>(source[read + 2])];
+            source[write++] = static_cast<char>((hi << 4) | lo);
+            read += 2;
         }
-        if (source.size() > spanStart) decodedBuf.append(source.data() + spanStart, source.size() - spanStart);
-        resultPtr = &decodedBuf;
+        source.resize(write);
     }
-    const std::string& unescaped = *resultPtr;
     if (out) {
-        if (unescaped.size() >= capacity) {
-            if (capacity != 0 && !GuestCopyOut_nid_no_patch(out, unescaped.data(), capacity)) return ERROR_INVALID_VALUE;
+        if (source.size() >= capacity) {
+            if (capacity != 0 && !GuestCopyOut_nid_no_patch(out, source.data(), capacity)) return ERROR_INVALID_VALUE;
             return ERROR_OUT_OF_MEMORY;
         }
-        if (!GuestCopyOut_nid_no_patch(out, unescaped.c_str(), unescaped.size() + 1)) return ERROR_INVALID_VALUE;
+        if (!GuestCopyOut_nid_no_patch(out, source.c_str(), source.size() + 1)) return ERROR_INVALID_VALUE;
     }
-    const size_t size = unescaped.size() + 1;
+    const size_t size = source.size() + 1;
     if (requiredSize && !GuestCopyOut_nid_no_patch(requiredSize, &size, sizeof(size))) return ERROR_INVALID_VALUE;
     return 0;
 }
@@ -586,7 +543,7 @@ int APS5_VABI sceHttpUriMerge(char* merged_url, const char* url, const char* rel
     const size_t urlLength = std::min(urlView.size(), URI_MAX_LENGTH);
     const size_t relativeLength = std::min(relativeView.size(), URI_MAX_LENGTH);
     const size_t size = poolSize(base) + 2 + (urlLength + relativeLength) * 2;
-    if (require && !HttpGuest::Store(require, size)) return ERROR_INVALID_VALUE;
+    if (!ProbeSize(size, require)) return ERROR_INVALID_VALUE;
     if (!merged_url) return 0;
     if (prepare < size) return ERROR_OUT_OF_MEMORY;
 
@@ -606,9 +563,17 @@ int APS5_VABI sceHttpUriMerge(char* merged_url, const char* url, const char* rel
     if (!relativeView.empty() && relativeView[0] == '/') path.clear();
     path.append(relativeView.data(), std::min(relativeLength, URI_MAX_LENGTH - std::min(path.size(), URI_MAX_LENGTH)));
 
-    return buildUriFromFields(merged_url, nullptr, prepare - (urlLength + relativeLength + 1), base.opaque, base.port, true,
-                              base.scheme, base.username, base.password, base.hostname, path, {}, {},
-                              URI_BUILD_WITH_SCHEME | URI_BUILD_WITH_HOSTNAME | URI_BUILD_WITH_PORT | URI_BUILD_WITH_PATH | URI_BUILD_WITH_USERNAME | URI_BUILD_WITH_PASSWORD);
+    std::string scheme(base.scheme), username(base.username), password(base.password), hostname(base.hostname);
+    SceHttpUriElement element;
+    element.opaque = base.opaque;
+    element.scheme = scheme.data();
+    element.username = username.data();
+    element.password = password.data();
+    element.hostname = hostname.data();
+    element.path = path.data();
+    element.port = base.port;
+    return sceHttpUriBuild(merged_url, nullptr, prepare - (urlLength + relativeLength + 1), &element,
+        URI_BUILD_WITH_SCHEME | URI_BUILD_WITH_HOSTNAME | URI_BUILD_WITH_PORT | URI_BUILD_WITH_PATH | URI_BUILD_WITH_USERNAME | URI_BUILD_WITH_PASSWORD);
 }
 
 int APS5_VABI sceHttpUriParse(SceHttpUriElement* out, const char* src_url, void* pool, size_t* require, size_t prepare) {

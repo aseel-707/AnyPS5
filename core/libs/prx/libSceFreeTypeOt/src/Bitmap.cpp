@@ -7,14 +7,16 @@
 #include "prx/libSceFreeTypeOt/include/Bitmap.hpp"
 #include "prx/libSceFreeTypeOt/include/GlyphSlot.hpp"
 #include "prx/libSceFreeTypeOt/include/Memory.hpp"
+#include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+
+#include FT_BITMAP_H
 
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <stdexcept>
-#include <string>
 
 using namespace FreeType;
 
@@ -37,6 +39,32 @@ bool GuestCopyBytesOutPreservingErrno(void* destination, const void* source, std
     return ok;
 }
 
+int OwnRegisteredBitmap(GuestLibrary* library, GuestGlyphSlotRec* slot, const GuestGlyphSlotRec& record, const char* function) {
+    for (const auto& face : library->faces) {
+        if (&face->slot != slot) continue;
+        if (face->finalized || face->library != library || record.face != &face->rec || record.internal != face.get() ||
+            !face->host || !face->host->glyph || face->host->glyph->format != FT_GLYPH_FORMAT_BITMAP)
+            NotImplemented_nid_no_patch(function);
+        const FT_GlyphSlot host = face->host->glyph;
+        const auto& bitmap = host->bitmap;
+        if (record.bitmap.buffer != bitmap.buffer || record.bitmap.rows != bitmap.rows || record.bitmap.width != bitmap.width ||
+            record.bitmap.pitch != bitmap.pitch || record.bitmap.num_grays != bitmap.num_grays || record.bitmap.pixel_mode != bitmap.pixel_mode ||
+            record.bitmap.palette_mode != bitmap.palette_mode || record.bitmap.palette != bitmap.palette)
+            NotImplemented_nid_no_patch(function);
+        const int savedErrno = errno;
+        const GuestArena::HostWrite write(&slot->bitmap, sizeof(slot->bitmap));
+        const bool writable = write.Open() && GuestWritable_nid_no_patch(&slot->bitmap, sizeof(slot->bitmap));
+        errno = savedErrno;
+        if (!writable) NotImplemented_nid_no_patch(function);
+        const int error = FT_GlyphSlot_Own_Bitmap(host);
+        if (!error) {
+            slot->bitmap = {bitmap.rows, bitmap.width, bitmap.pitch, bitmap.buffer, bitmap.num_grays, bitmap.pixel_mode, bitmap.palette_mode, bitmap.palette};
+        }
+        return error;
+    }
+    NotImplemented_nid_no_patch(function);
+}
+
 std::int32_t CopyBitmap(GuestMemoryRec* memory, const GuestBitmap& source, GuestBitmap& target, const char* function, unsigned char*& allocatedBuffer) {
     allocatedBuffer = nullptr;
     if (!source.buffer) {
@@ -44,17 +72,17 @@ std::int32_t CopyBitmap(GuestMemoryRec* memory, const GuestBitmap& source, Guest
         return 0;
     }
     std::int64_t pitch = source.pitch;
-    if (pitch == IntMin) throw std::invalid_argument(std::string(function) + ": bitmap pitch overflow");
+    if (pitch == IntMin) NotImplemented_nid_no_patch(function);
     if (pitch < 0) pitch = -pitch;
     const std::int64_t size = pitch * static_cast<std::int32_t>(source.rows);
-    if (size > IntMax || size < IntMin) throw std::invalid_argument(std::string(function) + ": bitmap size overflow");
-    if (size > 0 && !memory) GuestFault_nid_no_patch(function);
+    if (size > IntMax || size < IntMin) NotImplemented_nid_no_patch(function);
+    if (size > 0 && !memory) NotImplemented_nid_no_patch(function);
     std::int32_t error = 0;
     auto* buffer = static_cast<unsigned char*>(OtMemQAlloc(memory, size, &error));
     if (!error) {
         if (size > 0 && !GuestCopyBytesInPreservingErrno(buffer, source.buffer, static_cast<std::size_t>(size))) {
             OtMemFree(memory, buffer);
-            GuestFault_nid_no_patch(function);
+            NotImplemented_nid_no_patch(function);
         }
         target = source;
         target.buffer = buffer;
@@ -71,17 +99,21 @@ int APS5_VABI sceFreeTypeOtGlyphSlotOwnBitmap_nid_no_patch(GuestGlyphSlotRec* sl
     const char* function = __func__;
     if (!slot) return 0;
     GuestGlyphSlotRec guestSlot{};
-    if (!GuestCopyBytesInPreservingErrno(&guestSlot, slot, sizeof(guestSlot))) GuestFault_nid_no_patch(function);
+    if (!GuestCopyBytesInPreservingErrno(&guestSlot, slot, sizeof(guestSlot))) NotImplemented_nid_no_patch(function);
     if (guestSlot.format != GlyphFormatBitmap) return 0;
+    auto* owner = static_cast<GuestLibrary*>(guestSlot.library);
+    const bool registered = FreeTypeIsRegisteredLibrary_nid_no_patch(owner);
+    if (registered != FreeTypeIsRegisteredBitmap_nid_no_patch(&slot->bitmap)) NotImplemented_nid_no_patch(function);
+    if (registered) return OwnRegisteredBitmap(owner, slot, guestSlot, function);
     auto* internal = static_cast<GuestSlotInternalRec*>(guestSlot.internal);
-    if (!internal) GuestFault_nid_no_patch(function);
+    if (!internal) NotImplemented_nid_no_patch(function);
     GuestSlotInternalRec guestInternal{};
-    if (!GuestCopyBytesInPreservingErrno(&guestInternal, internal, sizeof(guestInternal))) GuestFault_nid_no_patch(function);
+    if (!GuestCopyBytesInPreservingErrno(&guestInternal, internal, sizeof(guestInternal))) NotImplemented_nid_no_patch(function);
     if (guestInternal.flags & GlyphOwnBitmap) return 0;
     auto* library = static_cast<GuestBitmapLibrary*>(guestSlot.library);
-    if (!library) GuestFault_nid_no_patch(function);
+    if (!library) NotImplemented_nid_no_patch(function);
     GuestBitmapLibrary guestLibrary{};
-    if (!GuestCopyBytesInPreservingErrno(&guestLibrary, library, sizeof(guestLibrary))) GuestFault_nid_no_patch(function);
+    if (!GuestCopyBytesInPreservingErrno(&guestLibrary, library, sizeof(guestLibrary))) NotImplemented_nid_no_patch(function);
     GuestBitmap bitmap{};
     unsigned char* allocatedBuffer = nullptr;
     const std::int32_t error = CopyBitmap(guestLibrary.memory, guestSlot.bitmap, bitmap, function, allocatedBuffer);
@@ -92,14 +124,14 @@ int APS5_VABI sceFreeTypeOtGlyphSlotOwnBitmap_nid_no_patch(GuestGlyphSlotRec* sl
     errno = savedErrno;
     if (!updatedSlot) {
         if (allocatedBuffer) OtMemFree(guestLibrary.memory, allocatedBuffer);
-        GuestFault_nid_no_patch(function);
+        NotImplemented_nid_no_patch(function);
     }
     if (!GuestCopyBytesOutPreservingErrno(&internal->flags, &updatedFlags, sizeof(updatedFlags))) {
         savedErrno = errno;
         GuestCopyOut_nid_no_patch(&slot->bitmap, &guestSlot.bitmap, sizeof(guestSlot.bitmap));
         errno = savedErrno;
         if (allocatedBuffer) OtMemFree(guestLibrary.memory, allocatedBuffer);
-        GuestFault_nid_no_patch(function);
+        NotImplemented_nid_no_patch(function);
     }
     return 0;
 }

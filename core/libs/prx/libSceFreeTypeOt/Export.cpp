@@ -163,6 +163,10 @@ int APS5_VABI FT_Render_Glyph_Internal_nid_postfix(FreeType::GuestLibrary* libra
     return FT_Render_Glyph_nid_postfix(slot, renderMode);
 }
 
+int APS5_VABI FT_Set_Debug_Hook_nid_postfix() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI sceFreeTypeOtSetMMBlendCoordinates_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t count, const std::int64_t* coordinates) {
     return FreeTypeSetMMBlendCoordinates_nid_no_patch(face, count, coordinates);
 }

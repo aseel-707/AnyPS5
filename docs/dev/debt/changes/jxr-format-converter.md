@@ -18,12 +18,6 @@
 
 - [PKFormatConverter_Initialize](../../../core/libs/prx/libSceJxr/src/GlueHelpers.cpp) is not measured on a PS5; it follows pinned jxrlib [JXRGluePFC.c](https://github.com/4creators/jxrlib/blob/f7521879862b9085318e814c6157490dd9dbbdb4/jxrgluelib/JXRGluePFC.c#L2190-L2202): it calls the decoder's guest `GetPixelFormat`, initializes the target/callback, then stores the decoder on success. Its APS5 callback prototype and 96-byte converter record are inferred from pinned [JXRGlue.h](https://github.com/4creators/jxrlib/blob/f7521879862b9085318e814c6157490dd9dbbdb4/jxrgluelib/JXRGlue.h#L495-L563) and [JXRGlue.h](https://github.com/4creators/jxrlib/blob/f7521879862b9085318e814c6157490dd9dbbdb4/jxrgluelib/JXRGlue.h#L586-L607). Closes when: console ABI/layout are verified by attributable measurement or disassembly.
 
-- [PKCodecFactory_CreateDecoderFromFile](../../../core/libs/prx/libSceJxr/Export.cpp) is not measured on a PS5: it follows pinned jxrlib [JXRGlue.c](https://github.com/4creators/jxrlib/blob/f7521879862b9085318e814c6157490dd9dbbdb4/jxrgluelib/JXRGlue.c#L401-L431), resolving the extension via `GetImageDecodeIID`, opening the file through the confined guest file stream, creating and initializing the decoder, and setting `fStreamOwner` at offset 96. Unlike upstream, failed stream open, codec creation, or initialization cleans up the stream and decoder without leaking; null or invalid guest pointers throw `std::invalid_argument`. Closes when: console ABI and error handling are verified by measurement or disassembly.
-
-## change [Factories]
-
-- [Factories](../../../core/libs/prx/libSceJxr/Export.cpp) (libSceJxr) follow [JXRGlue.c](https://github.com/4creators/jxrlib/blob/f7521879862b9085318e814c6157490dd9dbbdb4/jxrgluelib/JXRGlue.c#L334-L480) with LP64 layouts of `PKFactory`, `PKCodecFactory` and `PKFormatConverter`; console layouts, slot order and the ignored `uVersion` are unverified except that `PKCodecFactory` is 40 bytes with `Release` at offset 0x20, as reported by BunnyFl from the firmware 13.42 disassembly of `PKCreateCodecFactory`. Slots hold the guest-ABI exports of the same names. Null output pointers throw `std::invalid_argument`. Closes when: the console's factory structures are disassembled or measured on a PS5
-
 ## remove remaining additional stubs
 
 ## change [allocateTileInfo]

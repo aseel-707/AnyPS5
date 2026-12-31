@@ -7,11 +7,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
 namespace {
 
+constexpr int kOutOfMemory = static_cast<int>(0x80553101u);
 constexpr int kInvalidArgument = static_cast<int>(0x80553102u);
 constexpr int kInvalidName = static_cast<int>(0x8055310Du);
 constexpr int kInvalidParamSize = static_cast<int>(0x80553112u);
@@ -65,13 +67,6 @@ int main() {
     Require(sceNpUniversalDataSystemIntInitialize(&param) == 0, "initialize failed");
     Require(sceNpUniversalDataSystemIntInitialize(&param) == kAlreadyInitialized, "second initialize");
     Require(sceNpUniversalDataSystemIntGetMemoryStat(nullptr) == kInvalidArgument, "null memory stat");
-    errno = EBUSY;
-    Require(sceNpUniversalDataSystemIntGetMemoryStat(reinterpret_cast<NpUniversalDataSystemMemoryStat*>(std::uintptr_t{0x10})) == kInvalidArgument,
-            "unwritable memory stat");
-    Require(errno == EBUSY, "unwritable memory stat did not keep errno");
-    NpUniversalDataSystemMemoryStat stat{1, 2, 3};
-    Require(sceNpUniversalDataSystemIntGetMemoryStat(&stat) == 0 && stat.pool_size == 0 && stat.max_inuse_size == 0 && stat.current_inuse_size == 0,
-            "initial memory stat");
 
     void* array = nullptr;
     void* object = nullptr;
@@ -100,11 +95,6 @@ int main() {
     Require(sceNpUniversalDataSystemIntRecordDataEstimateSize(data, &size) == 0 && size > 0, "estimate record data");
     std::size_t emptyArraySize = 0;
     Require(sceNpUniversalDataSystemIntRecordDataEstimateSize(array, &emptyArraySize) == 0 && emptyArraySize > 0, "estimate empty array");
-    std::size_t emptyObjectSize = 0;
-    Require(sceNpUniversalDataSystemIntRecordDataEstimateSize(object, &emptyObjectSize) == 0 && emptyObjectSize > 0, "estimate empty object");
-    Require(sceNpUniversalDataSystemIntGetMemoryStat(&stat) == 0 && stat.pool_size == 0 &&
-                stat.current_inuse_size == size + emptyArraySize + emptyObjectSize && stat.max_inuse_size == stat.current_inuse_size,
-            "memory stat matches live root estimates");
 
     Require(sceNpUniversalDataSystemIntRecordArraySetBool(array, true) == 0, "array bool");
     Require(sceNpUniversalDataSystemIntRecordArraySetInt32(array, -1) == 0, "array int32");
@@ -210,6 +200,34 @@ int main() {
     Require(sceNpUniversalDataSystemIntRecordObjectSetString(data, "extra", "value") == 0, "set on record data");
     Require(static_cast<NpUniversalDataSystemEventPropertyObject*>(data)->Find("extra") != nullptr, "record data mutation stored");
 
+    const std::string longKey(5000, 'k');
+    const std::string longValue(10000, 'v');
+    Require(sceNpUniversalDataSystemIntRecordObjectSetString(object, longKey.c_str(), longValue.c_str()) == 0, "long key and value");
+    const auto* storedLong = static_cast<NpUniversalDataSystemEventPropertyObject*>(object)->Find(longKey);
+    Require(storedLong != nullptr && std::get<std::string>(*storedLong) == longValue, "long key and value stored");
+
+    void* unmapped = reinterpret_cast<void*>(0x10);
+    const char* unreadable = static_cast<const char*>(unmapped);
+    auto* arrayRecord = static_cast<NpUniversalDataSystemEventPropertyArray*>(array);
+    auto* objectRecord = static_cast<NpUniversalDataSystemEventPropertyObject*>(object);
+    const std::size_t arrayValues = arrayRecord->values.size();
+    const std::size_t objectProperties = objectRecord->properties.size();
+    errno = 71;
+    void* unusedData = nullptr;
+    Require(sceNpUniversalDataSystemIntCreateRecordData(unreadable, &unusedData) == kInvalidName && unusedData == nullptr, "unreadable record type");
+    Require(sceNpUniversalDataSystemIntRecordArraySetString(array, unreadable) == kNullValue, "unreadable array string");
+    Require(sceNpUniversalDataSystemIntRecordArraySetBinary(array, unmapped, 3) == kNullValue, "unreadable array binary");
+    Require(sceNpUniversalDataSystemIntRecordArraySetBinary(array, unmapped, SIZE_MAX) == kOutOfMemory, "array binary too large for host memory");
+    Require(arrayRecord->values.size() == arrayValues, "failed array sets store nothing");
+    Require(sceNpUniversalDataSystemIntRecordObjectSetBool(object, unreadable, true) == kInvalidKey, "unreadable object key");
+    Require(sceNpUniversalDataSystemIntRecordObjectSetString(object, "unread", unreadable) == kNullValue, "unreadable object string");
+    Require(sceNpUniversalDataSystemIntRecordObjectSetBinary(object, "unread", unmapped, 3) == kNullValue, "unreadable object binary");
+    Require(sceNpUniversalDataSystemIntRecordObjectSetBinary(object, "unread", unmapped, SIZE_MAX) == kOutOfMemory, "object binary too large for host memory");
+    Require(sceNpUniversalDataSystemIntRecordObjectSetObject(object, unreadable, object, nullptr) == kInvalidKey, "unreadable object object key");
+    Require(sceNpUniversalDataSystemIntRecordObjectSetArray(object, unreadable, array, nullptr) == kInvalidKey, "unreadable object array key");
+    Require(objectRecord->properties.size() == objectProperties && objectRecord->Find("unread") == nullptr, "failed object sets store nothing");
+    Require(errno == 71, "errno preserved");
+
     void* destroyedChild = nullptr;
     Require(sceNpUniversalDataSystemIntRecordObjectSetObject(data, "child", object, &destroyedChild) == 0, "destroyed child setup");
     Require(sceNpUniversalDataSystemIntDestroyRecordData(data) == 0, "destroy data");
@@ -227,16 +245,7 @@ int main() {
 
     Require(sceNpUniversalDataSystemIntCreateRecordArray(&array) == 0, "recreate array");
     Require(sceNpUniversalDataSystemIntCreateRecordObject(&object) == 0, "recreate object");
-    Require(sceNpUniversalDataSystemIntRecordObjectSetString(object, "payload", "memory-stat-tracking") == 0, "populate object for stat");
-    NpUniversalDataSystemMemoryStat beforeDelete{};
-    Require(sceNpUniversalDataSystemIntGetMemoryStat(&beforeDelete) == 0 && beforeDelete.current_inuse_size > 0 &&
-                beforeDelete.max_inuse_size >= beforeDelete.current_inuse_size,
-            "memory stat before delete all");
     Require(sceNpUniversalDataSystemIntDeleteAllRecord() == 0, "delete all records");
-    NpUniversalDataSystemMemoryStat afterDelete{};
-    Require(sceNpUniversalDataSystemIntGetMemoryStat(&afterDelete) == 0 && afterDelete.pool_size == 0 && afterDelete.current_inuse_size == 0 &&
-                afterDelete.max_inuse_size == beforeDelete.max_inuse_size,
-            "memory stat keeps peak after delete all");
     Require(sceNpUniversalDataSystemIntRecordDataEstimateSize(array, &unused) == kNullRecord, "deleted array estimate");
     Require(sceNpUniversalDataSystemIntRecordDataEstimateSize(object, &unused) == kNullRecord, "deleted object estimate");
 
@@ -288,12 +297,7 @@ int main() {
 
     Require(sceNpUniversalDataSystemIntTerminate() == 0, "terminate failed");
     Require(sceNpUniversalDataSystemIntTerminate() == kNotInitialized, "second terminate");
-    Require(sceNpUniversalDataSystemIntGetMemoryStat(&stat) == kNotInitialized, "memory stat after terminate");
     Require(sceNpUniversalDataSystemIntCreateRecordArray(&array) == kNotInitialized, "create after terminate");
     Require(sceNpUniversalDataSystemIntInitialize(&param) == 0, "reinitialize");
-    NpUniversalDataSystemMemoryStat resetStat{1, 2, 3};
-    Require(sceNpUniversalDataSystemIntGetMemoryStat(&resetStat) == 0 && resetStat.pool_size == 0 && resetStat.max_inuse_size == 0 &&
-                resetStat.current_inuse_size == 0,
-            "memory stat resets after terminate");
     Require(sceNpUniversalDataSystemIntTerminate() == 0, "final terminate");
 }

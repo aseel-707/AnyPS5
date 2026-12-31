@@ -2,7 +2,6 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include <array>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 
@@ -42,10 +41,7 @@ bool IndexedIndirectStage(std::uint32_t stage) {
 
 template <std::size_t Words>
 bool Emit(std::uint32_t* cmdbuf, const std::array<std::uint32_t, Words>& packet, std::size_t first, std::size_t words) {
-    const int savedErrno = errno;
-    const bool written = GuestCopyOut_nid_no_patch(cmdbuf + first, packet.data() + first, words * sizeof(std::uint32_t));
-    errno = savedErrno;
-    return written;
+    return GuestCopyOut_nid_no_patch(cmdbuf + first, packet.data() + first, words * sizeof(std::uint32_t));
 }
 
 }

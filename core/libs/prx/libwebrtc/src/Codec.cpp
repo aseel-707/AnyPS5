@@ -374,4 +374,44 @@ bool APS5_VABI _ZNK7cricket5Codec8GetParamERKNSt8__sce_v212basic_stringIcNS1_11c
     return true;
 }
 
+WebRtcOptionalString* APS5_VABI _ZN6webrtc18GetFormatParameterERKNS_14SdpAudioFormatENSt8__sce_v217basic_string_viewIcNS3_11char_traitsIcEEEE_nid_postfix(
+    WebRtcOptionalString* result,
+    const WebRtcSdpAudioFormat* format,
+    const char* nameData,
+    std::size_t nameSize) {
+    constexpr const char* message = "GetFormatParameter requires valid arguments";
+    RequireWritable(result, sizeof(*result), message);
+    WebRtcSdpAudioFormat formatSnapshot{};
+    CopyInChecked(&formatSnapshot, format, sizeof(formatSnapshot), message);
+    const std::string key = ReadGuestStringView(nameData, nameSize, message);
+
+    const auto* formatParameters = reinterpret_cast<const WebRtcStringMap*>(
+        reinterpret_cast<std::uintptr_t>(format) + offsetof(WebRtcSdpAudioFormat, parameters));
+    const auto* endNode = reinterpret_cast<const WebRtcStringMapNode*>(
+        reinterpret_cast<std::uintptr_t>(formatParameters) + offsetof(WebRtcStringMap, root));
+    WebRtcGuestString matchedValue{};
+    bool found = false;
+    VisitMapNodes(formatSnapshot.parameters, endNode, message, [&](const WebRtcStringMapNode*, const WebRtcStringMapNode& node, std::size_t, bool) {
+        if (!found && ReadText(node.key, message) == key) {
+            matchedValue = node.value;
+            found = true;
+        }
+    });
+
+    WebRtcOptionalString output{};
+    if (!found) {
+        CopyOutChecked(result, &output, sizeof(output), message);
+        return result;
+    }
+
+    StringGuard valueGuard;
+    CopyString(matchedValue, valueGuard.value, message);
+    valueGuard.active = true;
+    output.value = valueGuard.value;
+    output.engaged = 1;
+    CopyOutChecked(result, &output, sizeof(output), message);
+    valueGuard.active = false;
+    return result;
+}
+
 }

@@ -37,8 +37,6 @@ int APS5_VABI sceFreeTypeOlFtaRemoveModuleOtvalid_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlCMapNew_nid_no_patch(const FreeType::GuestCMapClass* clazz, void* initData,
                                                const FreeType::GuestCharMapRec* charmap, FreeType::GuestCMap** output);
 void APS5_VABI sceFreeTypeOlCMapDone_nid_no_patch(FreeType::GuestCMap* cmap);
-void APS5_VABI sceFreeTypeOlDoneMemory_nid_no_patch(FreeType::GuestMemoryRec* memory);
-const void* APS5_VABI sceFreeTypeOlGetModuleInterface_nid_no_patch(void* library, const char* modName);
 
 int APS5_VABI sceFreeTypeOlAlloc_nid_postfix(FreeType::GuestMemoryRec* memory, std::int64_t size, void** output);
 void APS5_VABI sceFreeTypeOlFree_nid_postfix(FreeType::GuestMemoryRec* memory, void** block);

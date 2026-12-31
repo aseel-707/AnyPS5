@@ -1,3 +1,4 @@
+import bisect
 import functools
 import os
 import re
@@ -12,6 +13,7 @@ FORMS = ("base", "vop3", "dpp16", "dpp8")
 TEST_PATH = re.compile(r"/tests?/")
 COMMENT_OR_LITERAL = re.compile(r'//|/\*|["\']')
 _BRACE_OR_QUOTE = re.compile(r'[{}"\']')
+_QUOTE = re.compile(r'["\']')
 _RAW_PREFIX = re.compile(r"(?<![\w.])(?:u8|[uUL])?R$")
 _RAW_OPENING = re.compile(r'"([^ ()\\\s]{0,16})\(')
 _DECODE_PREFIX = re.compile(r"^(?:decode|lookup)")
@@ -19,7 +21,6 @@ _HEX_WORD = re.compile(r"\b0x([0-9a-fA-F]+)u?\b")
 _OPCODE_REF = re.compile(r"RdnaOpcode::(\w+)")
 _FAMILY_CASE = re.compile(r"case\s+RdnaInstructionFamily::(\w+)\s*:")
 _EXP_CASE = re.compile(r"case\s+RdnaInstructionFamily::EXP\s*:")
-_THROWING_CASES = re.compile(r"((?:case\s+RdnaOpcode::\w+\s*:\s*)+)\{?\s*throw\b")
 _STRING_LITERAL = re.compile(r'"((?:\\.|[^"\\])*)"')
 _WHITESPACE = re.compile(r"\s+")
 _ENUM_ENTRY = re.compile(r"(\w+)\s*=\s*(\d+)")
@@ -326,8 +327,7 @@ def translator_cases(files):
     names = set()
     for emit in ("emitScalar", "emitVector", "emitMemory", "emitInterpolation"):
         body = need(body_after(text, _emit_pattern(emit)), f"TranslationContext::{emit}()")
-        throwing = {name for group in _THROWING_CASES.findall(body) for name in case_names(group, "RdnaOpcode")}
-        names |= case_names(body, "RdnaOpcode") - throwing
+        names |= case_names(body, "RdnaOpcode")
     if not names:
         raise ScanError("no RdnaOpcode cases in the translator")
     if _EXP_CASE.search(text):
@@ -361,13 +361,32 @@ UNSUPPORTED_TYPES = re.compile(r"^throw\s+(?:\w+::)*(?:UnsupportedInstructionErr
 THROW = re.compile(r"""\bthrow\b(?:(?=((?<!\w)\d(?:'(?=[0-9A-Fa-f])|[\w.])*))\1|(?!(?<!\w)\d)[^;"']|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')*;""")
 
 
+def _literal_spans(source):
+    spans = []
+    position = 0
+    while (hit := _QUOTE.search(source, position)) is not None:
+        stop = skip_literal(source, hit.start())
+        spans.append((hit.start(), stop))
+        position = stop + 1
+    return spans
+
+
+def _inside_literal(spans, starts, position):
+    index = bisect.bisect_right(starts, position) - 1
+    return index >= 0 and spans[index][1] >= position
+
+
 def unsupported_throws(files):
     sites = []
     for path, raw in files.items():
         if not path.startswith(RECOMPILER) or TEST_PATH.search(path) or "throw" not in raw:
             continue
         text = strip_comments(raw)
+        spans = _literal_spans(text)
+        starts = [start for start, _ in spans]
         for m in THROW.finditer(text):
+            if _inside_literal(spans, starts, m.start()):
+                continue
             statement = m.group(0)
             if statement == "throw;":
                 continue

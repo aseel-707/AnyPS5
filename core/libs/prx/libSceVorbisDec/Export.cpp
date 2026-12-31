@@ -5,17 +5,15 @@
 
 #include <vorbis/vorbisfile.h>
 
-#include <atomic>
 #include <cerrno>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -38,10 +36,6 @@ static_assert(SEEK_SET == 0 && SEEK_CUR == 1 && SEEK_END == 2);
 
 namespace {
 
-constexpr int MinDecodePriority = 20;
-constexpr int DefaultDecodePriority = 40;
-constexpr int MaxDecodePriority = 100;
-
 struct Handle {
     std::recursive_mutex mutex;
     bool cleared = false;
@@ -49,8 +43,6 @@ struct Handle {
     void* datasource = nullptr;
     GuestCallbacks callbacks{};
     std::vector<GuestInfo> infos;
-    std::atomic<int> decodePriority{DefaultDecodePriority};
-    std::atomic<int> lastDecodeError{0};
     void* floatArena = nullptr;
     std::size_t floatArenaBytes = 0;
     std::vector<float*> floatChannelPtrs;
@@ -66,99 +58,6 @@ struct Handle {
             ov_clear(&file);
         }
     }
-};
-
-bool CopyOutPreserveErrno(void* dst, const void* src, std::size_t bytes) {
-    const int savedErrno = errno;
-    const bool ok = GuestCopyOut_nid_no_patch(dst, src, bytes);
-    errno = savedErrno;
-    return ok;
-}
-
-template <typename TResult>
-TResult RecordDecodeResult(Handle& handle, TResult result) {
-    handle.lastDecodeError.store(result < 0 ? static_cast<int>(result) : 0, std::memory_order_relaxed);
-    return result;
-}
-
-class DecodeScheduler {
-    struct Waiter {
-        int priority = DefaultDecodePriority;
-        std::uint64_t sequence = 0;
-        bool granted = false;
-        std::condition_variable ready;
-    };
-
-    std::mutex mutex;
-    bool busy = false;
-    std::uint64_t nextSequence = 0;
-    std::vector<Waiter*> waiters;
-
-public:
-    void Acquire(int priority) {
-        std::unique_lock lock(mutex);
-        if (!busy && waiters.empty()) {
-            busy = true;
-            return;
-        }
-        Waiter waiter;
-        waiter.priority = priority;
-        waiter.sequence = nextSequence++;
-        waiters.push_back(&waiter);
-        waiter.ready.wait(lock, [&] { return waiter.granted; });
-    }
-
-    void Release() {
-        const std::lock_guard lock(mutex);
-        if (waiters.empty()) {
-            busy = false;
-            return;
-        }
-        auto best = waiters.begin();
-        for (auto it = std::next(best); it != waiters.end(); ++it) {
-            if ((*it)->priority > (*best)->priority ||
-                ((*it)->priority == (*best)->priority && (*it)->sequence < (*best)->sequence)) {
-                best = it;
-            }
-        }
-        Waiter* winner = *best;
-        waiters.erase(best);
-        winner->granted = true;
-        winner->ready.notify_one();
-    }
-};
-
-DecodeScheduler& Scheduler() {
-    static auto* scheduler = new DecodeScheduler;
-    return *scheduler;
-}
-
-class DecodeSlot {
-    bool owned = false;
-
-    static std::uint32_t& ActiveDepth() {
-        thread_local std::uint32_t depth = 0;
-        return depth;
-    }
-
-public:
-    explicit DecodeSlot(int priority) {
-        auto& depth = ActiveDepth();
-        if (depth == 0) {
-            Scheduler().Acquire(priority);
-            owned = true;
-        }
-        ++depth;
-    }
-
-    ~DecodeSlot() {
-        auto& depth = ActiveDepth();
-        --depth;
-        if (owned) Scheduler().Release();
-    }
-
-    DecodeSlot(const DecodeSlot&) = delete;
-    DecodeSlot& operator=(const DecodeSlot&) = delete;
 };
 
 void ReleaseFloatArena(Handle& handle) {
@@ -228,22 +127,6 @@ auto WithHandle(const void* vf, const char* function, TCall call) {
     return call(closed);
 }
 
-template <typename TCall>
-auto WithDecode(const void* vf, const char* function, TCall call) {
-    RequireFile(vf, function);
-    if (const std::shared_ptr<Handle> handle = Find(vf)) {
-        const DecodeSlot slot(handle->decodePriority.load(std::memory_order_relaxed));
-        const std::lock_guard handleLock(handle->mutex);
-        if (!handle->cleared) {
-            const auto result = RecordDecodeResult(*handle, call(*handle));
-            SyncInfos(*handle);
-            return result;
-        }
-    }
-    Handle closed;
-    return call(closed);
-}
-
 std::size_t ReadSource(void* buffer, std::size_t size, std::size_t count, void* source) {
     const auto* handle = static_cast<const Handle*>(source);
     return handle->callbacks.read_func(buffer, size, count, handle->datasource);
@@ -281,6 +164,13 @@ bool CopyGuestIn(void* destination, const void* source, std::size_t size) {
     return ok;
 }
 
+bool ReadableGuest(const void* source, std::size_t size) {
+    const int saved = errno;
+    const bool ok = GuestReadable_nid_no_patch(source, size);
+    errno = saved;
+    return ok;
+}
+
 bool CopyGuestOut(void* destination, const void* source, std::size_t size) {
     const int saved = errno;
     const bool ok = GuestCopyOut_nid_no_patch(destination, source, size);
@@ -309,7 +199,7 @@ std::int64_t ReadPcm(void* vf, const char* function, char* buffer, int length, i
         target = hostBuffer.data();
     }
     int localBitstream = 0;
-    const std::int64_t result = WithDecode(vf, function, [&](Handle& handle) -> std::int64_t {
+    const std::int64_t result = WithHandle(vf, function, [&](Handle& handle) -> std::int64_t {
         return call(handle, target, bitstream ? &localBitstream : nullptr);
     });
     if (result > 0) {
@@ -325,12 +215,21 @@ extern "C" {
 
 int APS5_VABI sceVorbisDecOpenCallbacks(void* datasource, void* vf, const char* initial, std::int64_t ibytes, GuestCallbacks callbacks) {
     RequireFile(vf, __func__);
+    if (initial && ibytes > 0) {
+        if (static_cast<std::uint64_t>(ibytes) > std::numeric_limits<std::size_t>::max()) return OV_EFAULT;
+        if (!ReadableGuest(initial, static_cast<std::size_t>(ibytes))) return OV_EFAULT;
+    }
     if (initial && (ibytes < std::numeric_limits<long>::min() || ibytes > std::numeric_limits<long>::max())) {
         throw std::runtime_error(std::string(__func__) + ": an initial byte count outside the host long range is not implemented");
     }
     std::vector<char> initialCopy;
     if (initial && ibytes > 0) {
-        initialCopy.resize(static_cast<std::size_t>(ibytes));
+        try {
+            initialCopy.resize(static_cast<std::size_t>(ibytes));
+        } catch (const std::bad_alloc&) {
+            if (!ReadableGuest(initial, static_cast<std::size_t>(ibytes))) return OV_EFAULT;
+            throw;
+        }
         if (!CopyGuestIn(initialCopy.data(), initial, initialCopy.size())) return OV_EFAULT;
     }
     Take(vf).reset();
@@ -408,35 +307,23 @@ int APS5_VABI sceVorbisDecCrossLap(void* first, void* second) {
     OggVorbis_File* fromFile = activeFrom ? &activeFrom->file : &closedFrom.file;
     OggVorbis_File* toFile = second == first ? fromFile : activeTo ? &activeTo->file : &closedTo.file;
     const int result = ov_crosslap(fromFile, toFile);
-    if (activeFrom) {
-        RecordDecodeResult(*activeFrom, result);
-        SyncInfos(*activeFrom);
-    }
-    if (activeTo && activeTo != activeFrom) {
-        RecordDecodeResult(*activeTo, result);
-        SyncInfos(*activeTo);
-    }
+    if (activeFrom) SyncInfos(*activeFrom);
+    if (activeTo && activeTo != activeFrom) SyncInfos(*activeTo);
     return result;
 }
 
-int APS5_VABI sceVorbisDecGetDecodePriority(void* vf, int* priority) {
-    if (!vf || !priority) return OV_EINVAL;
-    const std::shared_ptr<Handle> handle = Find(vf);
-    if (!handle) return OV_EINVAL;
-    const int value = handle->decodePriority.load(std::memory_order_relaxed);
-    if (!CopyOutPreserveErrno(priority, &value, sizeof(value))) return OV_EFAULT;
+int APS5_VABI sceVorbisDecGetDecodePriority(void) {
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI sceVorbisDecGetLastDecodeError(void* vf) {
-    if (!vf) return OV_EINVAL;
-    const std::shared_ptr<Handle> handle = Find(vf);
-    if (!handle) return OV_EINVAL;
-    return handle->lastDecodeError.load(std::memory_order_relaxed);
+int APS5_VABI sceVorbisDecGetLastDecodeError(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceVorbisDecHalfrate(void* vf, int flag) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_halfrate(&handle.file, flag)); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_halfrate(&handle.file, flag); });
 }
 
 int APS5_VABI sceVorbisDecHalfrateP(void* vf) {
@@ -451,19 +338,19 @@ GuestInfo* APS5_VABI sceVorbisDecInfo(void* vf, int link) {
 }
 
 int APS5_VABI sceVorbisDecPcmSeek(void* vf, std::int64_t position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_pcm_seek(&handle.file, position)); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_pcm_seek(&handle.file, position); });
 }
 
 int APS5_VABI sceVorbisDecPcmSeekLap(void* vf, std::int64_t position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_pcm_seek_lap(&handle.file, position)); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_pcm_seek_lap(&handle.file, position); });
 }
 
 int APS5_VABI sceVorbisDecPcmSeekPage(void* vf, std::int64_t position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_pcm_seek_page(&handle.file, position)); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_pcm_seek_page(&handle.file, position); });
 }
 
 int APS5_VABI sceVorbisDecPcmSeekPageLap(void* vf, std::int64_t position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_pcm_seek_page_lap(&handle.file, position)); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_pcm_seek_page_lap(&handle.file, position); });
 }
 
 std::int64_t APS5_VABI sceVorbisDecPcmTell(void* vf) {
@@ -475,11 +362,11 @@ std::int64_t APS5_VABI sceVorbisDecPcmTotal(void* vf, int link) {
 }
 
 int APS5_VABI sceVorbisDecRawSeek(void* vf, std::int64_t position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_raw_seek(&handle.file, position)); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_raw_seek(&handle.file, position); });
 }
 
 int APS5_VABI sceVorbisDecRawSeekLap(void* vf, std::int64_t position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_raw_seek_lap(&handle.file, position)); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_raw_seek_lap(&handle.file, position); });
 }
 
 std::int64_t APS5_VABI sceVorbisDecRawTell(void* vf) {
@@ -510,7 +397,7 @@ std::int64_t APS5_VABI sceVorbisDecReadFloat(void* vf, float*** pcmChannels, int
     float** guestChannels = nullptr;
     int localBitstream = 0;
     bool copyOutFailed = false;
-    const std::int64_t result = WithDecode(vf, __func__, [&](Handle& handle) -> std::int64_t {
+    const std::int64_t result = WithHandle(vf, __func__, [&](Handle& handle) -> std::int64_t {
         float** localChannels = nullptr;
         const std::int64_t decoded = ov_read_float(&handle.file, pcmChannels ? &localChannels : nullptr, samples, bitstream ? &localBitstream : nullptr);
         if (decoded <= 0 || !pcmChannels || !localChannels) return decoded;
@@ -580,11 +467,8 @@ std::int64_t APS5_VABI sceVorbisDecSerialNumber(void* vf, int link) {
     return WithHandle(vf, __func__, [&](Handle& handle) -> std::int64_t { return ov_serialnumber(&handle.file, link); });
 }
 
-int APS5_VABI sceVorbisDecSetDecodePriority(void* vf, int priority) {
-    if (!vf || priority < MinDecodePriority || priority > MaxDecodePriority) return OV_EINVAL;
-    const std::shared_ptr<Handle> handle = Find(vf);
-    if (!handle) return OV_EINVAL;
-    handle->decodePriority.store(priority, std::memory_order_relaxed);
+int APS5_VABI sceVorbisDecSetDecodePriority(void) {
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -593,19 +477,19 @@ std::int64_t APS5_VABI sceVorbisDecStreams(void* vf) {
 }
 
 int APS5_VABI sceVorbisDecTimeSeek(void* vf, double position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_time_seek(&handle.file, position)); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_time_seek(&handle.file, position); });
 }
 
 int APS5_VABI sceVorbisDecTimeSeekLap(void* vf, double position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_time_seek_lap(&handle.file, position)); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_time_seek_lap(&handle.file, position); });
 }
 
 int APS5_VABI sceVorbisDecTimeSeekPage(void* vf, double position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_time_seek_page(&handle.file, position)); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_time_seek_page(&handle.file, position); });
 }
 
 int APS5_VABI sceVorbisDecTimeSeekPageLap(void* vf, double position) {
-    return WithHandle(vf, __func__, [&](Handle& handle) { return RecordDecodeResult(handle, ov_time_seek_page_lap(&handle.file, position)); });
+    return WithHandle(vf, __func__, [&](Handle& handle) { return ov_time_seek_page_lap(&handle.file, position); });
 }
 
 double APS5_VABI sceVorbisDecTimeTell(void* vf) {

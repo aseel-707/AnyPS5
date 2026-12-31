@@ -9,13 +9,13 @@
         "cnvalias": "include",
         "ulayout": "include",
         "uemoji": "include",
-        "unames": "include",
         "normalization": "include",
         "misc": "include",
         "curr_tree": "include",
         "rbnf_tree": "include",
         "curr_supplemental": "include",
         "zone_tree": "include",
-        "zone_supplemental": "include"
+        "zone_supplemental": "include",
+        "unames": "include"
     }
 }
