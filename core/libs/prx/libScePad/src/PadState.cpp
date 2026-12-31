@@ -56,6 +56,7 @@ namespace {
         std::array<std::uint8_t, 2> liveTriggerEffects{};
         std::array<std::uint8_t, 2> liveTriggerStatuses{};
         bool liveTriggerStatusValid = false;
+        std::array<std::uint8_t, 2> reportedTriggers{};
         std::deque<QueuedInput> queue;
         PadInputState queueBase;
         bool queueBaseRead = true;
@@ -212,6 +213,7 @@ void Pad::Initialize() {
         }
     }
     for (auto& slot : slots) {
+        slot.reportedTriggers.fill(0);
         slot.liveTriggerEffects.fill(0);
         slot.liveTriggerStatuses.fill(0);
         slot.liveTriggerStatusValid = false;
@@ -297,6 +299,7 @@ void FillData(PadData& data, PadSlot& slot, const PadInputState& state, std::uin
     };
     data.analog_buttons_l2 = trigger(state.analogButtonsL2, 0x100);
     data.analog_buttons_r2 = trigger(state.analogButtonsR2, 0x200);
+    slot.reportedTriggers = {data.analog_buttons_l2, data.analog_buttons_r2};
 
     const auto [accel, gyro, orientation] = FuseMotion(slot, state, fuseTime);
     data.orientation_x = orientation.x;
@@ -500,6 +503,7 @@ void ApplyRecording(PadData& data, std::uint64_t now) {
         data.right_stick_y = replayed->sticks[3];
         data.analog_buttons_l2 = replayed->triggers[0];
         data.analog_buttons_r2 = replayed->triggers[1];
+        slots[0].reportedTriggers = replayed->triggers;
     }
     if (recordedAt && now < *recordedAt) return;
     recordedAt = now;
@@ -599,6 +603,8 @@ void Pad::ReadState(int port, PadData& data) {
         }
         ApplyRecording(data, now);
     }
+    if (withdrawn) slot.reportedTriggers.fill(0);
+    else slot.reportedTriggers = {data.analog_buttons_l2, data.analog_buttons_r2};
 }
 
 PadData Pad::ReadState(int port) {
@@ -623,6 +629,7 @@ int Pad::Read(PadData* data, int num, int port) {
         if (hasCommands) InjectedCommands().TakeTransitions(now);
         slot.queue.clear();
         FillWithdrawnData(data[0], slot);
+        slot.reportedTriggers.fill(0);
         return 1;
     }
     if (slot.queue.empty()) {
@@ -906,6 +913,7 @@ void Pad::SetConnected(int port, bool connected) {
     slot.pressedSinceRead = 0;
     slot.pressedAnalogL2 = 0;
     slot.pressedAnalogR2 = 0;
+    slot.reportedTriggers.fill(0);
     slot.orientation = Quat{};
     slot.lastFuseTime = 0;
     ForgetGyroBias(slot);
@@ -1083,8 +1091,12 @@ extern "C" void PadGetTriggerEffectState_nid_postfix(int port, std::int32_t* sta
     std::lock_guard lock(stateMutex);
     auto& slot = slots[port];
     if (!slot.liveTriggerStatusValid) {
-        states[0] = 0;
-        states[1] = 0;
+        const bool enabled = slot.connected && !slot.state.intercepted && !slot.output.triggerDisabled;
+        for (std::size_t i = 0; i < slot.reportedTriggers.size(); ++i) {
+            const auto& request = slot.output.trigger[i];
+            const bool fired = enabled && request.valid && request.mode == 2 && slot.reportedTriggers[i] == 255;
+            states[i] = fired ? triggerState(2, 2) : 0;
+        }
         return;
     }
     states[0] = triggerState(slot.liveTriggerEffects[0], slot.liveTriggerStatuses[0]);
