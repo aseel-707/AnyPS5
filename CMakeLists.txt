@@ -1375,6 +1375,21 @@ if(BUILD_TESTING)
         add_test(NAME benchmark_compare COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_benchmark_compare.py)
         set_tests_properties(benchmark_compare PROPERTIES TIMEOUT 30)
+        add_test(NAME experiment_log COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_experiment_log.py)
+        set_tests_properties(experiment_log PROPERTIES TIMEOUT 30)
+        add_test(NAME screenshot_metrics COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_screenshot_metrics.py)
+        set_tests_properties(screenshot_metrics PROPERTIES TIMEOUT 30)
+        add_test(NAME bad_draw_finder COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_bad_draw_finder.py)
+        set_tests_properties(bad_draw_finder PROPERTIES TIMEOUT 30)
+        add_test(NAME experiment_runner COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_experiment_runner.py)
+        set_tests_properties(experiment_runner PROPERTIES TIMEOUT 30)
+        add_test(NAME find_cause COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_find_cause.py)
+        set_tests_properties(find_cause PROPERTIES TIMEOUT 30)
         add_test(NAME frame_replay_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_report.py)
         set_tests_properties(frame_replay_report PROPERTIES TIMEOUT 30)
