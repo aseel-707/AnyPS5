@@ -97,6 +97,8 @@ void SetAngularVelocityDeadband(bool enabled);
 void SetAngularVelocityBiasCorrection(int port, bool enabled);
 void SetConnected(int port, bool connected);
 bool IsConnected(int port);
+void SetCoPilot(int port, bool enabled);
+bool IsCoPilot(int port);
 PadConnection Connection(int port);
 bool IsPortOpen(int port);
 bool OpenPort(int port);

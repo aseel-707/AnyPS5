@@ -1,8 +1,11 @@
 #include "prx/libSceAudioOut/include/AudioOut2.hpp"
+#include "prx/libSceAudioOut/include/InventoryExports.hpp"
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "AudioOut2Internal.hpp"
@@ -13,6 +16,8 @@ static constexpr int SCE_AUDIO_OUT2_ERROR_ALREADY_INITIALIZED = static_cast<int>
 static constexpr int SCE_AUDIO_OUT2_ERROR_NOT_INITIALIZED = static_cast<int>(0x80268006);
 
 static std::atomic<bool> g_chatEnabled{false};
+static std::mutex g_debugStateLock;
+static std::array<std::uint8_t, 8> g_debugStateLoudness{};
 
 extern "C" {
 
@@ -74,8 +79,42 @@ int APS5_VABI sceAudioOut2SetSystemDebugState(const AudioOut2SystemDebugStatePar
     if ((guestParam.debug_state_id == DebugStateIdLoudness || guestParam.debug_state_id == DebugStateIdTwo) && guestParam.param == nullptr) return ErrorInvalidPointer;
     if (guestParam.debug_state_id == DebugStateIdTwo && guestParam.param_size == LoudnessParamSize) return ErrorDebugStateTwo;
     if (guestParam.debug_state_id != DebugStateIdLoudness || guestParam.param_size != LoudnessParamSize) return SCE_AUDIO_OUT2_ERROR_INVALID_PARAM;
+    std::array<std::uint8_t, LoudnessParamSize> payload{};
+    const int savedPayloadErrno = errno;
+    const bool payloadRead = GuestCopyIn_nid_no_patch(payload.data(), guestParam.param, payload.size());
+    errno = savedPayloadErrno;
+    if (!payloadRead) return ErrorInvalidPointer;
+    {
+        std::lock_guard lock(g_debugStateLock);
+        g_debugStateLoudness = payload;
+    }
     AUDIOOUT2_TRACE("t=%.3f SetSystemDebugState: debug state %u recorded; the host has no system mix to apply it to\n", AudioOut2TraceSeconds(), guestParam.debug_state_id);
     return 0;
+}
+
+int APS5_VABI sceAudioOut2GetSystemDebugState(AudioOut2SystemDebugStateParam* param) {
+    constexpr int ErrorInvalidPointer = static_cast<int>(0x8026800C);
+    constexpr std::uint32_t DebugStateIdLoudness = 1;
+    constexpr std::size_t LoudnessParamSize = 8;
+    if (!AudioOut2IsInitialized_nid_no_patch()) return SCE_AUDIO_OUT2_ERROR_NOT_INITIALIZED;
+    if (param == nullptr) return ErrorInvalidPointer;
+    AudioOut2SystemDebugStateParam guestParam{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&guestParam, param, sizeof(guestParam));
+    errno = savedErrno;
+    if (!copied) return ErrorInvalidPointer;
+    if (guestParam.debug_state_id != DebugStateIdLoudness) return SCE_AUDIO_OUT2_ERROR_INVALID_PARAM;
+    if (guestParam.param == nullptr) return ErrorInvalidPointer;
+    if (guestParam.param_size != LoudnessParamSize) return SCE_AUDIO_OUT2_ERROR_INVALID_PARAM;
+    std::array<std::uint8_t, LoudnessParamSize> payload{};
+    {
+        std::lock_guard lock(g_debugStateLock);
+        payload = g_debugStateLoudness;
+    }
+    const int savedOutErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(guestParam.param, payload.data(), payload.size());
+    errno = savedOutErrno;
+    return written ? 0 : ErrorInvalidPointer;
 }
 
 int APS5_VABI sceAudioOut2EnableChat(void) {

@@ -632,6 +632,11 @@ int traceLimit() {
         } \
     } while (0)
 
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
 template <typename T>
 bool readGuest(const T* source, T& destination) {
     if (source == nullptr) return false;
@@ -1200,6 +1205,15 @@ static bool parse_dir_name(const SceSaveDataDirName* name, std::string* dirName)
     }
     dirName->assign(localName.data, static_cast<std::size_t>(nameEnd - localName.data));
     return valid_dir_name(*dirName);
+}
+
+static int check_title_id(const void* titleId) {
+    if (titleId == nullptr) return SAVE_DATA_OK;
+    const ErrnoGuard errnoGuard;
+    SceSaveDataTitleId localTitle{};
+    if (!readGuest(static_cast<const SceSaveDataTitleId*>(titleId), localTitle)) return SAVE_DATA_ERROR_PARAMETER;
+    return std::strncmp(localTitle.data, GetAppTitleId_nid_postfix().value, sizeof(localTitle.data)) == 0
+        ? SAVE_DATA_OK : SAVE_DATA_ERROR_NOT_FOUND;
 }
 
 static bool running_title(const SceSaveDataTitleId* titleId) {
@@ -2972,19 +2986,28 @@ int APS5_VABI sceSaveDataCheckBackupData(const SaveDataCheckBackupData* check) {
     return rc;
 }
 
-int APS5_VABI sceSaveDataCheckBackupDataForCdlg(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataCheckBackupDataForCdlg(const SaveDataCheckBackupData* check) {
+    const ErrnoGuard errnoGuard;
+    std::string dir = "(null)";
+    const int rc = checkBackupData(check, &dir);
+    SAVEDATA_TRACE("checkBackupDataForCdlg dir=%s -> 0x%08x", dir.c_str(), static_cast<unsigned>(rc));
+    return rc;
 }
 
-int APS5_VABI sceSaveDataCheckBackupDataInternal(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataCheckBackupDataInternal(const SaveDataCheckBackupData* check) {
+    const ErrnoGuard errnoGuard;
+    std::string dir = "(null)";
+    const int rc = checkBackupData(check, &dir);
+    SAVEDATA_TRACE("checkBackupDataInternal dir=%s -> 0x%08x", dir.c_str(), static_cast<unsigned>(rc));
+    return rc;
 }
 
-int APS5_VABI sceSaveDataCheckBackupDataLight(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataCheckBackupDataLight(const SaveDataCheckBackupData* check) {
+    const ErrnoGuard errnoGuard;
+    std::string dir = "(null)";
+    const int rc = checkBackupData(check, &dir);
+    SAVEDATA_TRACE("checkBackupDataLight dir=%s -> 0x%08x", dir.c_str(), static_cast<unsigned>(rc));
+    return rc;
 }
 
 int APS5_VABI sceSaveDataCheckCloudData(void) {
@@ -3054,9 +3077,12 @@ int APS5_VABI sceSaveDataDeleteUser(void) {
     return 0;
 }
 
-int APS5_VABI sceSaveDataDirNameSearchInternal(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataDirNameSearchInternal(const SaveDataDirNameSearchCond* cond, SaveDataDirNameSearchResult* result) {
+    const ErrnoGuard errnoGuard;
+    SearchTrace trace;
+    const int rc = dirNameSearch(cond, result, &trace);
+    SAVEDATA_TRACE("dirNameSearchInternal user=%d pattern=%.*s hit=%u set=%u -> 0x%08x", trace.readable ? trace.user_id : -1, static_cast<int>(sizeof(SceSaveDataDirName::data)), trace.named ? trace.name.data : "(all)", trace.hit_num, trace.set_num, static_cast<unsigned>(rc));
+    return rc;
 }
 
 int APS5_VABI sceSaveDataDownload(void) {
@@ -3247,9 +3273,8 @@ int APS5_VABI sceSaveDataInitialize2(const void* init) {
     return sceSaveDataInitialize3(init);
 }
 
-int APS5_VABI sceSaveDataInitializeForCdlg(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataInitializeForCdlg(const void* init) {
+    return sceSaveDataInitialize3(init);
 }
 
 int APS5_VABI sceSaveDataIsDeletingUsbDb(void) {
@@ -3291,14 +3316,48 @@ int APS5_VABI sceSaveDataMount5() {
     return 0;
 }
 
-int APS5_VABI sceSaveDataMountInternal(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+static int mountPs4Variant(const SaveDataMountPs4* mount, SaveDataMountResult* mountResult) {
+    const int savedErrno = errno;
+    SaveDataMountPs4 localMount{};
+    if (!readGuest(mount, localMount) || mountResult == nullptr || localMount.dir_name == nullptr) {
+        errno = savedErrno;
+        return SAVE_DATA_ERROR_PARAMETER;
+    }
+    if (g_initializations == 0) {
+        errno = savedErrno;
+        return SAVE_DATA_ERROR_NOT_INITIALIZED;
+    }
+    constexpr uint32_t supportedAccessModes = SAVE_DATA_MOUNT_MODE_RDONLY | SAVE_DATA_MOUNT_MODE_RDWR | SAVE_DATA_MOUNT_MODE_CREATE | SAVE_DATA_MOUNT_MODE_CREATE2;
+    if ((localMount.mount_mode & supportedAccessModes) == 0) {
+        errno = savedErrno;
+        return SAVE_DATA_ERROR_PARAMETER;
+    }
+    if (const int rc = check_title_id(localMount.title_id); rc != SAVE_DATA_OK) {
+        errno = savedErrno;
+        return rc;
+    }
+    SaveDataMount3 converted{};
+    converted.user_id = localMount.user_id;
+    converted.dir_name = localMount.dir_name;
+    converted.blocks = localMount.blocks;
+    converted.mount_mode = localMount.mount_mode;
+    const int rc = mount3(&converted, mountResult);
+    errno = savedErrno;
+    return rc;
 }
 
-int APS5_VABI sceSaveDataMountSys(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataMountInternal(const SaveDataMountPs4* mount, SaveDataMountResult* mountResult) {
+    const ErrnoGuard errnoGuard;
+    const int rc = mountPs4Variant(mount, mountResult);
+    SAVEDATA_TRACE("mountInternal -> 0x%08x", static_cast<unsigned>(rc));
+    return rc;
+}
+
+int APS5_VABI sceSaveDataMountSys(const SaveDataMountPs4* mount, SaveDataMountResult* mountResult) {
+    const ErrnoGuard errnoGuard;
+    const int rc = mountPs4Variant(mount, mountResult);
+    SAVEDATA_TRACE("mountSys -> 0x%08x", static_cast<unsigned>(rc));
+    return rc;
 }
 
 int APS5_VABI sceSaveDataRebuildDatabase(void) {
@@ -3371,9 +3430,12 @@ int APS5_VABI sceSaveDataRestoreBackupData(const SaveDataRestoreBackupData* rest
     return rc;
 }
 
-int APS5_VABI sceSaveDataRestoreBackupDataForCdlg(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataRestoreBackupDataForCdlg(const SaveDataRestoreBackupData* restore) {
+    const ErrnoGuard errnoGuard;
+    std::string dir = "(null)";
+    const int rc = restoreBackupData(restore, &dir);
+    SAVEDATA_TRACE("restoreBackupDataForCdlg dir=%s -> 0x%08x", dir.c_str(), static_cast<unsigned>(rc));
+    return rc;
 }
 
 int APS5_VABI sceSaveDataRestoreLoadSaveDataMemory(void) {
@@ -3397,8 +3459,13 @@ int APS5_VABI sceSaveDataSetSaveDataLibraryUser(void) {
 }
 
 int APS5_VABI sceSaveDataShutdownStart(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    std::lock_guard lock(g_slots_mutex);
+    if (g_initializations == 0) {
+        return SAVE_DATA_ERROR_NOT_INITIALIZED;
+    }
+    g_convertProgress = 0.0f;
+    g_backupProgress = 0.0f;
+    return SAVE_DATA_OK;
 }
 
 int APS5_VABI sceSaveDataSupportedFakeBrokenStatus(void) {
@@ -3411,9 +3478,15 @@ int APS5_VABI sceSaveDataSyncCloudList(void) {
     return 0;
 }
 
-int APS5_VABI sceSaveDataUmountSys(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSaveDataUmountSys(const SaveDataMountPoint* mountPoint) {
+    const ErrnoGuard errnoGuard;
+    if (g_initializations == 0) {
+        return SAVE_DATA_ERROR_NOT_INITIALIZED;
+    }
+    std::string point = "(null)";
+    const int rc = unmountMountPoint(mountPoint, &point, false);
+    SAVEDATA_TRACE("umountSys point=%s -> 0x%08x", point.c_str(), static_cast<unsigned>(rc));
+    return rc;
 }
 
 static int umountWithBackup(const SaveDataMountPoint* mount_point, std::string* tracePoint) {
@@ -3488,7 +3561,7 @@ int APS5_VABI sceSaveDataInitialize(const void* init) {
 int APS5_VABI sceSaveDataMount(const SaveDataMountPs4* mount, SaveDataMountResult* mount_result) {
     SaveDataMountPs4 localMount{};
     if (!readGuest(mount, localMount) || mount_result == nullptr || localMount.dir_name == nullptr) return SAVE_DATA_ERROR_PARAMETER;
-    if (localMount.title_id != nullptr) NotImplemented_nid_no_patch("sceSaveDataMount of another title's save data");
+    if (const int rc = check_title_id(localMount.title_id); rc != SAVE_DATA_OK) return rc;
     SaveDataMount3 converted{};
     converted.user_id = localMount.user_id;
     converted.dir_name = localMount.dir_name;

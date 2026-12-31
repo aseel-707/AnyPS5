@@ -1,4 +1,5 @@
 #include "prx/libSceAudioOut/include/AudioOut2.hpp"
+#include "prx/libSceAudioOut/include/InventoryExports.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +14,7 @@ static constexpr int SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT = static_cast<int>(0x
 
 static std::mutex g_usersLock;
 static AudioOut2UserHandle g_nextUser = 1;
+static AudioOut2UserHandle g_mainUser = 0;
 static std::unordered_set<AudioOut2UserHandle> g_users;
 
 static bool CopyUserOutput_nid_no_patch(void* destination, const void* value, std::size_t size) {
@@ -59,6 +61,38 @@ int APS5_VABI sceAudioOut2UserCreateEx(uint32_t user_id, const void* attributes,
 int APS5_VABI sceAudioOut2UserDestroy(AudioOut2UserHandle handle) {
     std::lock_guard lock(g_usersLock);
     g_users.erase(handle);
+    if (g_mainUser == handle) g_mainUser = 0;
+    return 0;
+}
+
+int APS5_VABI sceAudioOut2GetMainUserHandle(AudioOut2UserHandle* handle) {
+    constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
+    if (!handle) return ErrorInvalidParam;
+    std::lock_guard lock(g_usersLock);
+    bool created = false;
+    AudioOut2UserHandle mainHandle = g_mainUser;
+    if (mainHandle == 0 || !g_users.contains(mainHandle)) {
+        if (g_nextUser == std::numeric_limits<AudioOut2UserHandle>::max())
+            throw std::runtime_error("AudioOut2: user handles exhausted");
+        mainHandle = g_nextUser;
+        g_users.insert(mainHandle);
+        created = true;
+    }
+    bool copied = false;
+    try {
+        copied = CopyUserOutput_nid_no_patch(handle, &mainHandle, sizeof(mainHandle));
+    } catch (...) {
+        if (created) g_users.erase(mainHandle);
+        throw;
+    }
+    if (!copied) {
+        if (created) g_users.erase(mainHandle);
+        return ErrorInvalidParam;
+    }
+    if (created) {
+        ++g_nextUser;
+        g_mainUser = mainHandle;
+    }
     return 0;
 }
 

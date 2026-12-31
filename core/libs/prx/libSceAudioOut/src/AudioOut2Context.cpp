@@ -1,4 +1,5 @@
 #include "prx/libSceAudioOut/include/AudioOut2.hpp"
+#include "prx/libSceAudioOut/include/InventoryExports.hpp"
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -77,6 +78,28 @@ static Clock::time_point Now(const AudioOut2Context& context) {
 
 static std::mutex g_contextsLock;
 static std::unordered_map<AudioOut2ContextHandle, std::shared_ptr<AudioOut2Context>> g_contexts;
+static AudioOut2ContextHandle g_loContextHandle = 0;
+
+void AudioOut2SetLoContextHandle(AudioOut2ContextHandle ctx) {
+    std::lock_guard lock(g_contextsLock);
+    g_loContextHandle = ctx;
+}
+
+void AudioOut2ClearLoContextHandle(AudioOut2ContextHandle ctx) {
+    std::lock_guard lock(g_contextsLock);
+    if (g_loContextHandle == ctx) g_loContextHandle = 0;
+}
+
+AudioOut2ContextHandle AudioOut2GetLoContextHandle() {
+    std::lock_guard lock(g_contextsLock);
+    if (g_loContextHandle == 0) return 0;
+    const auto found = g_contexts.find(g_loContextHandle);
+    if (found == g_contexts.end()) {
+        g_loContextHandle = 0;
+        return 0;
+    }
+    return g_loContextHandle;
+}
 
 std::shared_ptr<AudioOut2Context> AudioOut2FindContext(AudioOut2ContextHandle ctx) {
     std::lock_guard lock(g_contextsLock);
@@ -467,6 +490,8 @@ int APS5_VABI sceAudioOut2ContextCreate(const AudioOut2ContextParam* params, voi
     });
     context->hostGain = HostGainRamp(AUDIO_OUT2_SAMPLE_RATE / 100, HostVolumeGain_nid_no_patch());
     context->padSpeakerFallbackGain = padSpeakerFallbackGain;
+    context->params = guestParams;
+    context->bufferSize = buffer_size;
     context->grain = guestParams.num_grains ? guestParams.num_grains : AUDIO_OUT2_DEFAULT_GRAIN;
     context->queueCapacity = std::min(std::max(guestParams.queue_depth, 1u), UNPUBLISHED_QUEUE_LEVEL - 2) + 1;
     context->playHead = Clock::now();
@@ -500,6 +525,7 @@ int APS5_VABI sceAudioOut2ContextDestroy(AudioOut2ContextHandle ctx) try {
         if (found == g_contexts.end()) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
         context = std::move(found->second);
         g_contexts.erase(found);
+        if (g_loContextHandle == ctx) g_loContextHandle = 0;
     }
     SDL_AudioDeviceID device = 0;
     {
@@ -674,6 +700,28 @@ int APS5_VABI sceAudioOut2ContextBedWrite(AudioOut2ContextHandle ctx, uint64_t a
     if (!AudioOut2FindContext(ctx)) return ErrorInvalidParam;
     NotImplemented_nid_no_patch(__func__);
     return 0;
+}
+
+int APS5_VABI sceAudioOut2GetDebugMemoryInfo(AudioOut2DebugMemoryInfo* info) {
+    constexpr int ErrorNotInitialized = static_cast<int>(0x80268006);
+    constexpr int ErrorInvalidPointer = static_cast<int>(0x8026800C);
+    if (!AudioOut2IsInitialized_nid_no_patch()) return ErrorNotInitialized;
+    if (!info) return ErrorInvalidPointer;
+    AudioOut2DebugMemoryInfo result{};
+    {
+        std::lock_guard lock(g_contextsLock);
+        result.liveContexts = static_cast<std::uint32_t>(g_contexts.size());
+        for (const auto& [handle, context] : g_contexts) {
+            result.totalContextMemoryBytes += context->bufferSize != 0
+                ? context->bufferSize
+                : CONTEXT_MEMORY_BASE + CONTEXT_MEMORY_PER_PORT * context->params.max_ports;
+        }
+    }
+    result.livePorts = AudioOut2CountLivePorts();
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(info, &result, sizeof(result));
+    errno = savedErrno;
+    return copied ? 0 : ErrorInvalidPointer;
 }
 
 }

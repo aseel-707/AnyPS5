@@ -662,6 +662,53 @@ struct AudioOutSystemState {
 };
 static_assert(sizeof(AudioOutSystemState) == 32);
 
+struct AudioOutHandleStatusInfo {
+    std::int32_t handle;
+    std::int32_t type;
+    std::uint32_t channels;
+    std::uint32_t samplingFreq;
+    std::uint32_t samplesNum;
+    std::int32_t volume;
+    std::uint32_t active;
+    std::uint32_t reserved;
+};
+
+struct AudioOutExSystemInfo {
+    std::uint32_t supportedModesMask;
+    std::uint32_t activeMode;
+    std::uint32_t reserved[6];
+};
+
+struct AudioOutExOutputInfo {
+    std::uint32_t activeMode;
+    std::uint32_t activeTarget;
+    std::uint32_t reserved[6];
+};
+
+struct AudioOutSysHdmiMonitorInfo {
+    std::uint32_t supportedModesMask;
+    std::uint32_t reserved[7];
+};
+
+struct AudioOutSysSystemInfo {
+    std::uint32_t supportedModesMask;
+    std::uint32_t activeMode;
+    std::uint32_t reserved[6];
+};
+
+struct AudioOutSysOutputInfo {
+    std::uint32_t activeMode;
+    std::uint32_t activeTarget;
+    std::uint32_t reserved[6];
+};
+
+struct AudioOut2DebugMemoryInfo {
+    std::uint32_t liveContexts;
+    std::uint32_t livePorts;
+    std::size_t totalContextMemoryBytes;
+    std::uint64_t reserved[2];
+};
+
 struct Audio3dOpenParameters {
     std::uint64_t size_this;
     std::uint32_t granularity;

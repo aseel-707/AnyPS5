@@ -97,6 +97,8 @@ struct AudioOut2Port {
     AudioOut2StereoGain objectGain;
     std::uint64_t dataSets = 0;
     std::uint64_t attributeTraces = 0;
+    AudioOut2PortParam params{};
+    bool registered = false;
 };
 
 struct AudioOut2Context {
@@ -152,10 +154,16 @@ struct AudioOut2Context {
     bool destroyed = false;
     std::atomic<std::uint32_t> publishedQueueLevel{0};
     std::optional<std::chrono::steady_clock::time_point> clockForTest;
+    AudioOut2ContextParam params{};
+    std::size_t bufferSize = 0;
 };
 
 std::shared_ptr<AudioOut2Context> AudioOut2FindContext(AudioOut2ContextHandle ctx);
 void AudioOut2DestroyAllContexts();
+void AudioOut2SetLoContextHandle(AudioOut2ContextHandle ctx);
+void AudioOut2ClearLoContextHandle(AudioOut2ContextHandle ctx);
+AudioOut2ContextHandle AudioOut2GetLoContextHandle();
+std::uint32_t AudioOut2CountLivePorts();
 
 // Mixes every port of the context that carries PCM data into out (stereo float, frames frames), summing
 // onto the zeroed buffer. Returns the number of ports mixed.

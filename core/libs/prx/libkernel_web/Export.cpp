@@ -26,9 +26,8 @@ int APS5_VABI __sys_debug_init_nid_disambig1_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI __sys_dl_get_info_nid_disambig1_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI __sys_dl_get_info_nid_disambig1_nid_postfix(KernelModule handle, ModuleInfo* info) {
+    return GuestDlGetInfo_nid_no_patch(handle, info);
 }
 
 int APS5_VABI __sys_dl_get_info_2_nid_disambig1_nid_postfix() {
@@ -36,9 +35,8 @@ int APS5_VABI __sys_dl_get_info_2_nid_disambig1_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI __sys_dl_get_list_nid_disambig1_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI __sys_dl_get_list_nid_disambig1_nid_postfix(KernelModule* handles, std::size_t count, std::size_t* actual) {
+    return GuestDlGetList_nid_no_patch(handles, count, actual);
 }
 
 int APS5_VABI __sys_dl_get_metadata_nid_disambig1_nid_postfix() {
@@ -46,9 +44,8 @@ int APS5_VABI __sys_dl_get_metadata_nid_disambig1_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI __sys_dynlib_get_info2_nid_disambig1_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI __sys_dynlib_get_info2_nid_disambig1_nid_postfix(KernelModule handle, ModuleInfo* info) {
+    return GuestDynlibGetInfo2_nid_no_patch(handle, info);
 }
 
 int APS5_VABI __sys_dynlib_get_info_for_libdbg_nid_disambig1_nid_postfix() {
@@ -56,9 +53,8 @@ int APS5_VABI __sys_dynlib_get_info_for_libdbg_nid_disambig1_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI __sys_dynlib_get_list2_nid_disambig1_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI __sys_dynlib_get_list2_nid_disambig1_nid_postfix(KernelModule* handles, std::size_t count, std::size_t* actual) {
+    return GuestDynlibGetList2_nid_no_patch(handles, count, actual);
 }
 
 int APS5_VABI __sys_dynlib_get_list_for_libdbg_nid_disambig1_nid_postfix() {
@@ -80,9 +76,8 @@ std::uint64_t APS5_VABI __sys_is_development_mode_nid_disambig1_nid_postfix() {
     return GuestIsDevelopmentMode_nid_no_patch();
 }
 
-int APS5_VABI __sys_kqueueex_nid_disambig1_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI __sys_kqueueex_nid_disambig1_nid_postfix(const char* name, int flags) {
+    return GuestKqueueEx_nid_no_patch(name, flags);
 }
 
 int APS5_VABI __sys_namedobj_create_nid_disambig1_nid_postfix(const char* name, void* object, std::uint32_t type) {

@@ -69,6 +69,7 @@ namespace {
         PadGyroBias gyroBias;
         std::array<float, 3> appliedGyroBias{};
         bool gyroBiasCorrection = true;
+        bool coPilot = false;
         std::chrono::steady_clock::time_point audioHapticEnd{};
         std::array<std::uint8_t, 2> audioHapticRumble{};
         PadAudioHapticQueue legacyHaptics;
@@ -959,6 +960,18 @@ bool Pad::IsConnected(int port) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return false;
     std::lock_guard lock(stateMutex);
     return slots[port].connected;
+}
+
+void Pad::SetCoPilot(int port, bool enabled) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
+    std::lock_guard lock(stateMutex);
+    slots[port].coPilot = enabled;
+}
+
+bool Pad::IsCoPilot(int port) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS) return false;
+    std::lock_guard lock(stateMutex);
+    return slots[port].coPilot;
 }
 
 extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState& published) {
