@@ -6728,6 +6728,7 @@ bool Recorder::WaitSerialFor(std::uint64_t serial, std::uint64_t timeoutNanos) {
 }
 
 void Recorder::FinishUpTo(std::uint64_t serial) {
+    PerformanceTimer frameTiming("Recorder.FinishUpTo");
     // A drain: the wait already happened (unlocked), the fences are signaled, so the source-0 wait
     // recorded here is the bookkeeping only (a caller that did not wait first, WaitForLeases, shows
     // up in the site table by its own address).
@@ -6790,6 +6791,7 @@ void Recorder::ReleaseFinishedKeeps() {
 
 void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUnlocked) {
     if (bytes == 0) return;
+    PerformanceTimer frameTiming("Recorder.SyncThrough");
     if (validationFailure != nullptr) DrainValidationFailure();
     const auto end = address + bytes;
     if (completionDepth() != 0 && !CompletionStoreSyncs()) {
@@ -6991,7 +6993,8 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         }
     }
     const bool counted = AgcDriver::PerformanceTrace::CountsSubmitWaits();
-    auto* batchTrace = BatchDetailEnabled() ? PerformanceTrace::Thread() : nullptr;
+    auto* traceThread = PerformanceTrace::Recording() ? PerformanceTrace::Thread() : nullptr;
+    auto* batchTrace = BatchDetailEnabled() ? traceThread : nullptr;
     std::uint64_t traceId = 0;
     if (batchTrace != nullptr) {
         for (const auto& batch : inFlight) {
@@ -7000,7 +7003,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
             break;
         }
     }
-    const bool measureWait = profile || trace || counted || batchTrace != nullptr;
+    const bool measureWait = profile || trace || counted || traceThread != nullptr;
     const auto start = measureWait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto waited = start;
     auto& mutex = GuestMemory::GpuMutex();
@@ -7014,11 +7017,15 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         if (measureWait) waited = std::chrono::steady_clock::now();
     }
     if (counted) AgcDriver::PerformanceTrace::WaitedForGpuWrite(waited - start);
+    if (batchTrace != nullptr && traceId != 0) {
+        batchTrace->AddBatch("Recorder.SyncThrough.wait", GuestMemory::ReadSiteName(readSite), start, waited, traceId);
+    } else if (traceThread != nullptr) {
+        traceThread->Add("Recorder.SyncThrough.wait", GuestMemory::ReadSiteName(readSite), start, waited);
+    }
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
     const auto relockStart = batchTrace != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     mutex.lock();
     if (batchTrace != nullptr) {
-        batchTrace->AddBatchDetail("Recorder.Batch.wait", "unlocked", start, waited, traceId);
         batchTrace->AddBatchDetail("Recorder.Batch.relock", nullptr, relockStart, std::chrono::steady_clock::now(), traceId);
     }
     const auto ms = std::chrono::duration<double, std::milli>(waited - start).count();

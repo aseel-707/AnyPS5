@@ -5059,6 +5059,7 @@ VulkanDevice::ColdIndirectCheck VulkanDevice::ColdIndirectCounts() {
 }
 
 VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts) {
+    PerformanceTimer timing("Vulkan.CheckColdIndirectArguments");
     auto& stats = ColdIndirect();
     stats.checked.fetch_add(1, std::memory_order_relaxed);
     const auto started = std::chrono::steady_clock::now();
