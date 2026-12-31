@@ -391,16 +391,8 @@ static int cursorEnableUnrendered(const char* function, int32_t handle, int32_t 
     NotImplemented_nid_no_patch(function);
 }
 
-static int cursorHandleError(const char* function, int handle, int index) {
-    if (index != 0) NotImplemented_nid_no_patch(function);
-    if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    return 0;
-}
-
 int APS5_VABI sceVideoOutCursorEnable(int32_t handle, int32_t index, const void* address) try {
-    if (const int error = cursorHandleError(__func__, handle, index)) return error;
-    if (address == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
-    NotImplemented_nid_no_patch(__func__);
+    return cursorEnableUnrendered(__func__, handle, index, address);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
@@ -420,9 +412,7 @@ int APS5_VABI sceVideoOutCursorDisable(int32_t handle, int32_t index) try {
 }
 
 int APS5_VABI sceVideoOutCursorSetImageAddress(int32_t handle, int32_t index, const void* address) try {
-    if (const int error = cursorHandleError(__func__, handle, index)) return error;
-    if (address == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
-    NotImplemented_nid_no_patch(__func__);
+    return cursorEnableUnrendered(__func__, handle, index, address);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
@@ -501,10 +491,13 @@ int APS5_VABI sceVideoOutSysCursorIsUpdatePending(std::int32_t handle, std::int3
 }
 
 int APS5_VABI sceVideoOutSysClose(int handle) {
+    if (VideoOutDriver::TryGet() == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     return sceVideoOutClose(handle);
 }
 
 int APS5_VABI sceVideoOutSysGetFlipStatus(int handle, VideoOutFlipStatus* status) {
+    if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (VideoOutDriver::TryGet() == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     return sceVideoOutGetFlipStatus(handle, status);
 }
 
@@ -566,14 +559,18 @@ int APS5_VABI sceVideoOutSysGetResolutionStatus2(int index, VideoOutResolutionSt
 }
 
 int APS5_VABI sceVideoOutSysGetOutputStatus(int handle, VideoOutOutputStatus* status) {
+    if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (VideoOutDriver::TryGet() == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     return sceVideoOutGetOutputStatus(handle, status);
 }
 
 int APS5_VABI sceVideoOutSysIsOutputSupported(int handle, std::uint64_t mode, const VideoOutOutputOptions* options, void* reservedPtr, std::uint64_t reserved) {
+    if (VideoOutDriver::TryGet() == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     return sceVideoOutIsOutputSupported(handle, mode, options, reservedPtr, reserved);
 }
 
 int APS5_VABI sceVideoOutSysConfigureOutput(int handle, std::uint64_t mode, const VideoOutOutputOptions* options, void* reservedPtr, std::uint64_t reserved) {
+    if (VideoOutDriver::TryGet() == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     return sceVideoOutConfigureOutput(handle, mode, options, reservedPtr, reserved);
 }
 

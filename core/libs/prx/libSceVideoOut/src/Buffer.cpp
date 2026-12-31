@@ -152,6 +152,8 @@ uintptr_t VideoOutBufferLabelAddress_nid_postfix(int handle) {
 }
 
 int APS5_VABI sceVideoOutDriverGetBufferLabelAddress(int handle, std::uintptr_t* address) {
+    if (address == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (VideoOutDriver::TryGet() == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     return sceVideoOutGetBufferLabelAddress(handle, address);
 }
 
