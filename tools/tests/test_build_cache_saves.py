@@ -18,7 +18,7 @@ SAVES = [
     f"steps.ffmpeg-cache.outputs.cache-hit != 'true' && {EVENT}",
     GRAPH,
 ]
-CCACHE_SAVE = "          save: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}"
+CCACHE_SAVE = "          save: ${{ github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && github.event_name == 'push') }}"
 ACTIONS = {"actions/cache/restore", "actions/cache/save", "actions/checkout", "actions/github-script",
            "actions/upload-artifact", "hendrikmuhs/ccache-action"}
 CACHING = ["area-labels.yml", "build-manual.yml", "build.yml", "input-mapper.yml", "pages.yml", "pr-overlap.yml", "release.yml",
@@ -67,7 +67,7 @@ class BuildCacheSaveTests(unittest.TestCase):
         self.assertEqual([CONDITION.findall(step) for step in saves], [[condition] for condition in SAVES])
         self.assertEqual(self.text.count("actions/cache/save"), len(SAVES))
 
-    def test_the_ccache_is_saved_only_by_push_builds_of_main(self):
+    def test_the_ccache_is_saved_by_pull_requests_and_push_builds_of_main(self):
         steps = [step for step in self.steps if "ccache-action" in step]
         self.assertEqual([[line for line in step.splitlines() if "save" in line] for step in steps], [[CCACHE_SAVE]])
         self.assertEqual(self.text.count("ccache-action"), 1)
