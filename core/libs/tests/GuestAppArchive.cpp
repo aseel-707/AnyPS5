@@ -112,6 +112,13 @@ void Present(const std::filesystem::path& root) {
     Require(!AppArchiveMaterializedDescriptor_nid_no_patch(streamed_descriptor, nullptr), "fclose left the descriptor recorded as an archived file");
     stream = fopen_nid_postfix("/app0/Data/Empty.txt", "r");
     Require(stream != nullptr && fread_nid_postfix(streamed.data(), 1, 1, stream) == 0 && fclose_nid_postfix(stream) == 0, "fopen of an empty archived file failed");
+    FileStream* dirStreamReopen = fopen_nid_postfix("/app0/Data", "r");
+    Require(dirStreamReopen != nullptr, "fopen of an archived directory before freopen failed");
+    FileStream* reopenedFromDir = freopen_nid_postfix("/app0/eboot.bin", "rb", dirStreamReopen);
+    Require(reopenedFromDir == dirStreamReopen, "freopen of an archived directory onto a file failed");
+    char reopenedBytes[4] = {};
+    Require(fread_nid_postfix(reopenedBytes, 1, 3, reopenedFromDir) == 3 && std::memcmp(reopenedBytes, "elf", 3) == 0, "freopen from an archived directory did not read the replacement file");
+    Require(fclose_nid_postfix(reopenedFromDir) == 0, "fclose after freopen from an archived directory failed");
     errno = 0;
     Require(fopen_nid_postfix("/app0/Readme.TXT", "r+") == nullptr && errno == 30, "fopen for update of an archived file did not report EROFS");
     errno = 0;

@@ -600,6 +600,9 @@ static FileStream* OpenDirectoryStream(const std::filesystem::path& path, bool a
         stream->MarkArchivedDirectory();
     else
         stream->MarkDirectory();
+#ifdef _WIN32
+    stream->MarkDirectoryDescriptor();
+#endif
     stream->Register_nid_no_patch(std::move(preallocatedGate));
     storage.release();
     return stream;
@@ -686,6 +689,7 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
         bool reopened = stream->Reopen(path, parsed->native.c_str(), directory ? OpenDirectoryDescriptor : OpenNativeDescriptor, directory);
         if (reopened && directory) {
             stream->MarkDirectory();
+            stream->MarkDirectoryDescriptor();
             SynchronizeFileStreamAliases_nid_no_patch(stream, stream->RawHandle_nid_no_patch());
         }
 #else
@@ -1093,6 +1097,9 @@ void SynchronizeFileStreamAliases_nid_no_patch(FileStream* source, std::FILE* me
         cur->randomDevice = source->randomDevice;
         cur->_orientation.store(source->_orientation.load(std::memory_order_relaxed), std::memory_order_relaxed);
         cur->directory = source->directory;
+#ifdef _WIN32
+        cur->directoryDescriptor = source->directoryDescriptor;
+#endif
         cur->lowSurrogate = source->lowSurrogate;
         cur->pushedBack = source->pushedBack;
         cur->seekableCache = source->seekableCache;
