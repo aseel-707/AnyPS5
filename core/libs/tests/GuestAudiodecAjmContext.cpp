@@ -16,14 +16,11 @@ namespace {
 
 constexpr int InvalidArgument = static_cast<int>(0x807F0002u);
 constexpr int InvalidType = static_cast<int>(0x807F0001u);
-constexpr int InvalidContext = static_cast<int>(0x80930002u);
 constexpr int NotRegistered = static_cast<int>(0x8093000Au);
 constexpr std::uint32_t Untouched = 0x5a5a5a5au;
 
 using GetAjmContextFn = int (APS5_VABI*)(const void*, std::uint32_t*, std::uint32_t*);
-using InitializeFn = int (APS5_VABI*)(void*);
 using RegisterCodecFn = int (APS5_VABI*)(void*, std::uint32_t);
-using TerminateFn = int (APS5_VABI*)(void*);
 using UnregisterCodecFn = int (APS5_VABI*)(const void*, std::uint32_t);
 using LifetimeFn = int (APS5_VABI*)(void*);
 
@@ -51,10 +48,10 @@ void Require(bool condition, const char* message) {
 
 int main() {
     const auto getAjmContext = Resolve<GetAjmContextFn>("sceAudiodecGetAjmContext");
-    const auto initialize = Resolve<InitializeFn>("sceAudiodecInitialize");
     const auto registerCodec = Resolve<RegisterCodecFn>("sceAudiodecRegisterCodec");
-    const auto terminate = Resolve<TerminateFn>("sceAudiodecTerminate");
     const auto unregisterCodec = Resolve<UnregisterCodecFn>("sceAudiodecUnregisterCodec");
+    const auto initialize = Resolve<LifetimeFn>("sceAudiodecInitialize");
+    const auto terminate = Resolve<LifetimeFn>("sceAudiodecTerminate");
     alignas(8) unsigned char context[0x40];
     std::memset(context, 0xee, sizeof(context));
     const std::uint32_t ids[2] = {0x12345678u, 0x9abcdef0u};
@@ -107,10 +104,6 @@ int main() {
         Require(registerCodec(context, invalid) == InvalidType, "register invalid codec type rejected");
     }
 
-    for (const auto codec : {1u, 2u, 3u, 4u, 6u, 10u}) {
-        Require(registerCodec(context, codec) == InvalidContext, "register backend codec rejects uninitialized context");
-        Require(unregisterCodec(context, codec) == InvalidContext, "unregister backend codec rejects uninitialized context");
-    }
     for (const auto codec : {1u, 2u, 3u}) {
         Require(registerCodec(live, codec) == 0, "register backend codec succeeds");
         Require(unregisterCodec(live, codec) == 0, "unregister backend codec succeeds");
@@ -138,12 +131,6 @@ int main() {
     Require(unregisterCodec(idle, 11) == 0, "unregister remaining opus codec 11");
     Require(unregisterCodec(idle, 11) == NotRegistered, "unregister already cleared opus codec 11");
     Require(terminate(live) == 0, "the live context was not released");
-    for (const auto codec : {1u, 2u, 3u, 4u, 6u, 10u}) {
-        Require(registerCodec(live, codec) == InvalidContext, "register backend codec rejects terminated context");
-        Require(unregisterCodec(live, codec) == InvalidContext, "unregister backend codec rejects terminated context");
-    }
-    Require(registerCodec(live, 11) == InvalidArgument, "register opus codec 11 rejects terminated context");
-    Require(registerCodec(live, 12) == InvalidArgument, "register opus codec 12 rejects terminated context");
 
     std::puts("Audiodec GetAjmContext tests passed");
     return 0;

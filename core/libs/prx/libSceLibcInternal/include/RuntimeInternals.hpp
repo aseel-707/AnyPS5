@@ -15,39 +15,6 @@ struct LibcCollationState {
 
 static_assert(sizeof(LibcCollationState) == 128);
 
-using DinkumPrintfProut = void* (APS5_VABI*)(void*, const char*, std::size_t);
-
-struct alignas(16) DinkumPrintfState {
-    union {
-        long long li;
-        alignas(16) unsigned char ld[16];
-    } v;
-    DinkumPrintfProut pfn;
-    void* arg;
-    char* s;
-    int n0;
-    int nz0;
-    int n1;
-    int nz1;
-    int n2;
-    int nz2;
-    int prec;
-    int nchar;
-    int width;
-    unsigned short flags;
-    char qual;
-    char secure;
-};
-
-static_assert(sizeof(DinkumPrintfState) == 80);
-static_assert(offsetof(DinkumPrintfState, pfn) == 16);
-static_assert(offsetof(DinkumPrintfState, s) == 32);
-static_assert(offsetof(DinkumPrintfState, n0) == 40);
-static_assert(offsetof(DinkumPrintfState, prec) == 64);
-static_assert(offsetof(DinkumPrintfState, flags) == 76);
-static_assert(offsetof(DinkumPrintfState, qual) == 78);
-static_assert(offsetof(DinkumPrintfState, secure) == 79);
-
 extern "C" {
 
 int APS5_VABI _Atqexit_nid_postfix(void (APS5_VABI *func)());
@@ -71,12 +38,15 @@ int APS5_VABI _Foprep_nid_postfix();
 int APS5_VABI _Frprep_nid_postfix();
 int APS5_VABI _Fspos_nid_postfix(FileStream* stream, const std::int64_t* position, std::int64_t offset, int way);
 int APS5_VABI _Fwprep_nid_postfix();
-void APS5_VABI _Genld_nid_postfix(DinkumPrintfState* px, char code, char* p, short nsig, short xexp);
+int APS5_VABI _Genld_nid_postfix();
 const char* APS5_VABI _Gentime_nid_postfix(const void* time, const void* info, char qualifier, char code, int* length, char* buffer);
 int APS5_VABI _Getcloc_nid_postfix();
 const short* APS5_VABI _Getctyptab_nid_postfix();
 const char* APS5_VABI _Getdst_nid_postfix(const char* s);
+int APS5_VABI _Getfld_nid_postfix();
+int APS5_VABI _Getfloat_nid_postfix();
 void* APS5_VABI _Getgloballocale_nid_postfix();
+int APS5_VABI _Getint_nid_postfix();
 LibcCollationState* APS5_VABI _Getpcostate_nid_postfix();
 LibcCollationState* APS5_VABI _Getpwcostate_nid_postfix();
 size_t APS5_VABI _Strxfrmx_nid_postfix(char* destination, const char* source, size_t count, LibcCollationState* state);
@@ -85,11 +55,12 @@ size_t APS5_VABI _Wcsxfrmx_nid_postfix(char16_t* destination, const char16_t* so
 size_t APS5_VABI _Wcsftime_nid_postfix(char16_t* destination, size_t count, const char16_t* format, const GuestTm* time, void* locale);
 const void* APS5_VABI _Getpwctrtab_nid_postfix();
 const void* APS5_VABI _Getpwctytab_nid_postfix();
+int APS5_VABI _Getstr_nid_postfix();
 const char* APS5_VABI _Gettime_nid_postfix(const char* s, int n, int* len);
 const char* APS5_VABI _Getzone_nid_postfix();
 int APS5_VABI _Isdst_nid_postfix();
-void APS5_VABI _Ldtob_nid_postfix(DinkumPrintfState* px, char code);
-void APS5_VABI _Litob_nid_postfix(DinkumPrintfState* px, char code);
+int APS5_VABI _Ldtob_nid_postfix();
+int APS5_VABI _Litob_nid_postfix();
 void APS5_VABI _Lock_spin_lock_nid_postfix(volatile char* lock, int mode = 0);
 int APS5_VABI _Locsum_nid_postfix();
 int APS5_VABI _Locterm_nid_postfix();
@@ -98,10 +69,10 @@ int APS5_VABI _Makeloc_nid_postfix();
 int APS5_VABI _Makestab_nid_postfix();
 int APS5_VABI _Makewct_nid_postfix();
 int APS5_VABI _Mbtowc_nid_postfix(std::uint16_t* destination, const char* source, std::size_t count, void* state);
-int APS5_VABI _Printf_nid_postfix(DinkumPrintfProut pfn, void* arg, const char* fmt, VaList* ap, int secure = 0);
-void APS5_VABI _Putfld_nid_postfix(DinkumPrintfState* px, VaList* pap, char code, char* ac);
-int APS5_VABI _Putstr_nid_postfix(DinkumPrintfState* px, const char16_t* pwc);
-int APS5_VABI _Puttxt_nid_postfix(DinkumPrintfState* px, const char* ac);
+int APS5_VABI _Printf_nid_postfix();
+int APS5_VABI _Putfld_nid_postfix();
+int APS5_VABI _Putstr_nid_postfix();
+int APS5_VABI _Puttxt_nid_postfix();
 int APS5_VABI _Readloc_nid_postfix();
 int APS5_VABI iswctype_nid_disambig1_nid_postfix(std::uint32_t character, std::uint64_t descriptor);
 std::uint32_t APS5_VABI towctrans_nid_disambig1_nid_postfix(std::uint32_t character, std::uint64_t descriptor);

@@ -271,11 +271,6 @@ int APS5_VABI sceLncUtilGetGpuCrashFullDumpAppStatus(LncGpuCrashAppStatus* statu
     return 0;
 }
 
-int APS5_VABI sceLncUtilGetLocalProcessStatusList(LncLocalProcessStatus* statuses, std::uint32_t capacity, std::uint32_t* count) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceLncUtilGetParentSocket() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -457,6 +452,11 @@ int APS5_VABI sceLncUtilSuspendLocalProcess(std::int32_t processId) {
     return 0;
 }
 
+int APS5_VABI sceLncUtilTerminate() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
 int APS5_VABI sceLncUtilTryBlockAppSuspend(const char* reason) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -543,6 +543,11 @@ int APS5_VABI sceShellCoreUtilActivateTerm(std::intptr_t handle) {
     return 0;
 }
 
+int APS5_VABI sceShellCoreUtilChangeRunLevel(std::int32_t runLevel) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
 int APS5_VABI sceShellCoreUtilChangeToStaffModeForIDU() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -554,6 +559,11 @@ int APS5_VABI sceShellCoreUtilCheckerAbort() {
 }
 
 int APS5_VABI sceShellCoreUtilCleanupCrashReport() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilClearAppData() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -628,6 +638,11 @@ int APS5_VABI sceShellCoreUtilEndUmmDictation() {
     return 0;
 }
 
+int APS5_VABI sceShellCoreUtilEnterPowerLockSection() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
 int APS5_VABI sceShellCoreUtilExecuteCrashReport() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -659,6 +674,11 @@ int APS5_VABI sceShellCoreUtilFormatExternalHdd(const char* path) {
 }
 
 int APS5_VABI sceShellCoreUtilFormatHddForRestore() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilGetAppData(const char* key, void* data, std::int32_t capacity, std::int32_t* size) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -763,24 +783,19 @@ int APS5_VABI sceShellCoreUtilGetCrashReportUploadStatus() {
     return 0;
 }
 
+int APS5_VABI sceShellCoreUtilGetDeviceIndexBehavior(std::uint32_t* behavior, std::int32_t* userId, std::uint32_t* scene) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilGetDeviceIndexBehaviorWithTimeout(std::uint32_t* behavior, std::int32_t* userId, std::uint32_t* scene, std::uint8_t timeout) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
 int APS5_VABI sceShellCoreUtilGetEffectiveTotalSizeOfUserPartition(std::uint64_t* size) {
-    if (size == nullptr) return ShellCoreInvalidArgument;
-    const int savedErrno = errno;
-    std::error_code error;
-    const std::filesystem::path directory = std::filesystem::current_path(error);
-    if (error) {
-        errno = savedErrno;
-        throw std::runtime_error("sceShellCoreUtilGetEffectiveTotalSizeOfUserPartition: current directory unavailable");
-    }
-    const std::filesystem::space_info space = std::filesystem::space(directory, error);
-    if (error) {
-        errno = savedErrno;
-        throw std::runtime_error("sceShellCoreUtilGetEffectiveTotalSizeOfUserPartition: host capacity unavailable");
-    }
-    const std::uint64_t localTotal = space.capacity;
-    const bool copied = GuestCopyOut_nid_no_patch(size, &localTotal, sizeof(localTotal));
-    errno = savedErrno;
-    return copied ? 0 : ShellCoreInvalidArgument;
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 std::uint64_t APS5_VABI sceShellCoreUtilGetFreeSizeOfAvContentsTmp() {
@@ -813,6 +828,11 @@ int APS5_VABI sceShellCoreUtilGetFsckProgress(const char* titleId, std::uint32_t
     return 0;
 }
 
+bool APS5_VABI sceShellCoreUtilGetGnmCompositorOnScreenProfilerFlag() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
 int APS5_VABI sceShellCoreUtilGetHidConfigFileInfoString(char* value, std::size_t capacity, std::int32_t configIndex) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -829,6 +849,11 @@ int APS5_VABI sceShellCoreUtilGetHidConfigName(char* value, std::size_t capacity
 }
 
 int APS5_VABI sceShellCoreUtilGetHidConfigNum(std::int32_t* configNum) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilGetIDUMode(std::uint8_t* mode) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -893,12 +918,47 @@ int APS5_VABI sceShellCoreUtilGetPs4AppCategoryForTitleId(const char* titleId) {
     return 0;
 }
 
+int APS5_VABI sceShellCoreUtilGetPsStoreIconLayout(std::int32_t appId) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilGetPsStoreIconState(std::int32_t appId) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
 int APS5_VABI sceShellCoreUtilGetPsnAccountInfo(ShellCorePsnAccountInfoFirst* first, ShellCorePsnAccountInfoSecond* second, ShellCorePsnAccountInfoThird* third, ShellCorePsnAccountInfoFourth* fourth, ShellCorePsnAccountInfoFifth* fifth) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
+int APS5_VABI sceShellCoreUtilGetRunLevel() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilGetSplashScreenState(std::int32_t appId) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
 int APS5_VABI sceShellCoreUtilGetSupportSiteURL(std::uint32_t first, std::uint32_t second, char* value, std::size_t capacity) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilGetSystemBGState(std::int32_t appId, std::uint32_t* state) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilGetSystemBGWaveColor(std::int32_t appId, std::uint32_t* color) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilGetSystemBGWaveState(std::int32_t appId, std::uint32_t* state) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -918,6 +978,11 @@ int APS5_VABI sceShellCoreUtilGetTitleWorkaroundFileString(char* value, std::siz
     return 0;
 }
 
+int APS5_VABI sceShellCoreUtilGetUIStatus(std::uint64_t* status) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
 int APS5_VABI sceShellCoreUtilGetUmmStatus(std::int32_t userId, ShellCoreUmmStatus* status) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -933,6 +998,11 @@ int APS5_VABI sceShellCoreUtilGetVMStatsForTelemetry(char* value, std::size_t ca
     return 0;
 }
 
+int APS5_VABI sceShellCoreUtilGetVersionNumberOfCameraCalibrationData() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
 int APS5_VABI sceShellCoreUtilGoBackToKratosCurrentSessionGame() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -943,12 +1013,22 @@ int APS5_VABI sceShellCoreUtilHideBlocksFromUser(std::int64_t bytes, std::int32_
     return 0;
 }
 
+int APS5_VABI sceShellCoreUtilIncrementVersionNumberOfCameraCalibrationData() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
 bool APS5_VABI sceShellCoreUtilIsBgmCpuBudgetAcquired() {
     return false;
 }
 
 bool APS5_VABI sceShellCoreUtilIsBgmCpuBudgetAvailable() {
     return false;
+}
+
+int APS5_VABI sceShellCoreUtilIsIDUState() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 bool APS5_VABI sceShellCoreUtilIsInSystemSuspendBlackList(std::uint32_t appId) {
@@ -1000,6 +1080,11 @@ int APS5_VABI sceShellCoreUtilIsTitleWorkaroundEnabled(std::int32_t selector, co
 }
 
 int APS5_VABI sceShellCoreUtilLaunchByUri(const char* uri, const ShellCoreLaunchByUriParam* param) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilLeavePowerLockSection() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1174,7 +1259,17 @@ int APS5_VABI sceShellCoreUtilResetBgdcConfig() {
     return 0;
 }
 
+int APS5_VABI sceShellCoreUtilSetAppData(const char* key, const char* value) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
 int APS5_VABI sceShellCoreUtilSetBgmProhibition(std::uint32_t value) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilSetDeviceIndexBehavior(std::uint32_t behavior, std::int32_t userId, std::uint8_t scene) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1189,7 +1284,27 @@ int APS5_VABI sceShellCoreUtilSetGameLiveStreamingStatus(std::int32_t active) {
     return 0;
 }
 
+int APS5_VABI sceShellCoreUtilSetGnmCompositorOnScreenProfilerFlag(std::int32_t enabled) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilSetIDUMode(std::uint8_t mode) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
 int APS5_VABI sceShellCoreUtilSetImposeStatusFlag(std::int32_t enabled) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilSetPsStoreIconLayout(std::uint32_t layout) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilSetPsStoreIconState(std::uint32_t state) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1210,6 +1325,31 @@ int APS5_VABI sceShellCoreUtilSetSkipUpdateCheck(std::uint8_t skip) {
 }
 
 int APS5_VABI sceShellCoreUtilSetSocialScreenStatus(std::int32_t active) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilSetSplashScreenState(std::uint32_t state) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilSetSystemBGState(std::uint32_t state) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilSetSystemBGWaveColor(std::uint32_t color) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilSetSystemBGWaveState(std::uint32_t state) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceShellCoreUtilSetUIStatus(std::uint64_t status, std::uint64_t mask) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1552,11 +1692,6 @@ int APS5_VABI sceSystemServiceGetEventForDaemon(SystemServiceDaemonEvent* event)
     return 0;
 }
 
-int APS5_VABI sceSystemServiceGetLocalProcessStatusList(SystemServiceLocalProcessStatus* statuses, std::uint32_t capacity, std::uint32_t* count) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceSystemServiceGetPSButtonEvent(const SystemServiceEvent* event, SystemServicePSButtonEvent* buttonEvent) {
     if (event == nullptr || buttonEvent == nullptr) return SystemServiceInvalidArgument;
     std::uint8_t bytes[20]{};
@@ -1642,6 +1777,11 @@ int APS5_VABI sceSystemServiceGetTitleWorkaroundInfo(SystemServiceTitleWorkaroun
 
 int APS5_VABI sceSystemServiceGetUIStatus(std::uint64_t* status) {
     return sceShellCoreUtilGetUIStatus(status);
+}
+
+int APS5_VABI sceSystemServiceGetVersionNumberOfCameraCalibrationData() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceSystemServiceInitializeForShellCore() {

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -85,9 +84,7 @@ struct String {
     StringImpl* impl;
     String() : impl(nullptr) {}
     explicit String(StringImpl* value) : impl(value) {}
-    String(const String& other) : impl(other.impl) {
-        if (impl) std::atomic_ref<unsigned>(impl->refCount).fetch_add(2, std::memory_order_relaxed);
-    }
+    String(const String& other) : impl(other.impl) { if (impl) impl->refCount += 2; }
     String(String&& other) noexcept : impl(std::exchange(other.impl, nullptr)) {}
     ~String() { Release(impl); }
     String& operator=(String other) noexcept { std::swap(impl, other.impl); return *this; }
@@ -106,6 +103,15 @@ static_assert(sizeof(StringViewWithUnderlyingString) == 24);
 static_assert(offsetof(StringViewWithUnderlyingString, view) == 0);
 static_assert(offsetof(StringViewWithUnderlyingString, underlyingString) == 16);
 static_assert(!std::is_trivially_destructible_v<StringViewWithUnderlyingString>);
+
+struct StringViewWithUnderlyingString616 {
+    String underlyingString;
+    StringView view;
+};
+
+static_assert(sizeof(StringViewWithUnderlyingString616) == 24);
+static_assert(offsetof(StringViewWithUnderlyingString616, underlyingString) == 0);
+static_assert(offsetof(StringViewWithUnderlyingString616, view) == 8);
 
 StringImpl* EmptyStringImpl();
 StringImpl* CreateUninitialized(unsigned length, bool is8Bit, void*& characters);
@@ -127,7 +133,8 @@ struct StringVector {
 
 struct CString {
     CStringBuffer* buffer;
-    explicit CString(CStringBuffer* value = nullptr) : buffer(value) {}
+    CString() : buffer(nullptr) {}
+    explicit CString(CStringBuffer* value) : buffer(value) {}
     CString(const CString& other) : buffer(other.buffer) { if (buffer) ++buffer->refCount; }
     CString(CString&& other) noexcept : buffer(std::exchange(other.buffer, nullptr)) {}
     ~CString() { Release(buffer); }

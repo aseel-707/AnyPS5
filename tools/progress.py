@@ -16,11 +16,6 @@ from fractions import Fraction
 from html import escape
 from pathlib import Path
 
-_TOOLS_DIR = str(Path(__file__).resolve().parent)
-if _TOOLS_DIR not in sys.path:
-    sys.path.insert(0, _TOOLS_DIR)
-from cpp_lexer import blank_span, scan_cpp
-
 tokenizer_spec = importlib.util.spec_from_file_location("anyps5_cpp_tokenizer", Path(__file__).with_name("nid_names.py"))
 tokenizer = importlib.util.module_from_spec(tokenizer_spec)
 tokenizer_spec.loader.exec_module(tokenizer)
@@ -29,6 +24,14 @@ LITERALS, _, CODE_TOKEN = CPP_TOKEN.pattern.rpartition("|(?P<code>")
 CODE_RUN = re.compile(LITERALS + "|(?P<code>(?:" + CODE_TOKEN[:-1] + r""")(?:(?![/"']|(?:u8|[uUL])?R?["'])(?:"""
                       + CODE_TOKEN[:-1] + r"|\s+))*)")
 BRACE = re.compile(r"[{}]")
+_NON_CODE_TRIGGER = re.compile(r'//|/\*|"|\'')
+_RAW_BODY = re.compile(r'"(?P<delimiter>[^\s()\\]{0,16})\([\s\S]*?\)(?P=delimiter)"')
+_STRING_BODY = re.compile(r'"(?:\\[\s\S]|[^"\\])*"')
+_CHAR_BODY = re.compile(r"'(?:\\[\s\S]|[^'\\])*'")
+_CODE_TOKEN = re.compile(r"(?:[0-9]|\.[0-9])[A-Za-z0-9_.']*|[A-Za-z_][A-Za-z0-9_]*|\S")
+_PRE_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.'")
+_STRING_PREFIXES = frozenset(("u8", "u", "U", "L"))
+_RAW_PREFIXES = frozenset(("R", "u8R", "uR", "UR", "LR"))
 _BLANK_LINE_RUNS = re.compile(r"\n(?:[ \t]*\n)+")
 _ANON_NAMESPACE = re.compile(r"\bnamespace\s*\{")
 _CLASS_SCOPE = re.compile(r"\b(?:class|struct|union)\b[^;{}()]*\{")
@@ -52,14 +55,6 @@ scan_spec.loader.exec_module(shader_scan)
 isa_spec = importlib.util.spec_from_file_location("anyps5_isa_profiles", Path(__file__).with_name("isa_profiles.py"))
 isa_profiles = importlib.util.module_from_spec(isa_spec)
 isa_spec.loader.exec_module(isa_profiles)
-
-try:
-    from json_helpers import unique_json_keys
-except ModuleNotFoundError:
-    json_helpers_spec = importlib.util.spec_from_file_location("anyps5_json_helpers", Path(__file__).with_name("json_helpers.py"))
-    json_helpers = importlib.util.module_from_spec(json_helpers_spec)
-    json_helpers_spec.loader.exec_module(json_helpers)
-    unique_json_keys = json_helpers.unique_json_keys
 
 ROOT = Path(__file__).resolve().parent.parent
 PRX = ROOT / "core" / "libs" / "prx"
@@ -139,16 +134,125 @@ GRID_COLUMNS, GRID_ROW = 12, 28
 DONE_COLOR, TODO_COLOR, BORDER, TEXT = "#2ea043", "#6e7681", "#0d1117", "#ffffff"
 
 
+def unique_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _blank_span(span):
+    if "\n" not in span:
+        return " " * len(span)
+    return "\n".join(" " * len(line) for line in span.split("\n"))
+
+
+def _token_before(text, index, floor):
+    scan_start = index
+    while scan_start > floor and text[scan_start - 1] in _PRE_TOKEN_CHARS:
+        scan_start -= 1
+    if scan_start == index:
+        return None, None, index
+    last_start = index
+    last_token = None
+    for token in _CODE_TOKEN.finditer(text, scan_start):
+        if token.start() >= index:
+            break
+        if token.end() > index:
+            return token.start(), token.group(), token.end()
+        last_start = token.start()
+        last_token = token.group()
+        if token.end() == index:
+            return last_start, last_token, index
+    return None, None, index
+
+
 def blank(match):
     if match.group("code") is not None:
         return match.group()
     if match.group("comment") is None:
         return "LITERAL"
-    return blank_span(match.group())
+    return _blank_span(match.group())
 
 
 def code(text):
-    text = scan_cpp(text, splice_continuations=True, literal_mode="literal")
+    if "\\\n" in text:
+        text = text.replace("\\\n", "")
+    if "\\\r\n" in text:
+        text = text.replace("\\\r\n", "")
+    out = []
+    pos = 0
+    cursor = 0
+    floor = 0
+    no_block_close = False
+    length = len(text)
+    while cursor < length:
+        trigger = _NON_CODE_TRIGGER.search(text, cursor)
+        if trigger is None:
+            break
+        index = trigger.start()
+        token = trigger.group()
+        if token == "//":
+            end = text.find("\n", index + 2)
+            if end == -1:
+                end = length
+            out.append(text[pos:index])
+            out.append(" " * (end - index))
+            pos = cursor = floor = end
+        elif token == "/*":
+            if no_block_close:
+                cursor = floor = index + 2
+                continue
+            close = text.find("*/", index + 2)
+            if close == -1:
+                no_block_close = True
+                cursor = floor = index + 2
+                continue
+            end = close + 2
+            out.append(text[pos:index])
+            out.append(_blank_span(text[index:end]))
+            pos = cursor = floor = end
+        elif token == '"':
+            tok_start, tok_text, tok_end = _token_before(text, index, floor)
+            if tok_end > index:
+                cursor = floor = tok_end
+                continue
+            if tok_text in _RAW_PREFIXES:
+                raw_match = _RAW_BODY.match(text, index)
+                if raw_match is not None:
+                    end = raw_match.end()
+                    out.append(text[pos:tok_start])
+                    out.append("LITERAL")
+                    pos = cursor = floor = end
+                    continue
+            str_match = _STRING_BODY.match(text, index)
+            if str_match is not None:
+                start = tok_start if tok_text in _STRING_PREFIXES else index
+                end = str_match.end()
+                out.append(text[pos:start])
+                out.append("LITERAL")
+                pos = cursor = floor = end
+            else:
+                cursor = floor = index + 1
+        else:
+            tok_start, tok_text, tok_end = _token_before(text, index, floor)
+            if tok_end > index:
+                cursor = floor = tok_end
+                continue
+            char_match = _CHAR_BODY.match(text, index)
+            if char_match is not None:
+                start = tok_start if tok_text in _STRING_PREFIXES else index
+                end = char_match.end()
+                out.append(text[pos:start])
+                out.append("LITERAL")
+                pos = cursor = floor = end
+            else:
+                cursor = floor = index + 1
+    if out:
+        out.append(text[pos:])
+        text = "".join(out)
     return _BLANK_LINE_RUNS.sub("\n", text) if "\n" in text else text
 
 
@@ -1277,31 +1381,6 @@ def still_needed_svg(source, top, left_top):
     return parts, y + 20
 
 
-def progress_summary_text(libraries, shaders, shader_source=None):
-    parts = [f'System libraries: {libraries["percent"]}% ({libraries["done"]}/{libraries["total"]} functions implemented)']
-    if shader_source:
-        rdna2 = shader_source["instructions"]
-        gfx1013 = shader_source.get("profiles", {}).get("gfx1013")
-        if gfx1013:
-            gfx_instructions = gfx1013["instructions"]
-            parts.append(
-                f'gfx1013 reference shader forms decoded: {shader_source_percent(gfx1013)}% '
-                f'({gfx_instructions["decoded"]}/{gfx_instructions["total"]})'
-            )
-            parts.append(
-                f'RDNA2 reference shader forms decoded: {shader_source_percent(shader_source)}% '
-                f'({rdna2["decoded"]}/{rdna2["total"]})'
-            )
-        else:
-            parts.append(
-                f'Shader forms decoded: {shader_source_percent(shader_source)}% '
-                f'({rdna2["decoded"]}/{rdna2["total"]})'
-            )
-    else:
-        parts.append(f'Shader instructions: {shaders["percent"]}% ({shaders["done"]}/{shaders["total"]})')
-    return "; ".join(parts)
-
-
 def render(libraries, shaders, shader_source=None):
     width, row = 2 * PANEL_WIDTH + GAP, HEADER + MAP_HEIGHT
     tiers = library_tiers(libraries)
@@ -1320,72 +1399,50 @@ def render(libraries, shaders, shader_source=None):
             body += treemap("gfx1013 reference forms decoded", shader_forms_panel(gfx1013), 0, top)
             body += treemap("RDNA2 reference forms decoded", shader_forms_panel(shader_source), PANEL_WIDTH + GAP, top)
             top += row
+            left_top = top
         else:
             body += treemap("Shader forms decoded", shader_forms_panel(shader_source), 0, top)
+            left_top = top + row
         needed = {**shader_source, **gfx1013} if gfx1013 else shader_source
-        panel, height = still_needed_svg(needed, top, top + row)
+        panel, height = still_needed_svg(needed, top, left_top)
         body += panel
     else:
         body += treemap("GPU shader instructions", shaders, 0, top)
         height = top + row
-    summary_text = escape(progress_summary_text(libraries, shaders, shader_source))
-    return "\n".join([
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
-        'role="img" aria-labelledby="progress-map-title progress-map-desc">',
-        '<title id="progress-map-title">AnyPS5 progress map</title>',
-        f'<desc id="progress-map-desc">{summary_text}</desc>',
-        rect(0, 0, width, height, BORDER, 0), *body, "</svg>",
-    ])
+    return "\n".join([f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">',
+                      rect(0, 0, width, height, BORDER, 0), *body, "</svg>"])
 
 
 def badge(label, data, value=None, color=None):
     percent = data["percent"]
-    color = color or ("#1f7a1f" if percent >= 90 else "#4d6b00" if percent >= 60 else "#855e00" if percent >= 30 else "#b84400")
+    color = color or ("#4c1" if percent >= 90 else "#97ca00" if percent >= 60 else "#dfb317" if percent >= 30 else "#fe7d37")
     value = value or f"{percent}%"
     left, right = 10 + 7 * len(label), 10 + 7 * len(value)
     width = left + right
-    safe_label, safe_value, safe_color = escape(label), escape(value), escape(color)
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="20" role="img" aria-label="{safe_label}: {safe_value}">'
-            f'<rect width="{left}" height="20" fill="#555"/><rect x="{left}" width="{right}" height="20" fill="{safe_color}"/>'
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="20" role="img" aria-label="{label}: {value}">'
+            f'<rect width="{left}" height="20" fill="#555"/><rect x="{left}" width="{right}" height="20" fill="{color}"/>'
             f'<g fill="#fff" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11" text-anchor="middle">'
-            f'<text x="{left / 2}" y="14">{safe_label}</text><text x="{left + right / 2}" y="14">{safe_value}</text></g></svg>')
-
-
-def html_table(caption, headers, body_rows, footer_rows=()):
-    head = "".join(f'<th scope="col">{escape(header)}</th>' for header in headers)
-    parts = [
-        "<table>",
-        f'<caption class="sr-only">{escape(caption)}</caption>',
-        f"<thead><tr>{head}</tr></thead>",
-        "<tbody>",
-        *body_rows,
-        "</tbody>",
-    ]
-    if footer_rows:
-        parts += ["<tfoot>", *footer_rows, "</tfoot>"]
-    parts.append("</table>")
-    return "\n".join(parts)
+            f'<text x="{left / 2}" y="14">{label}</text><text x="{left + right / 2}" y="14">{value}</text></g></svg>')
 
 
 def table(heading, column, data):
-    body_rows = []
+    rows = [f"<h2>{heading}</h2>", "<table>",
+            f"<tr><th>{column}</th><th>Implemented</th><th>Total</th><th>%</th></tr>"]
     for group in sorted(data["groups"], key=lambda g: g["name"].lower()):
         if "shared_sources" in group:
             owner = escape(group["shared_sources"])
-            body_rows.append(f'<tr><td>{escape(group["name"])}</td><td colspan="3">Shared sources: '
-                             f'<a href="{SOURCE}/core/libs/prx/{owner}">{owner}</a></td></tr>')
+            rows.append(f'<tr><td>{escape(group["name"])}</td><td colspan="3">Shared sources: '
+                        f'<a href="{SOURCE}/core/libs/prx/{owner}">{owner}</a></td></tr>')
             continue
         total = group["done"] + group["todo"]
         if not total:
-            body_rows.append(f'<tr><td>{escape(group["name"])}</td><td colspan="3">No exports</td></tr>')
+            rows.append(f'<tr><td>{escape(group["name"])}</td><td colspan="3">No exports</td></tr>')
             continue
         percent = f'{100 * group["done"] / total:.0f}%'
-        body_rows.append(f'<tr><td>{escape(group["name"])}</td><td>{group["done"]}</td><td>{total}</td><td>{percent}</td></tr>')
-    footer_rows = [f'<tr><th scope="row">Total</th><td>{data["done"]}</td><td>{data["total"]}</td><td>{data["percent"]}%</td></tr>']
-    return "\n".join([
-        f"<h2>{escape(heading)}</h2>",
-        html_table(heading, (column, "Implemented", "Total", "%"), body_rows, footer_rows),
-    ])
+        rows.append(f'<tr><td>{escape(group["name"])}</td><td>{group["done"]}</td><td>{total}</td><td>{percent}</td></tr>')
+    rows.append(f'<tr><th>Total</th><th>{data["done"]}</th><th>{data["total"]}</th><th>{data["percent"]}%</th></tr>')
+    rows.append("</table>")
+    return "\n".join(rows)
 
 
 def shader_source_percent(source):
@@ -1402,48 +1459,40 @@ def shader_source_badge(source):
 def gfx1013_section(source):
     instructions, dpp = source["instructions"], source["dpp"]
     missing = [(form_label(form), form["missing"]) for form in source["forms"] if form["missing"]]
-    coverage_rows = [
-        f'<tr><td>Instruction forms decoded</td><td>{instructions["decoded"]}</td><td>{instructions["total"]}</td></tr>',
-        f'<tr><td>Instruction forms with a translator case</td><td>{instructions["translated"]}</td><td>{instructions["total"]}</td></tr>',
-        f'<tr><td>DPP forms decoded</td><td>{dpp["decoded"]}</td><td>{dpp["total"]}</td></tr>',
-    ]
-    missing_rows = [f"<tr><td>{escape(label)}</td><td class='names'><code>{escape(', '.join(names))}</code></td></tr>"
-                    for label, names in missing]
     return "\n".join([
         "<h2>gfx1013 reference shader coverage</h2>",
-        html_table("gfx1013 reference shader coverage", ("Measure", "Count", "Of"), coverage_rows),
+        "<table><tr><th>Measure</th><th>Count</th><th>Of</th></tr>",
+        f'<tr><td>Instruction forms decoded</td><td>{instructions["decoded"]}</td><td>{instructions["total"]}</td></tr>',
+        f'<tr><td>Instruction forms with a translator case</td><td>{instructions["translated"]}</td><td>{instructions["total"]}</td></tr>',
+        f'<tr><td>DPP forms decoded</td><td>{dpp["decoded"]}</td><td>{dpp["total"]}</td></tr></table>',
         f'<p>This pinned reference profile uses AMD RDNA1 forms, the gfx1013 BVH encodings and explicitly sourced LLVM forms '
         f'(<a href="{SOURCE}/tools/gfx1013_isa_forms.txt">inventory and provenance</a>). '
         "The PS5 uses gfx1013, but this public-source profile is not a complete console ISA or hardware verification. "
         "Literal positions, SDWA selectors and NSA operand layouts are not separate forms. "
         "Decoded means opcode-table recognition; a translator case does not establish correct execution.</p>",
         "<h3>gfx1013 reference forms not decoded</h3>",
-        html_table("gfx1013 reference forms not decoded", ("Form", "Instructions"), missing_rows) if missing else "<p>Every reference form is decoded.</p>",
+        "<table>" + "".join(f"<tr><td>{escape(label)}</td><td class='names'><code>{escape(', '.join(names))}</code></td></tr>"
+                             for label, names in missing) + "</table>" if missing else "<p>Every reference form is decoded.</p>",
     ])
 
 
 def bar_rows(rows, color, scale=0):
-    return [f'<tr><td>{escape(label)}</td><td><div class="bar" aria-hidden="true"><i style="width:{100 * count / (scale or of) if scale or of else 0:.2f}%;background:{color}"></i></div></td>'
+    return [f'<tr><td>{escape(label)}</td><td><div class="bar"><i style="width:{100 * count / (scale or of) if scale or of else 0:.2f}%;background:{color}"></i></div></td>'
             f'<td class="n">{count}{f"/{of}" if of else ""}</td></tr>' for label, count, of in rows]
 
 
 def still_needed_html(source):
     data = still_needed(source)
     total, areas = data["throws"]
-    throws_heading = f"Unsupported-throw sites by area ({total})"
-    formats_heading = f'Image formats (of {data["formats"][0][2]})'
-    left = [f"<h3>{throws_heading}</h3>",
-            html_table(throws_heading, ("Area", "Share", "Count"), bar_rows([(n, c, 0) for n, c in areas], THROW_COLOR, total)),
-            f"<h3>{formats_heading}</h3>",
-            html_table(formats_heading, ("Category", "Coverage", "Count"), bar_rows(data["formats"], FORMAT_COLOR)),
+    left = [f"<h3>Unsupported-throw sites by area ({total})</h3>", "<table>", *bar_rows([(n, c, 0) for n, c in areas], THROW_COLOR, total), "</table>",
+            f'<h3>Image formats (of {data["formats"][0][2]})</h3>', "<table>", *bar_rows(data["formats"], FORMAT_COLOR), "</table>",
             f'<p>Formats are counted from <a href="{SOURCE}/core/libs/prx/libSceAgcDriver/Graphics/src/TextureFormat.cpp">TextureFormat.cpp</a> '
             "and the recompiler's format tables: sampled and typed-buffer formats the recompiler handles, and formats the driver maps to a Vulkan format.</p>"]
     right = ["<h3>RDNA2 reference forms still needed</h3>" if "profiles" in source else "<h3>Instruction forms still needed</h3>"]
     for heading, groups in data["lists"]:
         right.append(f"<h4>{escape(heading)}</h4>")
         if groups:
-            group_rows = [f"<tr><td>{escape(label)}</td><td class='names'><code>{escape(', '.join(names))}</code></td></tr>" for label, names in groups]
-            right.append(html_table(heading, ("Form", "Instructions"), group_rows))
+            right.append("<table>" + "".join(f"<tr><td>{escape(label)}</td><td class='names'><code>{escape(', '.join(names))}</code></td></tr>" for label, names in groups) + "</table>")
     title = "<h2>RDNA2 reference still needed</h2>" if "profiles" in source else "<h2>Still needed</h2>"
     return "\n".join([title, '<div class="cols">', "<div>", *left, "</div>", "<div>", *right, "</div>", "</div>"])
 
@@ -1452,23 +1501,23 @@ def shader_source_section(source):
     if not source:
         return ""
     instructions, dpp = source["instructions"], source["dpp"]
-    section_heading = "RDNA2 reference: counted from the code" if "profiles" in source else "Shader recompiler: counted from the code"
-    forms_caption = "RDNA2 reference coverage by encoding and form" if "profiles" in source else "Shader recompiler coverage by encoding and form"
-    summary_rows = [
+    return "\n".join([
+        "<h2>RDNA2 reference: counted from the code</h2>" if "profiles" in source else "<h2>Shader recompiler: counted from the code</h2>",
+        "<table>",
+        "<tr><th>Measure</th><th>Count</th><th>Of</th></tr>",
         f'<tr><td>Instruction forms decoded</td><td>{instructions["decoded"]}</td><td>{instructions["total"]}</td></tr>',
         f'<tr><td>Instruction forms with a translator case</td><td>{instructions["translated"]}</td><td>{instructions["total"]}</td></tr>',
         f'<tr><td>DPP forms decoded</td><td>{dpp["decoded"]}</td><td>{dpp["total"]}</td></tr>',
         f'<tr><td>Unsupported-throw sites in the recompiler</td><td>{source["unsupported_throws"]}</td><td></td></tr>',
-    ]
-    form_rows = [f'<tr><td>{escape(f["encoding"])}</td><td>{escape(f["form"])}</td><td>{f["decoded"]}</td><td>{f["translated"]}</td><td>{f["total"]}</td></tr>'
-                 for f in source["forms"]]
-    return "\n".join([
-        f"<h2>{section_heading}</h2>",
-        html_table(section_heading, ("Measure", "Count", "Of"), summary_rows),
-        html_table(forms_caption, ("Encoding", "Form", "Decoded", "Translated", "Total"), form_rows),
+        "</table>",
+        "<table>",
+        "<tr><th>Encoding</th><th>Form</th><th>Decoded</th><th>Translated</th><th>Total</th></tr>",
+        *[f'<tr><td>{escape(f["encoding"])}</td><td>{escape(f["form"])}</td><td>{f["decoded"]}</td><td>{f["translated"]}</td><td>{f["total"]}</td></tr>'
+          for f in source["forms"]],
+        "</table>",
         "<p>These numbers are counted from the recompiler's code, not from playing games, so they say nothing about whether a game runs. A form counts as decoded when the decoder's opcode tables map it "
-        "to an opcode (VOP3 and DPP rules included); it counts as translated when the translator has a case for that opcode "
-        "that does not start by throwing, which does not show the translation is correct. Forms are the base, VOP3 and DPP encodings of the AMD RDNA 2 "
+        "to an opcode (VOP3 and DPP rules included); it counts as translated when the translator has a case for that opcode, "
+        "which does not show the translation is correct. Forms are the base, VOP3 and DPP encodings of the AMD RDNA 2 "
         f'instruction set (<a href="{SOURCE}/tools/rdna2_isa_forms.txt">tools/rdna2_isa_forms.txt</a>); SDWA forms are not counted. '
         f'Unsupported throws are <code>throw</code> statements in <a href="{SOURCE}/core/shader/recompiler">core/shader/recompiler</a> '
         "whose message or exception type says unsupported or not implemented. "
@@ -1510,20 +1559,15 @@ def open_pr_progress_section(estimate):
 
 def summary(libraries, shaders, shader_source=None, open_pr_progress=None):
     extra = ", ".join(f"<code>{escape(o)}</code>" for o in shaders["extra"])
-    alt = escape(
-        f"AnyPS5 progress map. {progress_summary_text(libraries, shaders, shader_source)}. "
-        "Detailed counts follow in the tables below."
-    )
     return "\n".join([
         '<!DOCTYPE html>',
         '<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
         '<title>AnyPS5 progress</title>',
         '<style>body{font-family:sans-serif;max-width:1000px;margin:auto;padding:16px}img{max-width:100%}'
-        '.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}'
-        '.bar{background:#6e7681;width:100%;min-width:120px;height:14px}.bar i{display:block;height:14px}td.n{text-align:right}td.names{text-align:left}.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px}.cols table{width:100%}@media(max-width:760px){.cols{grid-template-columns:minmax(0,1fr)}th,td{overflow-wrap:anywhere}}table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:2px 8px}td+td,th+th,th+td{text-align:right}tfoot th{text-align:left}tfoot th,tfoot td{font-weight:bold}</style>',
-        '</head><body><main>',
+        '.bar{background:#6e7681;width:100%;min-width:120px;height:14px}.bar i{display:block;height:14px}td.n{text-align:right}td.names{text-align:left}.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px}.cols table{width:100%}@media(max-width:760px){.cols{grid-template-columns:minmax(0,1fr)}th,td{overflow-wrap:anywhere}}table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:2px 8px}td+td,th+th{text-align:right}</style>',
+        '</head><body>',
         "<h1>Progress</h1>",
-        f'<img src="progress.svg" alt="{alt}">',
+        '<img src="progress.svg" alt="progress">',
         f'<p>Generated by <a href="{SOURCE}/tools/progress.py">tools/progress.py</a> after relevant pushes to <code>main</code>, '
         "daily, and when the Pages workflow is run manually. "
         'Raw numbers: <a href="progress.json">progress.json</a>.</p>',
@@ -1538,7 +1582,7 @@ def summary(libraries, shaders, shader_source=None, open_pr_progress=None):
         *open_pr_progress_section(open_pr_progress),
         *shader_page(shader_source, shaders, extra),
         '<p><a href="history.html">Progress history</a> (one point per day).</p>',
-        "</main></body></html>",
+        "</body></html>",
     ]) + "\n"
 
 

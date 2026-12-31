@@ -379,7 +379,7 @@ void CheckUnsentRequest(int context) {
 int CountHeaders(int id, const std::string& name, const char* value) {
     const auto options = FindHttpOptions(id);
     Require(options.has_value(), "a live object has no options");
-    return static_cast<int>(std::count_if(options->requestHeaders.begin(), options->requestHeaders.end(), [&name, value](const auto& header) {
+    return static_cast<int>(std::count_if(options->headers.begin(), options->headers.end(), [&name, value](const auto& header) {
         return header.first == name && (value == nullptr || header.second == value);
     }));
 }

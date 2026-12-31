@@ -1,4 +1,3 @@
-#include "prx/libSceAgcDriver/Execution/include/DrawPerformanceMode.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
@@ -316,7 +315,8 @@ int main(int argc, char** argv) {
             const auto probe = OpenVulkanTestDevice();
             if (!probe) return VulkanTestSkipped;
         }
-        const bool pipelinedDispatch = AgcDriver::DrawPerformanceMode::Configured().dispatch;
+        const char* dispatchSwitch = std::getenv("APS5_PIPELINE_DISPATCH");
+        const bool pipelinedDispatch = dispatchSwitch != nullptr && dispatchSwitch[0] != '\0' && dispatchSwitch[0] != '0';
         const bool dispatchMisses = pipelinedDispatch && std::getenv("APS5_PIPELINE_DISPATCH_MISSES") != nullptr;
 
         Shader shader{};

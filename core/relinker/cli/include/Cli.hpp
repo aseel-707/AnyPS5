@@ -24,6 +24,7 @@ struct Args {
     bool writeRegistry = false;
     bool toWindows = false;
     bool toMacos = false;
+    bool lazyBinding = false;
     bool omitUnavailableDependencies = false;
     bool autorun = false;
     bool dryRun = false;

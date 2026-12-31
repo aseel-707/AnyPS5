@@ -15,6 +15,7 @@ from test_windows_import_modules import provider
 
 
 SYSTEMS = (("linux", [], b"\x7fELF"),
+           ("linux-pie", ["--lazy-binding"], b"\x7fELF"),
            ("windows", ["--windows"], b"MZ"),
            ("macos", ["--macos"], b"\xcf\xfa\xed\xfe"))
 
@@ -121,6 +122,8 @@ def main():
 
         def convert(label, image, error=None, expected=None, execute=True, systems=SYSTEMS):
             for system, options, magic in systems:
+                if guest and system == "linux-pie":
+                    continue
                 case = work / label / system
                 case.mkdir(parents=True)
                 source = case / "input.elf"

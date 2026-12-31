@@ -6,7 +6,6 @@ on:
     paths:
       - core/libs/prx/**
       - core/shader/recompiler/**
-      - tools/cpp_lexer.py
       - tools/progress.py
       - tools/shader_scan.py
       - tools/isa_profiles.py
@@ -14,7 +13,10 @@ on:
       - tools/rdna2_isa_forms.txt
       - tools/rdna_isa.txt
 
-permissions: {}
+permissions:
+  contents: read
+  actions: write
+  pages: read
 
 concurrency:
   group: pages-progress
@@ -22,15 +24,11 @@ concurrency:
 
 jobs:
   progress:
-    if: ${{ github.repository == 'aseel-707/AnyPS5' || !github.event.repository.fork }}
+    if: ${{ !github.event.repository.fork }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: write
-      pages: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Deploy Pages if the progress changed
@@ -39,9 +37,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           python3 tools/progress.py --require-shader-source "$RUNNER_TEMP/progress"
-          site=$(gh api "repos/$GH_REPO/pages" --jq '.html_url // ""' 2>/dev/null || true)
-          if [ -n "$site" ] &&
-            curl -fsSL "${site%/}/progress.json?$GITHUB_SHA" -o "$RUNNER_TEMP/deployed.json" &&
+          site=$(gh api "repos/$GH_REPO/pages" --jq .html_url)
+          if curl -fsSL "${site%/}/progress.json?$GITHUB_SHA" -o "$RUNNER_TEMP/deployed.json" &&
             jq -eS 'del(.open_pr_progress)' "$RUNNER_TEMP/deployed.json" > "$RUNNER_TEMP/deployed-baseline.json" &&
             jq -eS . "$RUNNER_TEMP/progress/progress.json" > "$RUNNER_TEMP/generated-baseline.json" &&
             cmp -s "$RUNNER_TEMP/deployed-baseline.json" "$RUNNER_TEMP/generated-baseline.json"; then

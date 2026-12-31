@@ -117,8 +117,6 @@ dialog.addEventListener('close', () => {
 });
 window.addEventListener('resize', positionPicker);
 
-let nextId = 0;
-
 export function createDropdown({label, choices, value, placeholder, text, trigger, direction = 'ltr'}) {
     const wrapper = document.createElement('div');
     wrapper.className = 'dropdown';
@@ -127,37 +125,19 @@ export function createDropdown({label, choices, value, placeholder, text, trigge
     const providedTrigger = Boolean(trigger);
     const control = trigger || document.createElement('button');
     control.type = 'button';
-    const selected = document.createElement('span');
-    selected.className = 'dropdown-value';
-    let labelNode;
     if (!providedTrigger) {
-        const id = ++nextId;
-        const labelId = `dropdown-label-${id}`;
-        const valueId = `dropdown-value-${id}`;
-        labelNode = document.createElement('span');
-        labelNode.className = 'sr-only';
-        labelNode.id = labelId;
-        labelNode.textContent = label;
-        selected.id = valueId;
         control.className = 'dropdown-trigger';
         control.setAttribute('role', 'combobox');
-        control.setAttribute('aria-labelledby', `${labelId} ${valueId}`);
-        control.append(selected);
-    } else {
-        control.setAttribute('aria-label', label);
     }
+    control.setAttribute('aria-label', label);
     control.setAttribute('aria-haspopup', 'dialog');
     control.setAttribute('aria-controls', 'picker-dialog');
     control.setAttribute('aria-expanded', 'false');
-    let currentLabel = label;
+    const selected = document.createElement('span');
+    selected.className = 'dropdown-value';
+    if (!providedTrigger) control.append(selected);
     const api = {
-        element: wrapper, select, trigger: control, direction, text, choices: [],
-        get label() { return currentLabel; },
-        set label(next) {
-            currentLabel = next;
-            if (providedTrigger) control.setAttribute('aria-label', next);
-            else labelNode.textContent = next;
-        },
+        element: wrapper, select, trigger: control, label, direction, text, choices: [],
         setValue(next) {
             select.value = next;
             const choice = api.choices.find(item => item.value === select.value);
@@ -189,6 +169,6 @@ export function createDropdown({label, choices, value, placeholder, text, trigge
         }
     });
     wrapper.append(select);
-    if (!providedTrigger) wrapper.append(labelNode, control);
+    if (!providedTrigger) wrapper.append(control);
     return api;
 }

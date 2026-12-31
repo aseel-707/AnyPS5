@@ -13,13 +13,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
-#include <vector>
 
 namespace {
 
@@ -70,11 +68,17 @@ void Fill(AgcDriver::VulkanDevice& device, void* pointer, std::size_t bytes = Fi
     Require(Imported(device, pointer, bytes), "GPU fill did not create a host import");
 }
 
+void Finish(AgcDriver::VulkanDevice& device) {
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    device.WaitIdle();
+}
+
 void CheckMappings(AgcDriver::VulkanDevice& device) {
     auto* mapping = Map();
     Fill(device, mapping);
     Require(mprotect_nid_postfix(mapping, BlockBytes, 3) == 0, "guest writable protection refresh failed");
-    Require(!Imported(device, mapping), "host import survived guest writable protection refresh");
+    Require(Imported(device, mapping), "guest writable protection refresh dropped the host import");
+    Finish(device);
     CheckPattern(mapping);
     Fill(device, mapping);
     Require(mprotect_nid_postfix(mapping, BlockBytes, 1) == 0, "guest read-only protection failed");
@@ -124,42 +128,15 @@ void CheckMappings(AgcDriver::VulkanDevice& device) {
     Require(munmap_nid_postfix(middle + BlockBytes, BlockBytes) == 0, "guest suffix unmap failed");
 }
 
-std::size_t HeapCacheBytes() {
-    const char* text = std::getenv("APS5_HEAP_CACHE_MIB");
-    return (text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{4096}) << 20;
-}
-
-void EvictHeapCache(AgcDriver::VulkanDevice& device, std::size_t cacheBytes) {
-    if (cacheBytes == 0) return;
-    {
-        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-        device.WaitIdle();
-    }
-    constexpr std::size_t EvictRequestBytes = 4 * BlockBytes;
-    constexpr std::size_t EvictBlockBytes = 5 * BlockBytes;
-    const std::size_t count = cacheBytes / EvictBlockBytes + 2;
-    std::vector<void*> evictors;
-    evictors.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        void* block = malloc_nid_postfix(EvictRequestBytes);
-        Require(block != nullptr, "guest heap cache eviction allocation failed");
-        evictors.push_back(block);
-    }
-    for (void* block : evictors) free_nid_postfix(block);
-}
-
 void CheckHeap(AgcDriver::VulkanDevice& device) {
     const std::array<void*, 10> api{};
     ApplicationHeapRegister_nid_no_patch(api.data());
-    const std::size_t cacheBytes = HeapCacheBytes();
-    const std::size_t reallocInitialBytes = cacheBytes > 0 ? cacheBytes + BlockBytes : BlockBytes;
-    auto* allocation = memalign_nid_postfix(BlockBytes, reallocInitialBytes);
+    auto* allocation = memalign_nid_postfix(BlockBytes, BlockBytes);
     Require(allocation != nullptr, "guest aligned allocation failed");
     std::memset(allocation, 0, BlockBytes);
     Fill(device, allocation);
-    auto* replacement = realloc_nid_postfix(allocation, reallocInitialBytes + 4 * BlockBytes);
+    auto* replacement = realloc_nid_postfix(allocation, 2 * BlockBytes);
     Require(replacement != nullptr, "guest realloc failed");
-    Require(replacement != allocation, "guest realloc did not move to a larger block");
     Require(!Imported(device, allocation), "host import survived guest realloc");
     CheckPattern(replacement);
     free_nid_postfix(replacement);
@@ -170,7 +147,6 @@ void CheckHeap(AgcDriver::VulkanDevice& device) {
         std::memset(allocation, 0, BlockBytes);
         Fill(device, allocation);
         free_nid_postfix(allocation);
-        EvictHeapCache(device, cacheBytes);
 
         Require(!Imported(device, allocation), "host import survived guest free or heap cache eviction");
     }
@@ -182,7 +158,8 @@ void CheckLockedMutation(AgcDriver::VulkanDevice& device) {
         std::lock_guard outer(AgcDriver::GuestMemory::GpuMutex());
         Fill(device, mapping);
         Require(mprotect_nid_postfix(mapping, BlockBytes, 3) == 0, "writable protection refresh under the GPU lock did not finish");
-        Require(!Imported(device, mapping), "locked protection refresh retained the import");
+        Require(Imported(device, mapping), "locked protection refresh dropped the import");
+        Finish(device);
         CheckPattern(mapping);
         Fill(device, mapping);
         Require(mprotect_nid_postfix(mapping, BlockBytes, 1) == 0, "protection change under the GPU lock did not finish");
@@ -214,10 +191,11 @@ void CheckCopy(AgcDriver::VulkanDevice& device) {
         Require(copied.path == 1, "guest source was not read by a Vulkan host-import transfer");
         Require(Imported(device, source) && Imported(device, destination), "GPU copy did not import both guest ranges");
     }
-    Require(mprotect_nid_postfix(source, BlockBytes, 3) == 0, "copied source protection refresh failed");
-    Require(!Imported(device, source), "GPU copy source remained imported after guest protection refresh");
+    Require(mprotect_nid_postfix(source, BlockBytes, 1) == 0, "copied source protection change failed");
+    Require(!Imported(device, source), "GPU copy source remained imported after guest protection change");
     CheckPattern(destination);
     Require(Imported(device, destination), "source retirement unnecessarily retired the copy destination");
+    Require(mprotect_nid_postfix(source, BlockBytes, 3) == 0, "copied source protection restore failed");
     {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         Fill(device, source);

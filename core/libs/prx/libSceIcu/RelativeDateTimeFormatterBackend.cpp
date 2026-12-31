@@ -1,4 +1,3 @@
-#include "prx/libSceIcu/CurrencyBackend.hpp"
 #include "prx/libSceIcu/RelativeDateTimeFormatterBackend.hpp"
 #include "unicode/brkiter.h"
 #include "unicode/locid.h"
@@ -6,13 +5,11 @@
 #include "unicode/ureldatefmt.h"
 #include <cstdint>
 #include <memory>
-#include <shared_mutex>
 
 namespace Icu::RelativeDateTimeFormatterBackend {
 
 void* Open(const char* locale, void* nfToAdopt, std::int32_t width, std::int32_t capitalizationContext,
            std::int32_t* status) {
-    std::shared_lock currencyLock(Icu::CurrencyBackend::RegistryMutex());
     auto local = static_cast<UErrorCode>(*status);
     URelativeDateTimeFormatter* fmt = ureldatefmt_open(
         locale, static_cast<UNumberFormat*>(nfToAdopt), static_cast<UDateRelativeDateTimeFormatterStyle>(width),
@@ -37,7 +34,6 @@ void Close(void* formatter) {
 
 std::int32_t Format(const void* formatter, double offset, std::int32_t unit, char16_t* result,
                     std::int32_t resultCapacity, std::int32_t* status) {
-    std::shared_lock currencyLock(Icu::CurrencyBackend::RegistryMutex());
     auto local = static_cast<UErrorCode>(*status);
     const std::int32_t len = ureldatefmt_format(
         static_cast<const URelativeDateTimeFormatter*>(formatter), offset, static_cast<URelativeDateTimeUnit>(unit),
@@ -48,7 +44,6 @@ std::int32_t Format(const void* formatter, double offset, std::int32_t unit, cha
 
 std::int32_t FormatNumeric(const void* formatter, double offset, std::int32_t unit, char16_t* result,
                            std::int32_t resultCapacity, std::int32_t* status) {
-    std::shared_lock currencyLock(Icu::CurrencyBackend::RegistryMutex());
     auto local = static_cast<UErrorCode>(*status);
     const std::int32_t len = ureldatefmt_formatNumeric(
         static_cast<const URelativeDateTimeFormatter*>(formatter), offset, static_cast<URelativeDateTimeUnit>(unit),

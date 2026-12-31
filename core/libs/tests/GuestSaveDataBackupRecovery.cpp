@@ -382,7 +382,7 @@ void CheckTransactionRestart(const std::filesystem::path& executable) {
 }
 
 void Clean() {
-    for (const char* root : {"_sd", "_sd_backup", "_sd_backup_old", "_sd_backup_tmp", "_sd_restore_tmp", "_sd_restore_old", "_sd_transaction"}) {
+    for (const char* root : {"_sd", "_sd_backup", "_sd_backup_old", "_sd_backup_tmp", "_sd_transaction"}) {
         std::filesystem::remove_all(root);
     }
 }
@@ -398,7 +398,6 @@ void NoCopies() {
 }
 
 void NoRestoreCopies() {
-    Require(!std::filesystem::exists("_sd_restore_tmp/kept") && !std::filesystem::exists("_sd_restore_old/kept"));
     if (!std::filesystem::exists("_sd_transaction")) return;
     for (const auto& entry : std::filesystem::directory_iterator("_sd_transaction")) Require(!entry.is_directory());
 }
@@ -537,7 +536,7 @@ void RestoreReaders(const std::filesystem::path& executable) {
         const auto live = Tree("_sd/kept");
         std::printf("%s after a restore that could not be undone\n", reader);
         std::fflush(stdout);
-        Require(Run(executable, {"restore-stuck", reader, "restore.place", "stuck"}) == 0);
+        Require(Run(executable, {"restore-stuck", reader, "transaction.place", "stuck"}) == 0);
         Require(Tree("_sd/kept") == live);
         if (std::strcmp(reader, "backup-live") == 0) Require(Tree(Backup / "save") == live);
     }
@@ -552,7 +551,7 @@ void RestoreSidecars(const std::filesystem::path& executable) {
         const auto blocks = Read("_sd/kept.blocks");
         std::printf("%s\n", mode);
         std::fflush(stdout);
-        Require(Run(executable, {"restore-failed", "old", "restore.copy", mode}) == 0);
+        Require(Run(executable, {"restore-failed", "old", "transaction.copy", mode}) == 0);
         Require(Tree("_sd/kept") == live && Read("_sd/kept.param") == param && Read("_sd/kept.blocks") == blocks);
         NoRestoreCopies();
     }
@@ -565,10 +564,53 @@ void HeldFiles(const std::filesystem::path& executable) {
         Require(Run(executable, {"backup", "new", step, "hold"}) == 0);
         Require(Run(executable, {"check", "new"}) == 0);
     }
-    for (const char* step : {"restore.state", "restore.aside", "restore.place", "restore.commit"}) {
+    for (const char* step : {"transaction.begin", "transaction.aside", "transaction.place", "transaction.complete"}) {
         Start(executable);
         Require(Run(executable, {"restore", "old", step, "hold"}) == 0);
     }
+}
+
+void HeldPublicationLock() {
+    const auto hold = [] {
+        const HANDLE file = CreateFileW(std::filesystem::path("_sd_transaction/publication.lock").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        Require(file != INVALID_HANDLE_VALUE);
+        return file;
+    };
+    Require(sceSaveDataInitialize3(nullptr) == 0);
+    auto name = Name();
+    SaveDataPrepareParam prepare{};
+    prepare.resource = sceSaveDataCreateTransactionResource(0);
+    Require(prepare.resource > 0);
+    SaveDataMount3 request{};
+    request.user_id = 7;
+    request.dir_name = &name;
+    request.mount_mode = 2 | 32;
+    request.blocks = 96;
+    request.resource = prepare.resource;
+    SaveDataMountResult mounted{};
+    Require(sceSaveDataMount3(&request, &mounted) == 0);
+    Require(sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0);
+    const auto write = [&](const char* text) { Write(ResolveDiskPath_nid_no_patch(mounted.mount_point.data) / "state", text); };
+    SaveDataCommitParam commit{};
+    commit.resource = prepare.resource;
+    write("first");
+    Require(sceSaveDataCommit(&commit) == 0 && Read("_sd/kept/state") == "first");
+    write("second");
+    {
+        const HANDLE brief = hold();
+        const std::jthread release([brief] {
+            Sleep(30);
+            CloseHandle(brief);
+        });
+        Require(sceSaveDataCommit(&commit) == 0);
+    }
+    Require(Read("_sd/kept/state") == "second");
+    write("third");
+    const HANDLE lasting = hold();
+    Require(sceSaveDataCommit(&commit) == Internal && Read("_sd/kept/state") == "second");
+    CloseHandle(lasting);
+    Require(sceSaveDataCommit(&commit) == 0 && Read("_sd/kept/state") == "third");
+    Require(sceSaveDataUmount2(2, &mounted.mount_point) == 0 && sceSaveDataTerminate() == 0);
 }
 #endif
 
@@ -701,6 +743,104 @@ void Invalid(const std::filesystem::path& executable) {
     NoCopies();
 }
 
+void Integrity(const std::filesystem::path& executable) {
+    const auto original = Start(executable);
+    const auto blocks = Read(Backup / "save.blocks");
+    Write(Backup / "save.blocks", "corrupt-blocks\n");
+    const auto corruptBlocks = Tree(Backup);
+    Require(Run(executable, {"check", "invalid"}) == 0);
+    Require(Tree(Backup) == corruptBlocks);
+    Write("_sd/kept/live-only", "not in the backup");
+    const auto live = Tree("_sd/kept");
+    const auto param = Read("_sd/kept.param");
+    const auto liveBlocks = Read("_sd/kept.blocks");
+    Require(Run(executable, {"restore-failed", "old"}) == 0);
+    Require(Tree("_sd/kept") == live && Read("_sd/kept.param") == param && Read("_sd/kept.blocks") == liveBlocks);
+    Require(Tree(Backup) == corruptBlocks);
+    Write(Backup / "save.blocks", blocks);
+    Require(Run(executable, {"check", "old"}) == 0);
+    Require(Tree(Backup) == original);
+
+    Write(Backup / "save.blocks", "-1\n");
+    const auto negativeBlocks = Tree(Backup);
+    Require(Run(executable, {"check", "invalid"}) == 0);
+    Require(Tree(Backup) == negativeBlocks);
+    Require(Run(executable, {"restore-failed", "old"}) == 0);
+    Require(Tree("_sd/kept") == live && Read("_sd/kept.param") == param && Read("_sd/kept.blocks") == liveBlocks);
+    Write(Backup / "save.blocks", blocks);
+    Require(Run(executable, {"check", "old"}) == 0);
+
+    Write(Backup / "save.blocks", std::string("1\x1ax", 3));
+    const auto ctrlZBlocks = Tree(Backup);
+    Require(Run(executable, {"check", "invalid"}) == 0);
+    Require(Tree(Backup) == ctrlZBlocks);
+    Require(Run(executable, {"restore-failed", "old"}) == 0);
+    Require(Tree("_sd/kept") == live && Read("_sd/kept.param") == param && Read("_sd/kept.blocks") == liveBlocks);
+    Write(Backup / "save.blocks", blocks + "\r");
+    Require(Run(executable, {"check", "old"}) == 0);
+    Write(Backup / "save.blocks", blocks);
+
+    const auto unicodePayload = Backup / "save" / std::filesystem::path(u8"café.bin");
+    Write(unicodePayload, "unicode-payload");
+    Require(Run(executable, {"check", "old"}) == 0);
+    Require(Run(executable, {"restore", "old"}) == 0);
+    Require(Read(std::filesystem::path("_sd/kept") / std::filesystem::path(u8"café.bin")) == "unicode-payload");
+    Require(std::filesystem::remove(unicodePayload));
+    Require(std::filesystem::remove(std::filesystem::path("_sd/kept") / std::filesystem::path(u8"café.bin")));
+    Require(Run(executable, {"check", "old"}) == 0);
+    Require(Tree(Backup) == original);
+
+    Require(std::filesystem::remove(Backup / "save.blocks"));
+    Require(!std::filesystem::exists(Backup / "save.blocks"));
+    Require(Run(executable, {"check", "old"}) == 0);
+    Require(Run(executable, {"restore", "old"}) == 0);
+    Require(Read("_sd/kept/nested/data.bin") == std::string("old") + std::string("\0\xff\x01", 3));
+    Write(Backup / "save.blocks", blocks);
+    Require(Run(executable, {"check", "old"}) == 0);
+    Require(Tree(Backup) == original);
+
+    Require(Run(executable, {"backup", "new", "backup.place"}) == Interrupted);
+    const auto staged = Tree(Staged);
+    Write(Old / "save.blocks", "0\n");
+    const auto invalidOld = Tree(Old);
+    Require(Run(executable, {"check", "invalid"}) == 0);
+    Require(Tree(Old) == invalidOld && Tree(Staged) == staged && !std::filesystem::exists(Backup));
+    Write(Old / "save.blocks", blocks);
+    Require(Run(executable, {"check", "old"}) == 0);
+    Require(Tree(Backup) == original);
+    NoCopies();
+
+    Require(Run(executable, {"backup", "new", "backup.place"}) == Interrupted);
+    Require(std::filesystem::remove(Old / "save.blocks"));
+    Require(Run(executable, {"check", "old"}) == 0);
+    Require(!std::filesystem::exists(Backup / "save.blocks"));
+    Require(Run(executable, {"restore", "old"}) == 0);
+    NoCopies();
+
+#ifndef _WIN32
+    if (geteuid() != 0) {
+        Start(executable);
+        const auto payload = Backup / "save/nested/data.bin";
+        const auto payloadBytes = Read(payload);
+        std::filesystem::permissions(payload, std::filesystem::perms::none);
+        Require(Run(executable, {"check", "invalid"}) == 0);
+        std::filesystem::permissions(payload, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+        Require(Read(payload) == payloadBytes);
+        Write("_sd/kept/live-only", "not in the backup");
+        const auto unreadLive = Tree("_sd/kept");
+        const auto unreadParam = Read("_sd/kept.param");
+        const auto unreadBlocks = Read("_sd/kept.blocks");
+        std::filesystem::permissions(payload, std::filesystem::perms::none);
+        Require(Run(executable, {"restore-failed", "old"}) == 0);
+        std::filesystem::permissions(payload, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+        Require(Tree("_sd/kept") == unreadLive && Read("_sd/kept.param") == unreadParam && Read("_sd/kept.blocks") == unreadBlocks);
+        Require(Read(payload) == payloadBytes);
+        Require(Run(executable, {"check", "old"}) == 0);
+        Require(Run(executable, {"restore", "old"}) == 0);
+    }
+#endif
+}
+
 void Published(const std::filesystem::path& executable) {
     Start(executable);
     Require(Run(executable, {"backup", "new"}) == 0);
@@ -751,12 +891,11 @@ void ObstructedBackup(const std::filesystem::path& executable) {
 
 void ObstructedRestore(const std::filesystem::path& executable) {
     const std::array<const char*, 3> restoreSteps[] = {
-        {"restore.copy", "obstruct", "1"}, {"restore.copy", "obstruct", "2"}, {"restore.copy", "obstruct", "3"},
-        {"restore.copy", "obstruct", "4"}, {"restore.copy", "obstruct", "5"}, {"restore.copy", "obstruct", "6"},
-        {"restore.aside", "obstruct", "1"},
-        {"restore.state", "fail", "1"}, {"restore.aside", "fail", "1"}, {"restore.aside", "fail", "2"},
-        {"restore.aside", "fail", "3"}, {"restore.place", "fail", "1"}, {"restore.place", "fail", "2"},
-        {"restore.place", "fail", "3"}, {"restore.commit", "fail", "1"}};
+        {"transaction.copy", "obstruct", "1"}, {"transaction.copy", "obstruct", "2"}, {"transaction.copy", "obstruct", "3"},
+        {"transaction.copy", "obstruct", "4"}, {"transaction.copy", "obstruct", "5"}, {"transaction.copy", "obstruct", "6"},
+        {"transaction.begin", "fail", "1"}, {"transaction.aside", "fail", "1"}, {"transaction.aside", "fail", "2"},
+        {"transaction.aside", "fail", "3"}, {"transaction.place", "fail", "1"}, {"transaction.place", "fail", "2"},
+        {"transaction.place", "fail", "3"}, {"transaction.complete", "fail", "1"}};
     for (const auto& [step, mode, call] : restoreSteps) {
         const auto original = Start(executable);
         Write("_sd/kept/live-only", "not in the backup");
@@ -764,7 +903,6 @@ void ObstructedRestore(const std::filesystem::path& executable) {
         const auto param = Read("_sd/kept.param");
         const auto blocks = Read("_sd/kept.blocks");
         Require(Run(executable, {"restore-failed", "old", step, mode, call}) == 0);
-        if (std::strcmp(step, "restore.commit") == 0) Require(Run(executable, {"mount", "kept"}) == 0);
         Require(Tree("_sd/kept") == live && Read("_sd/kept.param") == param && Read("_sd/kept.blocks") == blocks);
         Require(Tree(Backup) == original);
         NoRestoreCopies();
@@ -847,10 +985,12 @@ int main(int argc, char** argv) {
         else if (operation == "looped") Looped(executable);
 #else
         else if (operation == "held_files") HeldFiles(executable);
+        else if (operation == "held_publication_lock") HeldPublicationLock();
 #endif
         else if (operation == "rollback") Rollback(executable);
         else if (operation == "delete_sidecar_failure") DeleteSidecarFailure(executable);
         else if (operation == "invalid") Invalid(executable);
+        else if (operation == "integrity") Integrity(executable);
         else if (operation == "published") Published(executable);
         else if (operation == "unpublished") Unpublished(executable);
         else if (operation == "obstructed_backup") ObstructedBackup(executable);

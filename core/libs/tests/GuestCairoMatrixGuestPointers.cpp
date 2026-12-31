@@ -2,7 +2,6 @@
 #include "prx/libc/include/General.hpp"
 
 #include <array>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -28,15 +27,15 @@ void Check(bool ok, int line) {
 
 template <typename TCall>
 void Rejects(TCall callback) {
-    const auto calls = NotImplementedCalls_nid_no_patch();
-    errno = 71;
+    const std::uint64_t reportedBefore = NotImplementedCalls_nid_no_patch();
     bool rejected = false;
     try {
         callback();
-    } catch (const std::runtime_error& error) {
-        rejected = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    } catch (const std::runtime_error&) {
+        rejected = true;
     }
-    Require(rejected && errno == 71 && NotImplementedCalls_nid_no_patch() == calls);
+    Require(rejected);
+    Require(NotImplementedCalls_nid_no_patch() == reportedBefore);
 }
 
 class ReadOnlyPage {

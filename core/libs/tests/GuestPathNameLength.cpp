@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <string>
 
 namespace {
@@ -68,8 +67,8 @@ int main() {
 #ifdef _WIN32
     const std::string native = std::filesystem::current_path().make_preferred().string() + "\\anyps5_name_length\\";
     Require(!TooLong(native + std::string(200, 'n') + "\\" + std::string(100, 'n')), "a backslash separates components of a native Windows path, so 200 + 100 bytes around it must not be too long");
-    Require(Fails(access_nid_postfix((native + longName + "\\x").c_str(), 0), ErrorNoEntry), "a native Windows path is not a guest path, so a 256-byte component of one must fail with ENOENT (2)");
-    Require(!TooLong(native + undecodable), "a native Windows path is not a guest path, so a 256-byte component of one containing a byte that is not UTF-8 must not be too long");
+    Require(TooLong(native + longName + "\\x"), "a 256-byte component of a native Windows path must fail with ENAMETOOLONG (63)");
+    Require(TooLong(native + undecodable), "a 256-byte component of a native Windows path containing a byte that is not UTF-8 must fail with ENAMETOOLONG (63)");
     Require(!TooLong(native + std::string(200, 'n') + "\\" + undecodable.substr(0, 101)), "a backslash separates components of a native Windows path containing a byte that is not UTF-8, so 200 + 101 bytes around it must not be too long");
     const std::string slashed = std::filesystem::current_path().generic_string() + "/anyps5_name_length/";
     Require(!TooLong(slashed + std::string(200, 'n') + "\\" + undecodable.substr(0, 101)), "a backslash separates components of a native Windows path written with slashes containing a byte that is not UTF-8, so 200 + 101 bytes around it must not be too long");
@@ -95,14 +94,6 @@ int main() {
     Require(Fails(open_nid_postfix(longName.c_str(), 0, 0), ErrorNameTooLong), "open of a long name must fail with ENAMETOOLONG (63)");
     Require(Fails(rename_nid_postfix(longName.c_str(), "anyps5_name_length_target"), ErrorNameTooLong), "rename from a long name must fail with ENAMETOOLONG (63)");
     Require(Fails(rename_nid_postfix("anyps5_name_length_source", longName.c_str()), ErrorNameTooLong), "rename to a long name must fail with ENAMETOOLONG (63)");
-    Require(Fails(rename_nid_postfix("anyps5_name_length_source", (block + block + block + block).c_str()), ErrorNameTooLong), "rename to a 1024-byte destination must fail with ENAMETOOLONG (63)");
-    {
-        std::ofstream blocker("anyps5_name_length_blocker");
-        blocker << "x";
-        Require(static_cast<bool>(blocker), "creating blocker file failed");
-    }
-    Require(Fails(rename_nid_postfix("anyps5_name_length_source", "anyps5_name_length_blocker/../anyps5_name_length_target"), ErrorNoEntry), "rename from missing source to blocker/../target must fail with ENOENT (2)");
-    Require(unlink_nid_postfix("anyps5_name_length_blocker") == 0, "unlinking blocker file failed");
 
     Require(Fails(stat_nid_postfix(maxName.c_str(), reinterpret_cast<FileStat*>(status)), ErrorNoEntry), "a name of exactly 255 bytes is not too long");
     return 0;

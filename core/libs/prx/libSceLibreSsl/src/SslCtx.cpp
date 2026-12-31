@@ -1,5 +1,6 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "StoreLoad.hpp"
 #include <cerrno>
 #include <climits>
 #include <cstddef>
@@ -111,10 +112,16 @@ enum Command : int {
 };
 
 constexpr int ErrLibSsl = 20;
+constexpr int ErrLibEvp = 6;
+constexpr int ErrLibAsn1 = 13;
 constexpr int ErrFunctionNone = 0xfff;
+constexpr int ErrEvpLibrary = 6;
+constexpr int ErrUnsupportedAlgorithm = 156;
+constexpr int ErrUnknownPublicKeyType = 163;
 constexpr int ShouldNotHaveBeenCalled = 66;
 constexpr int SessionIdContextTooLong = 273;
 constexpr int InvalidTicketKeysLength = 325;
+constexpr int NoCertificateAssigned = 177;
 constexpr std::int64_t TicketKeysLength = 48;
 constexpr std::int64_t MinSendFragment = 512;
 constexpr std::int64_t MaxPlainLength = 16384;
@@ -257,36 +264,69 @@ void PutSslError(int reason) {
 
 extern "C" {
 
+int APS5_VABI SSL_CTX_use_certificate_nid_postfix(LibreSslCtx* ctx, void* certificate) {
+    if (certificate == nullptr) {
+        PutSslError(67);
+        return 0;
+    }
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI SSL_CTX_get_verify_mode_nid_postfix(LibreSslCtx* ctx) {
-    return Context(ctx, __func__).verifyMode;
+    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    return ReadField(ctx, &LibreSslCtx::verifyMode, __func__);
 }
 
 void* APS5_VABI SSL_CTX_get_cert_store_nid_postfix(LibreSslCtx* ctx) {
-    return Context(ctx, __func__).certStore;
+    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    return ReadField(ctx, &LibreSslCtx::certStore, __func__);
 }
 
 void APS5_VABI SSL_CTX_set_cert_store_nid_postfix(LibreSslCtx* ctx, LibreSslX509Store* store) {
-    LibreSslCtx& context = Context(ctx, __func__);
-    X509_STORE_free_nid_postfix(static_cast<LibreSslX509Store*>(context.certStore));
-    context.certStore = store;
+    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    auto* const oldStore = static_cast<LibreSslX509Store*>(ReadField(ctx, &LibreSslCtx::certStore, __func__));
+    WriteField(ctx, &LibreSslCtx::certStore, static_cast<void*>(store), __func__);
+    X509_STORE_free_nid_postfix(oldStore);
+}
+
+int APS5_VABI SSL_CTX_load_verify_locations_nid_postfix(LibreSslCtx* ctx, const char* file, const char* path) {
+    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    return LibreSsl::StoreLoadLocations_nid_no_patch(static_cast<LibreSslX509Store*>(ReadField(ctx, &LibreSslCtx::certStore, __func__)), file, path);
 }
 
 void APS5_VABI SSL_CTX_set_quiet_shutdown_nid_postfix(LibreSslCtx* ctx, int mode) {
-    LibreSslCtx& context = Context(ctx, __func__);
-    if (!context.internal) throw std::invalid_argument(std::string(__func__) + ": null internal state");
-    context.internal->quietShutdown = mode;
+    WriteField(GuestInternal(ctx, __func__), &LibreSslCtxInternal::quietShutdown, mode, __func__);
 }
 
 void APS5_VABI SSL_CTX_set_default_passwd_cb_nid_postfix(LibreSslCtx* ctx, void* callback) {
-    Context(ctx, __func__).defaultPasswdCallback = callback;
+    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    WriteField(ctx, &LibreSslCtx::defaultPasswdCallback, callback, __func__);
 }
 
 void APS5_VABI SSL_CTX_set_default_passwd_cb_userdata_nid_postfix(LibreSslCtx* ctx, void* userdata) {
-    Context(ctx, __func__).defaultPasswdCallbackUserdata = userdata;
+    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    WriteField(ctx, &LibreSslCtx::defaultPasswdCallbackUserdata, userdata, __func__);
 }
 
 int APS5_VABI SSL_CTX_set_ex_data_nid_postfix(LibreSslCtx* ctx, int index, void* value) {
     return SetCtxExData_nid_no_patch(Internal(ctx, __func__), index, value);
+}
+
+int APS5_VABI SSL_CTX_use_PrivateKey_ASN1_nid_postfix(int type, LibreSslCtx*, const unsigned char*, std::int64_t) {
+    if (type != 0) NotImplemented_nid_no_patch(__func__);
+
+    void* const pkey = EVP_PKEY_new_nid_postfix();
+    if (!pkey) {
+        LibreSslPutError_nid_no_patch(ErrLibAsn1, ErrFunctionNone, ErrEvpLibrary);
+        PutSslError(13);
+        return 0;
+    }
+
+    LibreSslPutError_nid_no_patch(ErrLibEvp, ErrFunctionNone, ErrUnsupportedAlgorithm);
+    LibreSslPutError_nid_no_patch(ErrLibAsn1, ErrFunctionNone, ErrUnknownPublicKeyType);
+    EVP_PKEY_free_nid_postfix(pkey);
+    PutSslError(13);
+    return 0;
 }
 
 std::int64_t APS5_VABI SSL_CTX_ctrl_nid_postfix(LibreSslCtx* ctx, int cmd, std::int64_t larg, void* parg) {
@@ -404,8 +444,20 @@ std::int64_t APS5_VABI SSL_CTX_callback_ctrl_nid_postfix(LibreSslCtx* ctx, int c
     }
 }
 
+int APS5_VABI SSL_CTX_check_private_key_nid_postfix(const LibreSslCtx* ctx) {
+    if (!ctx) {
+        PutSslError(NoCertificateAssigned);
+        return 0;
+    }
+    if (!ReadField(GuestInternal(ctx, __func__), &LibreSslCtxInternal::cert, __func__)) {
+        PutSslError(NoCertificateAssigned);
+        return 0;
+    }
+    NotImplemented_nid_no_patch(__func__);
+}
+
 void APS5_VABI SSL_CTX_set_msg_callback_nid_postfix(LibreSslCtx* ctx, void* callback) {
-    Internal(ctx, __func__).msgCallback = callback;
+    WriteField(GuestInternal(ctx, __func__), &LibreSslCtxInternal::msgCallback, callback, __func__);
 }
 
 void APS5_VABI SSL_CTX_set_verify_nid_postfix(LibreSslCtx* ctx, int mode, void* callback) {
@@ -413,6 +465,12 @@ void APS5_VABI SSL_CTX_set_verify_nid_postfix(LibreSslCtx* ctx, int mode, void* 
     RequireGuestWritablePreservingErrno(FieldBytes(internal, &LibreSslCtxInternal::defaultVerifyCallback), sizeof(void*), __func__);
     WriteField(ctx, &LibreSslCtx::verifyMode, mode, __func__);
     WriteField(internal, &LibreSslCtxInternal::defaultVerifyCallback, callback, __func__);
+}
+
+int APS5_VABI SSL_CTX_add_client_CA_nid_postfix(LibreSslCtx* ctx, void* certificate) {
+    GuestInternal(ctx, __func__);
+    if (!certificate) return 0;
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI SSL_CTX_set_session_id_context_nid_postfix(LibreSslCtx* ctx, const unsigned char* sidCtx, unsigned int length) {

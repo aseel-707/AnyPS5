@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 #include <stdexcept>
 #include <string>
@@ -25,17 +26,11 @@
 #else
 #include <langinfo.h>
 #include <locale.h>
-#ifdef __APPLE__
-#include <crt_externs.h>
-#else
-extern "C" {
-extern char** environ;
-}
-#endif
 #endif
 
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include "prx/libc/include/GuestTimeZoneName.hpp"
 #include "prx/libc/include/SonyCrt.hpp"
@@ -630,6 +625,37 @@ char* GuestZoneName(int index) {
 }
 }
 
+int GuestZoneIsDst_nid_no_patch(std::string_view name) {
+    const ZoneScope zone;
+    for (int index = 0; index < 2; ++index) {
+        const char* candidate = GuestZoneName(index);
+        if (candidate != nullptr && name == candidate) return index;
+    }
+    return -1;
+}
+
+std::string GuestLocale::FormatTimeConversion(const GuestTm& time, const char* format, char conversion) {
+    std::optional<ZoneScope> zone;
+    if (conversion == 'z' || conversion == 'Z' ||
+        ((conversion == 'c' || conversion == 'x' || conversion == 'X') &&
+         &conversionFormats() != &cConversionFormats())) {
+        zone.emplace();
+        tzset_nid_postfix();
+    }
+
+    std::string text(64, '\0');
+    for (;;) {
+        FormatBuffer<char> buffer{text.data(), text.size()};
+        formatTime(buffer, format, time);
+        if (!buffer.full) {
+            text.resize(buffer.offset);
+            return text;
+        }
+        if (text.size() > text.max_size() / 2) throw std::length_error("time_put conversion exceeds string capacity");
+        text.resize(text.size() * 2);
+    }
+}
+
 extern "C" {
 
 char* tzname_nid_postfix[2] = {GuestZoneName(0), GuestZoneName(1)};
@@ -659,29 +685,10 @@ void RegisterClockGetres_nid_no_patch(ClockGetresFn_nid_no_patch fn) {
 }
 
 int APS5_VABI timespec_getres_nid_postfix(KernelTimespec* result, int base) {
-    if (base != TIME_UTC) return 0;
+    if (base != 1) return 0;
     const auto clockGetres = registeredClockGetres.load(std::memory_order_acquire);
-    if (clockGetres != nullptr) return clockGetres(0, result) == 0 ? TIME_UTC : 0;
-    const int savedErrno = errno;
-    KernelTimespec resolution{};
-#ifdef _WIN32
-    resolution.tv_sec = 0;
-    resolution.tv_nsec = 100;
-#else
-    timespec host{};
-    if (clock_getres(CLOCK_REALTIME, &host) != 0) {
-        errno = savedErrno;
-        return 0;
-    }
-    resolution.tv_sec = static_cast<std::int64_t>(host.tv_sec);
-    resolution.tv_nsec = static_cast<std::int64_t>(host.tv_nsec);
-#endif
-    if (result != nullptr && !GuestCopyOut_nid_no_patch(result, &resolution, sizeof(resolution))) {
-        errno = savedErrno;
-        return 0;
-    }
-    errno = savedErrno;
-    return TIME_UTC;
+    if (clockGetres == nullptr) NotImplemented_nid_no_patch(__func__);
+    return clockGetres(0, result) == 0 ? 1 : 0;
 }
 
 int64_t APS5_VABI libc_time_nid_postfix(int64_t* timer) {
@@ -1062,50 +1069,5 @@ int APS5_VABI ctime_s_nid_postfix(char* buffer, std::size_t size, const std::int
 int APS5_VABI asctime_s_nid_postfix(char* buffer, std::size_t size, const GuestTm* time) {
     return SonyAsctimeS(buffer, size, time);
 }
-
-#ifdef _WIN32
-bool SnapshotHostEnvironmentWide_nid_no_patch(std::vector<std::wstring>& entries) {
-    entries.clear();
-    std::lock_guard<std::recursive_mutex> lock(zoneMutex());
-    const std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> inherited(GetEnvironmentStringsW(), FreeEnvironmentStringsW);
-    if (!inherited) return false;
-    for (const wchar_t* at = inherited.get(); *at != L'\0';) {
-        const std::wstring entry(at);
-        at += entry.size() + 1;
-        entries.push_back(entry);
-    }
-    return true;
-}
-#else
-void SnapshotHostEnvironment_nid_no_patch(std::vector<std::string>& entries) {
-    entries.clear();
-    std::lock_guard<std::recursive_mutex> lock(zoneMutex());
-#ifdef __APPLE__
-    char* const* current = *_NSGetEnviron();
-#else
-    char* const* current = environ;
-#endif
-    if (current == nullptr) return;
-    for (std::size_t index = 0; current[index] != nullptr; ++index) {
-        entries.emplace_back(current[index]);
-    }
-}
-
-bool ReadHostEnvironment_nid_no_patch(const char* name, std::string& value) {
-    value.clear();
-    if (name == nullptr) return false;
-    std::lock_guard<std::recursive_mutex> lock(zoneMutex());
-    const char* current = std::getenv(name);
-    if (current == nullptr || *current == '\0') return false;
-    value = current;
-    return true;
-}
-
-bool SetHostEnvironmentIfAbsent_nid_no_patch(const char* name, const char* value) {
-    if (name == nullptr || value == nullptr) return false;
-    std::lock_guard<std::recursive_mutex> lock(zoneMutex());
-    return ::setenv(name, value, 0) == 0;
-}
-#endif
 
 }

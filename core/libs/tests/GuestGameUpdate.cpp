@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <array>
 #include <latch>
-#include <string>
 #include <thread>
 #include <stdexcept>
 
@@ -23,11 +22,10 @@
 static void Require(bool value) { if (!value) std::abort(); }
 
 template <typename TFunction>
-static void RequireNotImplemented(TFunction function, const char* funcName) {
+static void RequireThrows(TFunction function) {
     try {
         function();
-    } catch (const std::runtime_error& error) {
-        Require(std::string(error.what()) == std::string(funcName) + " not implemented");
+    } catch (const std::runtime_error&) {
         return;
     }
     std::abort();

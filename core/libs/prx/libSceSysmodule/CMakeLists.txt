@@ -13,7 +13,7 @@ if(BUILD_TESTING)
     if(WIN32)
         set(guestSysmoduleLibcLink copy_if_different)
     else()
-        set(guestSysmoduleLibcLink create_hardlink)
+        set(guestSysmoduleLibcLink create_symlink)
     endif()
     add_custom_target(guest_sysmodule_runtime
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different

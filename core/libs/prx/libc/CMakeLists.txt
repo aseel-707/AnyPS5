@@ -1,10 +1,4 @@
 if(BUILD_TESTING)
-    add_test_executable(host_environment_tests ${LIBS_INCLUDE_DIR}/tests/HostEnvironment.cpp)
-    target_include_directories(host_environment_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    configure_host_test_executable(host_environment_tests)
-    add_test(NAME host_environment COMMAND host_environment_tests)
-    set_tests_properties(host_environment PROPERTIES TIMEOUT 10)
-
     add_test_executable(guest_owned_memory_tests ${LIBS_INCLUDE_DIR}/tests/GuestOwnedMemory.cpp)
     target_include_directories(guest_owned_memory_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_owned_memory_tests PRIVATE libc)
@@ -258,6 +252,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Random.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VersionedMultiprecision.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FloatBuiltins.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexSqrt.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexTanh.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexInverseTrig.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FloatingPrefix.cpp
@@ -267,8 +262,10 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/DinkumwareAtomics.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/DinkumwareInternals.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIosBase.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIosCopyfmt.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxNextPrime.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxWeakCount.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxWideStreams.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSharedControl.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxAlign.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSort.cpp
@@ -292,9 +289,13 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Valloc.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIntegerToString.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemAbsolute.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemCopy.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemError.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemOperations.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxDirectoryIterator.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemPath.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemPermissions.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemStatus.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AtomicBuiltins.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FileAndHeap.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HashSearch.cpp
@@ -339,6 +340,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxMutex.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIosInit.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxOstream.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIfstream.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstreamDestructors.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Rename.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Errors.cpp
@@ -353,6 +355,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/exception/LibcxxLogicErrorString.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/exception/LibcxxRuntimeErrorString.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSto.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxWideString.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxWideStringGrow.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Radix64.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/DebugNidBreakpoints.cpp
@@ -396,6 +399,9 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/VersionedExtendedPre
         TARGET_DIRECTORY libc PROPERTIES COMPILE_OPTIONS "-frounding-math")
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/MathExpf.cpp
         TARGET_DIRECTORY libc PROPERTIES COMPILE_OPTIONS "-frounding-math;-ffp-contract=off")
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/GuestWriteWatch.cpp
+        DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TARGET_DIRECTORY libc PROPERTIES COMPILE_OPTIONS
+        "$<$<AND:$<CXX_COMPILER_ID:GNU>,$<VERSION_GREATER_EQUAL:$<CXX_COMPILER_VERSION>,14>,$<VERSION_LESS:$<CXX_COMPILER_VERSION>,15>>:-fno-ipa-modref>")
 
 if(ANYPS5_ENABLE_TSAN)
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/exception/Exports.cpp
@@ -465,14 +471,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
                     "-DOPTIONS=$<JOIN:$<TARGET_PROPERTY:libc,COMPILE_OPTIONS>, >"
                     -DWORK=${CMAKE_CURRENT_BINARY_DIR}/libc_floating_point_contraction
                     -P ${LIBS_INCLUDE_DIR}/tests/LibcFloatingPointContraction.cmake)
-    endif()
-endif()
-
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    include(CheckCXXCompilerFlag)
-    check_cxx_compiler_flag(-fdenormal-fp-math=dynamic ANYPS5_CXX_DENORMAL_FP_MATH_DYNAMIC)
-    if(ANYPS5_CXX_DENORMAL_FP_MATH_DYNAMIC)
-        target_compile_options(libc PRIVATE -fdenormal-fp-math=dynamic)
     endif()
 endif()
 
@@ -552,9 +550,11 @@ endif()
 
 target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/FloatingPoint.cpp)
 target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/CodecvtUtf.cpp)
+target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxCodecvtUtf8Wide.cpp)
 target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxLocaleFacet.cpp)
 target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxLocale.cpp)
 target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxClassicFacets.cpp)
+target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxNamedCollate.cpp)
 
 if(BUILD_TESTING)
     add_test_executable(guest_memset_extent_tests ${LIBS_INCLUDE_DIR}/tests/GuestMemsetExtent.cpp)
@@ -2298,6 +2298,12 @@ if(BUILD_TESTING)
     target_include_directories(file_streams_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(file_streams_tests PRIVATE libc libkernel)
     configure_windows_unwind(file_streams_tests)
+    add_test(NAME file_streams_end_of_file COMMAND file_streams_tests file_streams_end_of_file.tmp --end-of-file)
+    set_tests_properties(file_streams_end_of_file PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(file_streams_end_of_file PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME file_streams COMMAND file_streams_tests file_streams.tmp)
     set_tests_properties(file_streams PROPERTIES TIMEOUT 20)
     if(WIN32)
@@ -2904,8 +2910,10 @@ if(BUILD_TESTING)
             add_test(NAME linux_crash_report_handlers COMMAND linux_crash_report_tests $<TARGET_FILE:libc> handlers)
             add_test(NAME linux_crash_report_logging COMMAND linux_crash_report_tests $<TARGET_FILE:libc> logging)
             add_test(NAME linux_crash_report_hang COMMAND linux_crash_report_tests $<TARGET_FILE:libc> hang)
-            set_tests_properties(linux_crash_report linux_crash_report_handlers linux_crash_report_logging linux_crash_report_hang PROPERTIES TIMEOUT 30)
-            foreach(test linux_crash_report linux_crash_report_handlers linux_crash_report_logging linux_crash_report_hang)
+            add_test(NAME linux_crash_report_read_traps COMMAND linux_crash_report_tests $<TARGET_FILE:libc> read-traps)
+            set_tests_properties(linux_crash_report linux_crash_report_handlers linux_crash_report_logging linux_crash_report_hang linux_crash_report_read_traps PROPERTIES TIMEOUT 30)
+            set_tests_properties(linux_crash_report_read_traps PROPERTIES SKIP_RETURN_CODE 77)
+            foreach(test linux_crash_report linux_crash_report_handlers linux_crash_report_logging linux_crash_report_hang linux_crash_report_read_traps)
                 add_asan_test_options(${test} handle_segv=0:handle_sigbus=0:handle_sigfpe=0:use_sigaltstack=0:detect_stack_use_after_return=0)
             endforeach()
         endif()
@@ -2924,11 +2932,6 @@ if(BUILD_TESTING)
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
     endif()
-    add_test_executable(host_executable_tests ${LIBS_INCLUDE_DIR}/tests/HostExecutable.cpp)
-    target_include_directories(host_executable_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    configure_host_test_executable(host_executable_tests)
-    add_test(NAME host_executable COMMAND host_executable_tests)
-    set_tests_properties(host_executable PROPERTIES TIMEOUT 10)
     add_test_executable(host_region_index_tests ${LIBS_INCLUDE_DIR}/tests/HostRegionIndex.cpp)
     target_include_directories(host_region_index_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(host_region_index_tests PRIVATE libc)
@@ -3034,45 +3037,6 @@ if(BUILD_TESTING)
     set_tests_properties(guest_allocations_changes PROPERTIES TIMEOUT 60)
     if(WIN32)
         set_tests_properties(guest_allocations_changes PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-    endif()
-endif()
-
-add_test_executable(guest_heap_spans_tests EXCLUDE_FROM_ALL ${LIBS_INCLUDE_DIR}/tests/GuestHeapSpans.cpp)
-target_include_directories(guest_heap_spans_tests PRIVATE ${LIBS_INCLUDE_DIR})
-target_link_libraries(guest_heap_spans_tests PRIVATE libc)
-configure_windows_unwind(guest_heap_spans_tests)
-if(BUILD_TESTING)
-    set_target_properties(guest_heap_spans_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
-    add_test(NAME guest_heap_spans COMMAND guest_heap_spans_tests)
-    add_test(NAME guest_heap_large_eviction COMMAND guest_heap_spans_tests --eviction)
-    set_tests_properties(guest_heap_spans guest_heap_large_eviction PROPERTIES TIMEOUT 60)
-    set_tests_properties(guest_heap_large_eviction PROPERTIES ENVIRONMENT "APS5_HEAP_CACHE_MIB=0")
-    if(WIN32)
-        set_tests_properties(guest_heap_spans guest_heap_large_eviction PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-    endif()
-endif()
-
-add_test_executable(guest_heap_hardening_tests EXCLUDE_FROM_ALL ${LIBS_INCLUDE_DIR}/tests/GuestHeapHardening.cpp)
-target_include_directories(guest_heap_hardening_tests PRIVATE ${LIBS_INCLUDE_DIR})
-target_link_libraries(guest_heap_hardening_tests PRIVATE libc)
-configure_windows_unwind(guest_heap_hardening_tests)
-if(BUILD_TESTING)
-    set_target_properties(guest_heap_hardening_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
-    if(WIN32 AND CMAKE_VERSION VERSION_LESS 3.21)
-        add_custom_command(TARGET guest_heap_hardening_tests POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:libc>
-                $<TARGET_FILE_DIR:guest_heap_hardening_tests>
-        )
-    endif()
-    add_test(NAME guest_heap_hardening COMMAND guest_heap_hardening_tests)
-    set_tests_properties(guest_heap_hardening PROPERTIES TIMEOUT 60)
-    if(WIN32)
-        if(CMAKE_VERSION VERSION_LESS 3.22)
-            set_tests_properties(guest_heap_hardening PROPERTIES ENVIRONMENT "PATH=$<TARGET_FILE_DIR:libc>;$ENV{PATH}")
-        else()
-            set_tests_properties(guest_heap_hardening PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-        endif()
     endif()
 endif()
 

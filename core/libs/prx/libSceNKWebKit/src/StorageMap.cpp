@@ -32,7 +32,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -192,7 +191,7 @@ void ValidateGuestStringImpl(StringImpl* impl, bool writableHeader, const char* 
 }
 
 String Share(StringImpl* impl) {
-    if (impl) std::atomic_ref<unsigned>(impl->refCount).fetch_add(2U, std::memory_order_relaxed);
+    if (impl) impl->refCount += 2U;
     return String(impl);
 }
 

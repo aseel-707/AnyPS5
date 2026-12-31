@@ -68,8 +68,8 @@
 #include <string>
 #include <utility>
 #include "prx/libSceLibreSsl/include/Bio.hpp"
-#include "prx/libSceLibreSsl/include/X509Internal.hpp"
 #include "PemReadBio.hpp"
+#include "X509Aux.hpp"
 
 namespace LibreSsl {
 
@@ -78,6 +78,7 @@ namespace {
 constexpr int BufferLibrary = 7;
 constexpr int BioLibrary = 32;
 constexpr int PemLibrary = 9;
+constexpr int Asn1Library = 13;
 constexpr int ErrorFunctionUnknown = 0xfff;
 constexpr int ErrorMallocFailure = 65;
 constexpr int BioUninitialized = 120;
@@ -308,6 +309,8 @@ int ReadLine(Bio* bio, std::array<char, 256>& line) {
     return index;
 }
 
+}
+
 bool ReadPem(Bio* bio, PemBuffers& buffers, long& length) {
     buffers.name = NewPemBuffer();
     buffers.header = NewPemBuffer();
@@ -460,8 +463,6 @@ bool ReadCipherInfo(const char* header, const char* function) {
     NotImplemented_nid_no_patch((std::string(function) + ": DEK-Info cipher lookup and decryption of an encrypted PEM record").c_str());
 }
 
-}
-
 void PutPemError(int reason) {
     LibreSslPutError_nid_no_patch(PemLibrary, ErrorFunctionUnknown, reason, __FILE__, __LINE__);
 }
@@ -513,48 +514,12 @@ LibreSslX509* ReadPemRecord(Bio* bio, LibreSslX509** certificate, LibreSslPemPas
     PemBuffers record;
     long length = 0;
     if (!ReadPemBytes(bio, name, record, length, function)) return nullptr;
-    const auto* const start = reinterpret_cast<const unsigned char*>(record.data->data);
-    const auto* data = start;
-    if (std::strcmp(record.name->data, "TRUSTED CERTIFICATE") == 0) {
-        LibreSslX509* decoded = d2i_X509_nid_postfix(nullptr, &data, length);
-        if (!decoded) {
-            PutPemError(13);
-            return nullptr;
-        }
-        const std::size_t consumed = static_cast<std::size_t>(data - start);
-        const std::size_t total = static_cast<std::size_t>(length);
-        if (consumed < total) {
-            const bool validAux = LibreSslValidateX509AuxDer_nid_no_patch(data, total - consumed);
-            X509_free_nid_postfix(decoded);
-            if (!validAux) {
-                PutPemError(13);
-                return nullptr;
-            }
-            NotImplemented_nid_no_patch(function);
-        }
-        if (certificate) {
-            LibreSslX509* existing = nullptr;
-            const int savedErrno = errno;
-            const bool readOk = GuestCopyIn_nid_no_patch(&existing, certificate, sizeof(existing));
-            errno = savedErrno;
-            if (!readOk) {
-                X509_free_nid_postfix(decoded);
-                throw std::invalid_argument(std::string(function) + ": unreadable output certificate pointer");
-            }
-            const int savedErrno2 = errno;
-            const bool writeOk = GuestCopyOut_nid_no_patch(certificate, &decoded, sizeof(decoded));
-            errno = savedErrno2;
-            if (!writeOk) {
-                X509_free_nid_postfix(decoded);
-                throw std::invalid_argument(std::string(function) + ": unwritable output certificate pointer");
-            }
-            if (existing) X509_free_nid_postfix(existing);
-        }
-        return decoded;
-    }
-    LibreSslX509* decoded = d2i_X509_nid_postfix(certificate, &data, length);
-    if (!decoded) PutPemError(13);
-    return decoded;
+    const unsigned char* input = reinterpret_cast<const unsigned char*>(record.data->data);
+    LibreSslX509* result = std::strcmp(name, "TRUSTED CERTIFICATE") == 0
+                               ? X509AuxRead_nid_no_patch(certificate, &input, length)
+                               : d2i_X509_nid_postfix(certificate, &input, length);
+    if (result == nullptr) PutPemError(Asn1Library);
+    return result;
 }
 
 }

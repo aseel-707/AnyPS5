@@ -11,7 +11,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <ios>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -23,7 +22,6 @@
 #include <libxml/parser.h>
 
 // The game is fully installed on the host, so every chunk is local and nothing is pending.
-static constexpr int SCE_PLAYGO_ERROR_NOMEM = static_cast<int>(0x80B20001);
 static constexpr int SCE_PLAYGO_ERROR_BAD_POINTER = static_cast<int>(0x80B2000A);
 static constexpr int SCE_PLAYGO_ERROR_BAD_HANDLE = static_cast<int>(0x80B20009);
 static constexpr int PLAYGO_HANDLE = 1;
@@ -43,7 +41,6 @@ static uint64_t g_languageMask = PLAYGO_LANGUAGE_MASK_ALL;
 static constexpr int SCE_PLAYGO_ERROR_BAD_CHUNK_ID = static_cast<int>(0x80B2000C);
 static constexpr int SCE_PLAYGO_ERROR_BAD_SIZE = static_cast<int>(0x80B2000B);
 static constexpr int SCE_PLAYGO_ERROR_BAD_LOCUS = static_cast<int>(0x80B20010);
-static constexpr int SCE_PLAYGO_ERROR_EIO = static_cast<int>(0x80B20011);
 static constexpr int SCE_PLAYGO_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80B20004);
 static constexpr int SCE_PLAYGO_ERROR_NOT_INITIALIZED = static_cast<int>(0x80B20005);
 static constexpr int SCE_PLAYGO_ERROR_BAD_SPEED = static_cast<int>(0x80B2000D);
@@ -65,11 +62,19 @@ struct ChunkTable {
 
 static bool ReadPackageChunks(ChunkTable& table) {
     constexpr std::size_t CountOffset = 0x0A;
-    std::ifstream file(ResolvePath_nid_no_patch("/app0/sce_sys/playgo-chunk.dat"), std::ios::binary);
+    const auto path = ResolveArchivedPath_nid_no_patch("/app0/sce_sys/playgo-chunk.dat");
     char header[CountOffset + sizeof(uint16_t)]{};
-    if (!file) return false;
     const auto unreadable = [] { return std::runtime_error("scePlayGo: sce_sys/playgo-chunk.dat is not a chunk table this library reads (expected a plgx or plgo header with a nonzero chunk count)"); };
-    if (!file.read(header, sizeof(header)) || (std::memcmp(header, "plgx", 4) != 0 && std::memcmp(header, "plgo", 4) != 0)) throw unreadable();
+    if (AppArchiveOnly_nid_no_patch(path)) {
+        AppArchiveNode node{};
+        if (!AppArchiveLookup_nid_no_patch(path, &node) || node.Directory || node.Size < sizeof(header) ||
+            AppArchiveRead_nid_no_patch(node.Handle, 0, header, sizeof(header)) != sizeof(header)) throw unreadable();
+    } else {
+        std::ifstream file(path, std::ios::binary);
+        if (!file) return false;
+        if (!file.read(header, sizeof(header))) throw unreadable();
+    }
+    if (std::memcmp(header, "plgx", 4) != 0 && std::memcmp(header, "plgo", 4) != 0) throw unreadable();
     uint16_t count = 0;
     std::memcpy(&count, header + CountOffset, sizeof(count));
     if (count == 0) throw unreadable();
@@ -80,11 +85,14 @@ static bool ReadPackageChunks(ChunkTable& table) {
 
 static void RejectUnreadablePlayGoFiles() {
     std::error_code error;
-    const std::filesystem::path directory = ResolvePath_nid_no_patch("/app0/sce_sys");
-    for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
-        const auto name = entry.path().filename().string();
+    const auto directory = ResolveArchivedPath_nid_no_patch("/app0/sce_sys");
+    const auto check = [](const std::string& name) {
         if (name.rfind("playgo-", 0) == 0)
             throw std::runtime_error("scePlayGo: sce_sys/" + name + " is present but no chunk table (playgo-chunk.dat) or scenario file (playgo-scenario.json) is, so the chunk ids are unknown");
+    };
+    for (const auto& entry : std::filesystem::directory_iterator(directory, error)) check(entry.path().filename().string());
+    if (AppArchiveHasDirectory_nid_no_patch(directory)) {
+        for (const auto& entry : AppArchiveListDirectory_nid_no_patch(directory)) check(entry.Name);
     }
 }
 
@@ -156,7 +164,7 @@ static bool ReadChunkDefinitions(ChunkTable& table) {
         if (AppArchiveRead_nid_no_patch(node.Handle, 0, text.data(), node.Size) != node.Size)
             throw std::runtime_error("scePlayGo: cannot read playgo-chunkdefs.xml in app0.zar");
     } else {
-        std::ifstream file(path);
+        std::ifstream file(path, std::ios::binary);
         if (!file) return false;
         text.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
     }
@@ -184,7 +192,11 @@ static const ChunkTable& Chunks() {
         const ErrnoGuard errnoGuard;
         ChunkTable table;
         if (ReadChunkDefinitions(table) || ReadPackageChunks(table) || ReadExplicitChunks(table)) return table;
-        table.scenario = std::ifstream(ResolvePath_nid_no_patch("/app0/sce_sys/playgo-scenario.json")).good();
+        const auto scenario = ResolveArchivedPath_nid_no_patch("/app0/sce_sys/playgo-scenario.json");
+        AppArchiveNode node{};
+        table.scenario = AppArchiveOnly_nid_no_patch(scenario)
+            ? AppArchiveLookup_nid_no_patch(scenario, &node) && !node.Directory
+            : std::ifstream(scenario).good();
         if (table.scenario) {
             for (uint32_t id = 1; id < PLAYGO_SCENARIO_CHUNK_COUNT; ++id) table.ids.insert(static_cast<uint16_t>(id));
             return table;
@@ -269,6 +281,7 @@ int APS5_VABI scePlayGoGetChunkId(int handle, uint16_t* outChunkIdList, uint32_t
     if (!outEntries) return SCE_PLAYGO_ERROR_BAD_POINTER;
     const auto& valid = Chunks().ids;
     if (!outChunkIdList) {
+        if (!GuestWritable_nid_no_patch(outEntries, sizeof(*outEntries))) return SCE_PLAYGO_ERROR_BAD_POINTER;
         const auto count = static_cast<uint32_t>(valid.size());
         return GuestCopyOut_nid_no_patch(outEntries, &count, sizeof(count)) ? 0 : SCE_PLAYGO_ERROR_BAD_POINTER;
     }
@@ -278,7 +291,12 @@ int APS5_VABI scePlayGoGetChunkId(int handle, uint16_t* outChunkIdList, uint32_t
         if (list.size() == numberOfEntries) break;
         list.push_back(id);
     }
-    if (!GuestCopyOut_nid_no_patch(outChunkIdList, list.data(), list.size() * sizeof(uint16_t))) return SCE_PLAYGO_ERROR_BAD_POINTER;
+    const std::size_t listBytes = list.size() * sizeof(uint16_t);
+    if (!GuestWritable_nid_no_patch(outEntries, sizeof(*outEntries)) ||
+        (listBytes != 0 && !GuestWritable_nid_no_patch(outChunkIdList, listBytes))) {
+        return SCE_PLAYGO_ERROR_BAD_POINTER;
+    }
+    if (listBytes != 0 && !GuestCopyOut_nid_no_patch(outChunkIdList, list.data(), listBytes)) return SCE_PLAYGO_ERROR_BAD_POINTER;
     const auto written = static_cast<uint32_t>(list.size());
     return GuestCopyOut_nid_no_patch(outEntries, &written, sizeof(written)) ? 0 : SCE_PLAYGO_ERROR_BAD_POINTER;
 }
@@ -451,52 +469,9 @@ int APS5_VABI scePlayGoSetLanguageMask(int handle, uint64_t language_mask) {
 }
 
 int APS5_VABI scePlayGoSnapshot(int handle, const char* filename) {
-    const ErrnoGuard errnoGuard;
-    if (handle != PLAYGO_HANDLE) return SCE_PLAYGO_ERROR_BAD_HANDLE;
-    if (!filename) return SCE_PLAYGO_ERROR_BAD_POINTER;
-    std::string guestPath;
-    const int copyError = CopyGuestPath_nid_no_patch(filename, guestPath);
-    if (copyError == 14) return SCE_PLAYGO_ERROR_BAD_POINTER;
-    if (copyError == 12) return SCE_PLAYGO_ERROR_NOMEM;
-    if (copyError != 0 || guestPath.empty()) return SCE_PLAYGO_ERROR_INVALID_ARGUMENT;
-    std::filesystem::path resolved;
-    const int resolveError = ResolvePathInDirectoryError_nid_no_patch(nullptr, guestPath.c_str(), resolved, false, true);
-    if (resolveError == 12) return SCE_PLAYGO_ERROR_NOMEM;
-    if (resolveError == 14) return SCE_PLAYGO_ERROR_BAD_POINTER;
-    if (resolveError != 0) return SCE_PLAYGO_ERROR_EIO;
-    if (AppArchiveOnly_nid_no_patch(resolved) || AppArchiveCreateError_nid_no_patch(resolved) != 0) return SCE_PLAYGO_ERROR_EIO;
-    std::error_code statusError;
-    if (std::filesystem::is_directory(resolved, statusError)) return SCE_PLAYGO_ERROR_INVALID_ARGUMENT;
-    bool initialized = false;
-    int32_t installSpeed = PLAYGO_INSTALL_SPEED_FULL;
-    uint64_t languageMask = PLAYGO_LANGUAGE_MASK_ALL;
-    {
-        std::lock_guard lock(g_settingsMutex);
-        initialized = g_initialized;
-        installSpeed = g_installSpeed;
-        languageMask = g_languageMask;
-    }
-    const auto& chunks = Chunks();
-    std::ofstream output(resolved, std::ios::binary | std::ios::trunc);
-    if (!output) return SCE_PLAYGO_ERROR_EIO;
-    RecordWrittenPath_nid_no_patch(resolved);
-    output << "handle=" << handle << '\n'
-           << "initialized=" << (initialized ? 1 : 0) << '\n'
-           << "install_speed=" << installSpeed << '\n'
-           << "language_mask=0x" << std::hex << languageMask << '\n'
-           << "optional_languages=0x" << SupportedOptionalChunkMask(0) << '\n'
-           << "optional_scenarios=0x" << SupportedOptionalChunkMask(PLAYGO_OPTIONAL_CHUNK_TYPE_SCENARIO) << '\n'
-           << "optional_type2=0x" << SupportedOptionalChunkMask(PLAYGO_OPTIONAL_CHUNK_TYPE_LAST) << '\n'
-           << std::dec
-           << "todo_count=0\n"
-           << "chunk_count=" << chunks.ids.size() << '\n';
-    for (const uint16_t id : chunks.ids) {
-        output << "chunk=" << id << " locus=" << static_cast<int>(PLAYGO_LOCUS_LOCAL_FAST) << " progress=1/1\n";
-    }
-    output.flush();
-    output.close();
-    if (!output.good()) return SCE_PLAYGO_ERROR_EIO;
-    return 0;
+    static_cast<void>(handle);
+    static_cast<void>(filename);
+    NotImplemented_nid_no_patch(__func__);
 }
 
 }

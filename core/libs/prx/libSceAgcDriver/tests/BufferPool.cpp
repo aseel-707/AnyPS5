@@ -16,7 +16,9 @@
 #include <initializer_list>
 #include <map>
 #include <limits>
+#include <list>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <set>
 #include <stdexcept>
@@ -25,6 +27,24 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+namespace AgcDriver::Graphics {
+
+struct BufferPoolTestAccess {
+    static void AgeHeapReport(BufferPool& pool) {
+        std::lock_guard lock(pool.mutex);
+        if (pool.heapRead != std::chrono::steady_clock::time_point{}) pool.heapRead -= std::chrono::milliseconds(150);
+    }
+
+    static void AgeDeviceBuffers(BufferPool& pool) {
+        std::lock_guard lock(pool.mutex);
+        for (auto& [key, slots] : pool.deviceTier.free) {
+            for (auto& slot : slots) slot.released -= std::chrono::milliseconds(300);
+        }
+    }
+};
+
+}
 
 using namespace AgcDriver::Graphics;
 using AgcDriver::Tests::SetAllocationFailureCountdown;
@@ -978,131 +998,6 @@ void StagingHeadroom() {
     }
 }
 
-void StagingShadowSlabReuseAndReclaim() {
-    mock = MockDevice{};
-    {
-        auto context = budgetContext();
-        context.limits.maxMemoryAllocationCount = 64;
-        context.bufferPool = std::make_shared<BufferPool>(context);
-        constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        reportedBudget = 2048 * MiB;
-        reportedUsage = 1000 * MiB;
-        {
-            const auto first = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
-            const auto second = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
-            Expect(first != nullptr && second != nullptr, "small staging shadows were not allocated");
-            Expect(mock.allocations == 1 && context.bufferPool->SlabBlocks() == 1, "two small staging shadows did not share one device-local slab block");
-            const auto firstBound = mock.bound.at(first->Handle());
-            const auto secondBound = mock.bound.at(second->Handle());
-            Expect(firstBound.first == secondBound.first && firstBound.second != secondBound.second, "live small staging shadows aliased the same slab offset");
-            Expect(mock.memoryTypes.at(firstBound.first) == 0, "small staging shadow slab was not allocated in device-local memory");
-        }
-        const auto allocsAfterFirst = mock.allocations;
-        const auto freesAfterFirst = mock.frees;
-        for (int batch = 0; batch < 3; ++batch) {
-            std::vector<std::shared_ptr<Buffer>> live;
-            live.reserve(16);
-            std::set<VkDeviceSize> offsets;
-            for (int i = 0; i < 16; ++i) {
-                auto shadow = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
-                Expect(shadow != nullptr, "burst small staging shadow was refused");
-                const auto bound = mock.bound.at(shadow->Handle());
-                Expect(offsets.insert(bound.second).second, "concurrent live small staging shadows reused an in-use slab offset");
-                live.push_back(std::move(shadow));
-            }
-        }
-        Expect(mock.allocations == allocsAfterFirst && mock.frees == freesAfterFirst && context.bufferPool->SlabBlocks() == 1, "cycling small staging shadows past maxSlots allocated or freed Vulkan memory instead of reusing slab slots");
-        reportedUsage = 1900 * MiB;
-        const auto buffersBeforeRefusal = mock.liveBuffers.size();
-        {
-            const auto reusedSlot = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
-            Expect(reusedSlot != nullptr && mock.allocations == allocsAfterFirst, "tight headroom refused a small staging shadow that fits in an existing slab slot");
-        }
-        const auto refusedNewBlock = Buffer::WithinDeviceLocalHeadroom(context, 65536, usage);
-        Expect(refusedNewBlock == nullptr && mock.allocations == allocsAfterFirst, "tight headroom allocated a new device-local slab block");
-        Expect(mock.liveBuffers.size() == buffersBeforeRefusal, "a refused slab-backed staging shadow leaked its VkBuffer");
-        const auto baseTime = std::chrono::steady_clock::now();
-        Expect(context.bufferPool->ReclaimIdleDeviceOnHeap(0, 64 * MiB, baseTime) == 0, "initial idle reclaim check unexpectedly freed memory");
-        const auto reclaimedIdle = context.bufferPool->ReclaimIdleDeviceOnHeap(0, 64 * MiB, baseTime + std::chrono::seconds(2));
-        Expect(reclaimedIdle >= BufferPool::SlabBlockBytes(4096) && context.bufferPool->SlabBlocks() == 0 && mock.liveBytes == 0, "idle device reclaim did not release idle slab-backed staging shadows and their empty slab block");
-        reportedUsage = 1000 * MiB;
-        {
-            const auto shadow = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
-            Expect(shadow != nullptr && context.bufferPool->SlabBlocks() == 1, "staging shadow did not recreate slab block after idle reclaim");
-        }
-        mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
-        {
-            DeviceBuffer pressure(context, 16 * MiB, usage);
-            Expect(mock.memoryTypes.at(MemoryOf(pressure.Handle())) == 0, "device allocation did not recover after trimming staging shadow slab");
-        }
-        Expect(context.bufferPool->SlabBlocks() == 0, "out-of-device-memory trim did not free the empty device-local staging shadow slab block");
-        reportedBudget = 0;
-        reportedUsage = 0;
-    }
-    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "staging shadow slab reuse test leaked Vulkan objects");
-}
-
-void DeviceBufferSkipsStagingShadowSlabSlots() {
-    mock = MockDevice{};
-    {
-        auto context = budgetContext();
-        context.bufferPool = std::make_shared<BufferPool>(context);
-        constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        reportedBudget = 2048 * MiB;
-        reportedUsage = 1000 * MiB;
-        const auto first = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
-        Expect(first != nullptr, "the first small staging shadow was not allocated");
-        const auto slab = mock.bound.at(first->Handle()).first;
-        {
-            const auto second = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
-            Expect(second != nullptr && mock.bound.at(second->Handle()).first == slab, "two small staging shadows did not share one slab block");
-        }
-        {
-            DeviceBuffer device(context, 3000, usage);
-            Expect(MemoryOf(device.Handle()) != slab, "a DeviceBuffer took a retained slab slot and bound over a live staging shadow's slab");
-        }
-        const auto again = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
-        Expect(again != nullptr && mock.bound.at(again->Handle()).first == slab, "the slab slot a DeviceBuffer skipped was not kept for staging shadows");
-        reportedBudget = 0;
-        reportedUsage = 0;
-    }
-    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "the DeviceBuffer slab-slot test leaked Vulkan objects");
-}
-
-void StagingShadowStandaloneFallbackHeadroom() {
-    mock = MockDevice{};
-    {
-        auto context = budgetContext();
-        context.bufferPool = std::make_shared<BufferPool>(context);
-        constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        constexpr std::size_t requestBytes = 65536;
-        const auto slabBytes = BufferPool::SlabBlockBytes(requestBytes);
-        Expect(slabBytes > requestBytes, "slab block size was not larger than the standalone staging request");
-        reportedBudget = 2048 * MiB;
-        const auto headroomLimit = reportedBudget - reportedBudget / 8u;
-        reportedUsage = headroomLimit - requestBytes * 2u;
-        {
-            const auto standalone = Buffer::WithinDeviceLocalHeadroom(context, requestBytes, usage);
-            Expect(standalone != nullptr, "standalone device-local staging shadow was refused when standalone bytes fit in headroom");
-            if (standalone) {
-                const auto bound = mock.bound.at(standalone->Handle());
-                Expect(mock.memoryTypes.at(bound.first) == 0, "standalone fallback staging shadow was not placed in device-local memory");
-                Expect(bound.second == 0 && mock.memoryBytes.at(bound.first) == requestBytes, "standalone fallback staging shadow did not use a standalone device-local allocation");
-            }
-            Expect(context.bufferPool->SlabBlocks() == 0, "standalone fallback staging shadow unexpectedly allocated a slab block");
-        }
-        const auto allocsBeforeRefusal = mock.allocations;
-        const auto buffersBeforeRefusal = mock.liveBuffers.size();
-        reportedUsage = headroomLimit - requestBytes / 2u;
-        const auto refused = Buffer::WithinDeviceLocalHeadroom(context, requestBytes * 2u, usage);
-        Expect(refused == nullptr && mock.allocations == allocsBeforeRefusal, "staging shadow was not refused when neither standalone bytes nor a new slab fit in headroom");
-        Expect(mock.liveBuffers.size() == buffersBeforeRefusal, "a refused staging shadow leaked its VkBuffer");
-        reportedBudget = 0;
-        reportedUsage = 0;
-    }
-    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "staging shadow standalone fallback test leaked Vulkan objects");
-}
-
 void BothHeapsOverBudget() {
     mock = MockDevice{};
     constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -1284,15 +1179,6 @@ void SmallDeviceRetention() {
         DeviceBuffer again(context, 256, usage);
         Expect((MemoryOf(again.Handle()) == small) == isolated, "small device buffer retention did not follow the separate or shared pool budget");
         Expect(mock.allocations == made + (isolated ? 0 : 1), "large device buffer churn changed small buffer allocation reuse");
-        if (!BufferPool::DeviceTierEnabled()) {
-            const auto beforeFallback = mock.allocations;
-            {
-                const auto firstShadow = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
-                const auto secondShadow = Buffer::WithinDeviceLocalHeadroom(context, 4096, usage);
-                Expect(firstShadow != nullptr && secondShadow != nullptr && context.bufferPool->SlabBlocks() == 0 && mock.allocations == beforeFallback + 2, "APS5_STAGING_POOL_MIB=0 did not disable device-local staging shadow slab reuse");
-            }
-            Expect(context.bufferPool->SlabBlocks() == 0, "APS5_STAGING_POOL_MIB=0 created a device-local slab block");
-        }
     }
     Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "device pool tier retention leaked Vulkan objects");
 }
@@ -1368,6 +1254,26 @@ void ExactSizeReuse() {
     Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "exact-size reuse leaked Vulkan objects");
 }
 
+void AddressedBuffersEndOnWords() {
+    mock = MockDevice{};
+    {
+        auto context = mockContext();
+        constexpr auto addressed = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        const auto check = [&](std::size_t bytes, VkBufferUsageFlags usage, VkDeviceSize created, const std::string& what) {
+            Buffer buffer(context, bytes, usage, HostVisible);
+            Expect(mock.sizes.at(buffer.Handle()) == created, what + " of " + std::to_string(bytes) + " bytes was created with " + std::to_string(mock.sizes.at(buffer.Handle())) + " bytes instead of " + std::to_string(created));
+            Expect(buffer.Bytes().size() == bytes, what + " of " + std::to_string(bytes) + " bytes does not report the requested size");
+        };
+        check(5, addressed, 8, "a new addressable buffer");
+        const auto allocations = mock.allocations;
+        for (const std::size_t bytes : {6, 7, 8, 5}) check(bytes, addressed, 8, "a pooled addressable buffer");
+        check(9, addressed, 12, "a pooled addressable buffer");
+        Expect(mock.allocations == allocations, "the addressable buffers did not reuse the pooled memory");
+        check(5, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 5, "a buffer without a device address");
+    }
+    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "the addressable buffers leaked Vulkan objects");
+}
+
 void KeptUntilFence() {
     mock = MockDevice{};
     auto context = mockContext();
@@ -1428,10 +1334,15 @@ void AddressAndHostClasses() {
         Expect(copy.Bytes().size() == 10 * MiB + 4096, "a host buffer maps its class instead of the requested size");
     }
     const auto made = mock.allocations;
+    const auto destroyed = mock.destroyedBuffers;
     {
         Buffer other(context, 10 * MiB + 8192, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
         Expect(MemoryOf(other.Handle()) == host && mock.allocations == made, "a retained 11 MiB host buffer did not serve another size in its class");
-        Expect(mock.sizes.at(other.Handle()) == 10 * MiB + 8192 && other.Bytes().size() == 10 * MiB + 8192, "a reused host buffer kept the size of the earlier one");
+        Expect(mock.destroyedBuffers == destroyed + 1 && mock.sizes.at(other.Handle()) == 10 * MiB + 8192 && other.Bytes().size() == 10 * MiB + 8192, "a growing transfer-only host buffer kept an undersized VkBuffer or mapped its class instead of the requested size");
+    }
+    {
+        Buffer smaller(context, 10 * MiB + 4096, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
+        Expect(MemoryOf(smaller.Handle()) == host && mock.allocations == made && mock.sizes.at(smaller.Handle()) == 10 * MiB + 8192 && smaller.Bytes().size() == 10 * MiB + 4096, "a shrinking transfer-only host buffer did not reuse the larger class VkBuffer or mapped its class instead of the requested size");
     }
     Buffer larger(context, 11 * MiB + 4096, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
     Expect(MemoryOf(larger.Handle()) != host && mock.allocations == made + 1, "a host buffer was served by a retained buffer of a smaller class");
@@ -1890,6 +1801,32 @@ void HostRefusalAfterPooledCacheRelease() {
     }
     Expect(!mock.memoryBytes.contains(host), "a host fallback refused after the cache release kept the host memory the release pooled");
     cachedHostBuffer.reset();
+}
+
+void AllocationLimitReleasesOldestIdle() {
+    constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    constexpr std::uint32_t limit = 32;
+    mock = MockDevice{};
+    reclaimMock = ReclaimMock{};
+    {
+        auto context = mockContext();
+        MemoryAccounting::ForgetDevice(context.device);
+        context.limits.maxMemoryAllocationCount = limit;
+        context.cacheReclaim = mockCacheReclaim;
+        std::list<DeviceBuffer> held;
+        for (std::uint32_t index = 0; index + 3u < limit; ++index) held.emplace_back(context, 2 * MiB, usage);
+        {
+            DeviceBuffer newest(context, 8 * MiB, usage);
+            DeviceBuffer middle(context, 12 * MiB, usage);
+            DeviceBuffer oldest(context, 16 * MiB, usage);
+        }
+        Expect(mock.allocations == limit && mock.frees == 0, "the pool did not reach the allocation limit with three idle buffers");
+        const auto before = mock.liveBytes;
+        DeviceBuffer made(context, 24 * MiB, usage);
+        Expect(mock.frees == 1 && mock.liveBytes == before - 16 * MiB + 24 * MiB, "an allocation at the limit did not release only the oldest idle buffer");
+        Expect(reclaimMock.requests == 0, "the texture caches were asked for a slot although the pool had idle buffers");
+    }
+    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "releasing at the allocation limit leaked a resource");
 }
 
 void RecoveryPauseAfterRefusal() {
@@ -2401,7 +2338,7 @@ void ImageMemoryOverBudget() {
     ReleaseImageMemory(context, first, 4 * MiB, 0);
     Expect(mock.frees == 0 && context.bufferPool->RetainedImages() == 1, "image memory is retained while the heap is under its reported budget");
     reportedUsage = 1100 * MiB;
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    BufferPoolTestAccess::AgeHeapReport(*GetBufferPool(context));
     const auto second = AllocateImageMemory(context, allocation, 1u, "test image", &type);
     Expect(second == first && mock.allocations == 1, "a retained allocation is still handed out over the budget");
     ReleaseImageMemory(context, second, 4 * MiB, 0);
@@ -2409,7 +2346,7 @@ void ImageMemoryOverBudget() {
     const auto third = AllocateImageMemory(context, allocation, 1u, "test image", &type);
     ReleaseImageMemory(context, third, 4 * MiB, 0);
     reportedUsage = 500 * MiB;
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    BufferPoolTestAccess::AgeHeapReport(*GetBufferPool(context));
     const auto fourth = AllocateImageMemory(context, allocation, 1u, "test image", &type);
     ReleaseImageMemory(context, fourth, 4 * MiB, 0);
     Expect(mock.frees == 2 && context.bufferPool->RetainedImages() == 1, "the pool retains image memory again once the heap is under its budget");
@@ -2448,7 +2385,7 @@ void RetainedImagesReleasedBeforeHostPlacement() {
     const auto fourth = AllocateImageMemory(context, allocation, 1u, "test image", &type);
     const auto fifth = AllocateImageMemory(context, allocation, 1u, "test image", &type);
     reportedUsage = 500 * MiB;
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    BufferPoolTestAccess::AgeHeapReport(*GetBufferPool(context));
     ReleaseImageMemory(context, fourth, 4 * MiB, 0);
     ReleaseImageMemory(context, fifth, 4 * MiB, 0);
     Expect(context.bufferPool->RetainedImages() == 2, "two released images under the budget were not retained");
@@ -2884,7 +2821,7 @@ void RetainedFloorOverBudget() {
     for (const auto memory : held) ReleaseImageMemory(context, memory, 4 * MiB, 0);
     Expect(context.bufferPool->RetainedImages() == 3, "image memory is retained while the heap is under its reported budget");
     reportedUsage = 1100 * MiB;
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    BufferPoolTestAccess::AgeHeapReport(*GetBufferPool(context));
     const auto reused = AllocateImageMemory(context, allocation, 1u, "test image", &type);
     ReleaseImageMemory(context, reused, 4 * MiB, 0);
     const auto kept = KeptAboveFloor(floor, 4 * MiB, 8 * MiB);
@@ -2917,7 +2854,7 @@ void ReleaseHysteresisReuse() {
         std::vector<std::unique_ptr<DeviceBuffer>> live;
         for (int i = 0; i < 4; ++i) live.push_back(std::make_unique<DeviceBuffer>(context, 24 * MiB, usage));
         reportedUsage = 1100 * MiB;
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        BufferPoolTestAccess::AgeHeapReport(*GetBufferPool(context));
         for (auto& buffer : live) buffer.reset();
         Expect(mock.frees != 0 && mock.liveBytes <= 64 * MiB, "the hysteresis kept device buffers over the tier budget while the heap is over its reported budget");
         reportedUsage = 500 * MiB;
@@ -2930,11 +2867,11 @@ void ReleaseHysteresisReuse() {
         std::vector<std::unique_ptr<DeviceBuffer>> live;
         for (int i = 0; i < 2; ++i) live.push_back(std::make_unique<DeviceBuffer>(context, 24 * MiB, usage));
         reportedUsage = 1600 * MiB;
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        BufferPoolTestAccess::AgeHeapReport(*GetBufferPool(context));
         live.push_back(std::make_unique<DeviceBuffer>(context, 24 * MiB, usage));
         Expect(mock.memoryTypes.at(MemoryOf(live.back()->Handle())) == 1, "the buffer over the device heap headroom was not host placed");
         reportedUsage = 1700 * MiB;
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        BufferPoolTestAccess::AgeHeapReport(*GetBufferPool(context));
         for (auto& buffer : live) buffer.reset();
         Expect(mock.frees == 1 && mock.liveBytes == 48 * MiB, "returning a host placed buffer kept device buffers over the tier budget while their heap is over its reported budget");
         reportedUsage = 500 * MiB;
@@ -2949,7 +2886,7 @@ void ReleaseHysteresisExpiry() {
     for (int i = 0; i < 4; ++i) live.push_back(std::make_unique<DeviceBuffer>(context, 24 * MiB, usage));
     for (auto& buffer : live) buffer.reset();
     Expect(mock.frees == 0 && mock.liveBytes == 96 * MiB, "device buffers released within the hysteresis were freed over the tier budget");
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    BufferPoolTestAccess::AgeDeviceBuffers(*GetBufferPool(context));
     { DeviceBuffer larger(context, 48 * MiB, usage); }
     Expect(mock.frees == 4 && mock.liveBytes == 48 * MiB, "buffers idle past the hysteresis stayed over the tier budget (" + std::to_string(mock.liveBytes / MiB) + " MiB retained)");
 }
@@ -3017,6 +2954,7 @@ int main(int argc, char** argv) {
         SizeClassesAndDirections();
         LargerClass();
         ExactSizeReuse();
+        AddressedBuffersEndOnWords();
         HostImageReuse();
         TableFill();
         TableLookups();
@@ -3049,6 +2987,7 @@ int main(int argc, char** argv) {
         IdleReclaimPreservesImages();
         PartialSlabDoesNotRetry();
         CacheReclaimRecovery();
+        AllocationLimitReleasesOldestIdle();
         RecoveryPauseAfterRefusal();
         HostRefusalDuringRecoveryPause();
         HostSideFailureDuringRecoveryPause();
@@ -3079,9 +3018,6 @@ int main(int argc, char** argv) {
         BufferDevicePlacement();
         IdleReclaimSkipsHostPlaced();
         StagingHeadroom();
-        StagingShadowSlabReuseAndReclaim();
-        StagingShadowStandaloneFallbackHeadroom();
-        DeviceBufferSkipsStagingShadowSlabSlots();
         HeadroomSpillKeepsReserve();
         BothHeapsOverBudget();
         AttachmentReclaim();

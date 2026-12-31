@@ -47,22 +47,9 @@ std::string Join(const std::string& path, const std::string& name) {
     return path + "/" + name;
 }
 
-struct TreeWalkCrossAlias {
-    bool previous;
-    explicit TreeWalkCrossAlias(bool enabled) : previous(SetTreeWalkCrossAlias_nid_no_patch(enabled)) {}
-    ~TreeWalkCrossAlias() { SetTreeWalkCrossAlias_nid_no_patch(previous); }
-    TreeWalkCrossAlias(const TreeWalkCrossAlias&) = delete;
-    TreeWalkCrossAlias& operator=(const TreeWalkCrossAlias&) = delete;
-};
-
 int Visit(Walk& walk, const std::string& path) {
     FileStat status{};
-    bool statOk = false;
-    {
-        const TreeWalkCrossAlias scope(true);
-        statOk = stat_nid_postfix(path.c_str(), &status) == 0;
-    }
-    if (!statOk) return Invoke(walk, path, FileStat{}, FtwNs);
+    if (stat_nid_postfix(path.c_str(), &status) != 0) return Invoke(walk, path, FileStat{}, FtwNs);
     if (!IsDirectory(status)) return Invoke(walk, path, status, FtwF);
     for (const Identity& ancestor : walk.ancestors)
         if (ancestor.device == status.st_dev && ancestor.inode == status.st_ino) {
@@ -71,11 +58,7 @@ int Visit(Walk& walk, const std::string& path) {
         }
     const int before = Invoke(walk, path, status, FtwD);
     if (before != 0) return before;
-    void* handle = nullptr;
-    {
-        const TreeWalkCrossAlias scope(true);
-        handle = OpenDirectory_nid_no_patch(path.c_str());
-    }
+    void* handle = OpenDirectory_nid_no_patch(path.c_str());
     if (handle == nullptr) return Invoke(walk, path, status, FtwDnr);
     std::vector<std::string> names;
     *__error_nid_postfix() = 0;
