@@ -161,7 +161,7 @@ static std::filesystem::file_status LinkStatus(const std::filesystem::path& path
     return status;
 }
 
-static int RenamePath_nid_no_patch(const std::filesystem::path& source, const std::filesystem::path& destination) {
+static int RenamePath_nid_no_patch(const std::filesystem::path& source, const std::filesystem::path& destination, bool guestDestination) {
     constexpr int GuestEnoent = 2;
     constexpr int GuestEnotdir = 20;
     constexpr int GuestEisdir = 21;
@@ -233,6 +233,8 @@ static int RenamePath_nid_no_patch(const std::filesystem::path& source, const st
         }
     }
 #endif
+    if (guestDestination && (!sameFile || fs::is_symlink(sourceStatus) || IsWindowsLink(actualSource) || fs::is_symlink(destinationStatus) || IsWindowsLink(checkedDest)))
+        if (const int linkError = MovedLinksError_nid_no_patch(actualSource, checkedDest)) return linkError;
     error = RenameNative_nid_no_patch(actualSource, checkedDest, destinationExists && (!sourceIsDirectory || !sameFile));
     return error ? FilesystemError(error) : 0;
 }
@@ -272,7 +274,7 @@ extern "C" int RenameGuestPath_nid_no_patch(const char* from, const char* to) {
             return -1;
         }
         const auto destination = ResolvePath_nid_no_patch(to);
-        int error = RenamePath_nid_no_patch(source, destination);
+        int error = RenamePath_nid_no_patch(source, destination, !std::filesystem::path(to).has_root_name());
         if (error == 2) {
             std::error_code status;
 #ifdef _WIN32

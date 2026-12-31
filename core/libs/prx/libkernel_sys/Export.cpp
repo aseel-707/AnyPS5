@@ -423,7 +423,7 @@ std::error_code ReplaceEmptyDirectory(const std::filesystem::path& source, const
 }
 #endif
 
-int RenamePath(const std::filesystem::path& source, const std::filesystem::path& destination) {
+int RenamePath(const std::filesystem::path& source, const std::filesystem::path& destination, bool guestDestination) {
     namespace fs = std::filesystem;
     std::error_code error;
     const auto sourceStatus = fs::symlink_status(source, error);
@@ -463,6 +463,8 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
         const auto relative = canonicalDestination.lexically_relative(canonicalSource);
         if (!relative.empty() && *relative.begin() != "..") return GuestEinval;
     }
+    if (guestDestination && (!sameFile || fs::is_symlink(sourceStatus) || fs::is_symlink(destinationStatus)))
+        if (const int linkError = MovedLinksError_nid_no_patch(source, destination)) return linkError;
 #ifdef _WIN32
     if (destinationExists && IsOtherHardLink_nid_no_patch(source, destination)) return 0;
     if (destinationExists && !sameFile && destinationIsDirectory) {
@@ -1022,6 +1024,8 @@ static int CreateSymlinkAt(const char* target, int dirfd, const char* created) {
         NotImplemented_nid_no_patch("symlink: a parent-directory target the host would not follow to the guest path it names");
         return -1;
     }
+    if (!std::filesystem::path(createdCopy).has_root_name())
+        if (const int linkError = LinkTargetError_nid_no_patch(native, contents)) return static_cast<int>(Fail(linkError));
     const bool directory = std::filesystem::is_directory(native.parent_path() / contents, error);
 #ifdef _WIN32
     DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
@@ -1369,7 +1373,7 @@ int APS5_VABI renameat_nid_postfix(int oldfd, const char* from, int newfd, const
         !std::filesystem::is_directory(sourceStatus))
         return static_cast<int>(Fail(GuestEnotdir));
 
-    const int error = RenamePath(hostSource, HostLongPath(destination));
+    const int error = RenamePath(hostSource, HostLongPath(destination), !std::filesystem::path(toCopy).has_root_name());
     if (error) return static_cast<int>(Fail(error));
     RecordWrittenPath_nid_no_patch(source);
     RecordWrittenPath_nid_no_patch(destination);
