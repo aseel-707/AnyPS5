@@ -511,7 +511,7 @@ void TestInventoryExportValidationGates() {
     constexpr int errorInvalidPointer = static_cast<int>(0x8026800c);
     constexpr int errorInvalidUser = static_cast<int>(0x80268010);
 
-    float debugState = -1.0f;
+    AudioOut2SystemDebugStateParam debugState{};
     Require(sceAudioOut2GetSystemDebugState(nullptr) == errorNotInitialized);
     Require(sceAudioOut2GetSystemDebugState(&debugState) == errorNotInitialized);
 

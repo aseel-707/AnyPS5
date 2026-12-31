@@ -14,13 +14,6 @@ static int ValidateHrtfAssignment(int32_t userId, int32_t hrtfId) {
 
 extern "C" {
 
-int APS5_VABI sceAudioOut2GetSystemDebugState(float* state) {
-    constexpr int ErrorNotInitialized = static_cast<int>(0x80268006);
-    (void)state;
-    if (!AudioOut2IsInitialized_nid_no_patch()) return ErrorNotInitialized;
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceAudioOut2SetHrtfIdForCronos(int32_t userId, int32_t hrtfId) {
     const int status = ValidateHrtfAssignment(userId, hrtfId);
     if (status != 0) return status;
@@ -58,14 +51,6 @@ int APS5_VABI libSceAudioOutUnknown_1pWftEwJg6w_nid_no_patch() {
 }
 APS5_EXPORT("1pWftEwJg6w", libSceAudioOutUnknown_1pWftEwJg6w_nid_no_patch);
 
-int APS5_VABI sceAudioOut2GetLoContextParam() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI sceAudioOut2LoPortGetParam() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI libSceAudioOutUnknown_87IcZgIbuxQ_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -75,10 +60,6 @@ int APS5_VABI libSceAudioOutUnknown_8qn2ceJ4HVg_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("8qn2ceJ4HVg", libSceAudioOutUnknown_8qn2ceJ4HVg_nid_no_patch);
-
-int APS5_VABI sceAudioOut2GetLoContextHandle() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI sceAudioOut2SetDebugAudioMode() {
     NotImplemented_nid_no_patch(__func__);
@@ -98,10 +79,6 @@ int APS5_VABI libSceAudioOutUnknown_KeHpCnAvtGw_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("KeHpCnAvtGw", libSceAudioOutUnknown_KeHpCnAvtGw_nid_no_patch);
-
-int APS5_VABI sceAudioOut2GetMainUserHandle() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI libSceAudioOutUnknown_PNeVjMfwq1M_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -133,10 +110,6 @@ int APS5_VABI libSceAudioOutUnknown_YSm2BXd3gfE_nid_no_patch() {
 }
 APS5_EXPORT("YSm2BXd3gfE", libSceAudioOutUnknown_YSm2BXd3gfE_nid_no_patch);
 
-int APS5_VABI sceAudioOut2GetDebugMemoryInfo() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI libSceAudioOutUnknown_bd5H255vnsk_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -165,10 +138,6 @@ int APS5_VABI libSceAudioOutUnknown_lyHeaetMYXg_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("lyHeaetMYXg", libSceAudioOutUnknown_lyHeaetMYXg_nid_no_patch);
-
-int APS5_VABI sceAudioOutSysGetLastOutputTime() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI libSceAudioOutUnknown_rSyeebu6wWI_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
