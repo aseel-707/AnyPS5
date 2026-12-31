@@ -308,6 +308,7 @@ void* APS5_VABI sceKernelGetEventUserData(const KernelEvent* ev);
 int APS5_VABI sceKernelAddFileEvent(KernelEqueue eq, int fd, int watch, void* udata);
 int APS5_VABI sceKernelDeleteFileEvent(KernelEqueue eq, int fd);
 int APS5_VABI kqueue_nid_postfix();
+int KernelKqueueEx_nid_no_patch(const char* name, int flags);
 int APS5_VABI kevent_nid_postfix(int descriptor, const KernelEvent* changelist, int nchanges, KernelEvent* eventlist, int nevents, const KernelTimespec* timeout);
 int APS5_VABI sceKernelOpenEventFlag(KernelEventFlag* ef, const char* name);
 int APS5_VABI sceKernelCloseEventFlag(KernelEventFlag ef);
