@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFloatTypes.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <algorithm>
