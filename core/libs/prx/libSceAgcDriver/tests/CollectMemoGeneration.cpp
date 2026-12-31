@@ -896,6 +896,52 @@ void CheckPrefetchAnswersNextPeriod() {
     SetCollectPrefetch(false);
 }
 
+void PumpPrefetch(const std::function<bool()>& done, const char* message) {
+    const auto until = std::chrono::steady_clock::now() + Patience;
+    const std::array ranges{Base + 100 * Block, Base + 104 * Block};
+    for (std::size_t round = 0; !done(); ++round) {
+        Require(std::chrono::steady_clock::now() < until, message);
+        const auto walks = CollectPrefetchWalks();
+        const auto settled = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+        BumpCollectEpoch();
+        while (CollectPrefetchWalks() == walks && std::chrono::steady_clock::now() < settled) std::this_thread::yield();
+        Require(CollectWrites(ranges[round % ranges.size()], Block) != 0, "a collect beside the prefetch failed");
+    }
+}
+
+void HoldWalkBriefly(int point) {
+    if (point != 1) return;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(300);
+    while (std::chrono::steady_clock::now() < until) std::this_thread::yield();
+}
+
+void CheckPrefetchRestsWhileItHoldsOthersUp() {
+    WalkTwoRangePeriods(Base + 100 * Block, Base + 104 * Block);
+    SetCollectPrefetch(true);
+    const auto rests = CollectPrefetchRests();
+    const auto alone = CollectPrefetchWalks();
+    PumpPrefetch([&] { return CollectPrefetchWalks() >= alone + 192; }, "the prefetch stopped walking without contention");
+    Require(CollectPrefetchRests() == rests, "the prefetch rested without holding anyone up");
+    std::atomic<bool> stop{false};
+    std::thread contender([&] {
+        while (!stop.load()) static_cast<void>(TrackerGeneration());
+    });
+    SetObservationHookForTest(&HoldWalkBriefly);
+    std::exception_ptr failure;
+    try {
+        PumpPrefetch([&] { return CollectPrefetchRests() > rests; }, "the prefetch kept walking while it held another thread up");
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    SetObservationHookForTest(&Hook);
+    stop.store(true);
+    contender.join();
+    if (failure) std::rethrow_exception(failure);
+    const auto rested = CollectPrefetchWalks();
+    PumpPrefetch([&] { return CollectPrefetchWalks() >= rested + 8; }, "the prefetch did not resume after its rest");
+    SetCollectPrefetch(false);
+}
+
 std::atomic<bool> ExitWalkHeld{false};
 std::atomic<bool> ExitWalkReleased{false};
 std::atomic<std::uint64_t> WalksBeforeExit{0};
@@ -997,6 +1043,7 @@ int main(int argc, char** argv) {
         CheckStoreAfterSubmit();
         CheckGpuUseSharesWalks();
         CheckPrefetchAnswersNextPeriod();
+        CheckPrefetchRestsWhileItHoldsOthersUp();
     } catch (const std::exception& error) {
         std::cerr << "collect memo generation test failed: " << error.what() << "\n";
         return 1;
