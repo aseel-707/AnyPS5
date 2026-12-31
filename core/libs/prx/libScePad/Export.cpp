@@ -1366,13 +1366,17 @@ int APS5_VABI scePadSetProfileIndicatorAnimation(std::int32_t handle, std::uint8
 
 int APS5_VABI scePadIsCoPilot(std::int32_t handle) {
     if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
-    (void)handle;
-    return 0;
+    const int port = PortOf(handle);
+    if (port < 0) return 0;
+    return Pad::IsCoPilot(port) ? 1 : 0;
 }
 
 int APS5_VABI scePadSetIsCoPilot(std::int32_t handle, bool enabled) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+    if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+    if (SpecialHandle(handle)) return PAD_OK;
+    Pad::SetCoPilot(PortOf(handle), enabled);
+    return PAD_OK;
 }
 
 int APS5_VABI scePadRegisterCollaboInputMgrProcess(void) {
@@ -1445,8 +1449,7 @@ int APS5_VABI scePadReadBlasterForTracker(std::int32_t handle, PadBlasterTracker
 }
 
 int APS5_VABI scePadResetOrientationForTracker(std::int32_t handle) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return scePadResetOrientation(handle);
 }
 
 int APS5_VABI scePadGetMotionTimerUnit(std::int32_t handle, float* unit) {
