@@ -57,4 +57,12 @@ void CairoPathExtents_nid_no_patch(CairoContext* context, double* x1, double* y1
                                    double* x2, double* y2);
 void CairoAppendPath_nid_no_patch(CairoContext* context, const CairoPath* path);
 void CairoPathDestroy_nid_no_patch(CairoPath* path);
+
+
+CairoContext* CairoCreatePathContext_nid_no_patch();
+void CairoDestroyPathContext_nid_no_patch(CairoContext* context);
+void CairoResetPath_nid_no_patch(CairoContext* context);
+void CairoAppendPathAndMatrix_nid_no_patch(CairoContext* context, CairoContext* source);
+void CairoGetPathExtents_nid_no_patch(CairoContext* context, double& x1, double& y1, double& x2, double& y2);
+void CairoDestroyPath_nid_no_patch(CairoPath* path);
 }

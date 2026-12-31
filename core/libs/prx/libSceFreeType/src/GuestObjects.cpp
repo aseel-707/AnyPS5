@@ -2,6 +2,7 @@
 #include "prx/libSceFreeType/include/MemoryRecord.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -183,11 +184,21 @@ void SyncCharmapPointers(FreeType::GuestFace& face) {
 namespace FreeType {
 
 GuestFace* FaceOf(const GuestFaceRec* face) {
-    return face ? static_cast<GuestFace*>(face->internal) : nullptr;
+    if (!face) return nullptr;
+    const int savedErrno = errno;
+    void* internal = nullptr;
+    const bool ok = GuestCopyIn_nid_no_patch(&internal, &face->internal, sizeof(internal));
+    errno = savedErrno;
+    return ok ? static_cast<GuestFace*>(internal) : nullptr;
 }
 
 GuestFace* FaceOf(const GuestGlyphSlotRec* slot) {
-    return slot ? static_cast<GuestFace*>(slot->internal) : nullptr;
+    if (!slot) return nullptr;
+    const int savedErrno = errno;
+    void* internal = nullptr;
+    const bool ok = GuestCopyIn_nid_no_patch(&internal, &slot->internal, sizeof(internal));
+    errno = savedErrno;
+    return ok ? static_cast<GuestFace*>(internal) : nullptr;
 }
 
 void SyncFaceMetrics(GuestFace& face) {

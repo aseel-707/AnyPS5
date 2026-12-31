@@ -94,7 +94,6 @@ bool Near(double a, double b, double eps = 1e-9) {
 TextStream NewStream() {
     NKWebKit::WtfAbi::StringBuilder builder{};
     builder.shouldCrashOnOverflow = true;
-    builder.is8Bit = true;
     TextStream stream{builder};
     stream.formattingFlags = 0;
     stream.multiLineMode = false;
@@ -537,9 +536,7 @@ void TestGuestPointerSafety() {
         StringImpl bufImpl{4, 64, roChars.address, 4};
         TextStream writableStream = NewStream();
         writableStream.text.buffer = &bufImpl;
-        writableStream.text.characters8 = static_cast<unsigned char*>(roChars.address);
         writableStream.text.length = 7;
-        writableStream.text.is8Bit = true;
         roChars.LockReadOnly();
 
         Require(ThrowsFault([&] { _ZNK7WebCore22SkewTransformOperation4dumpERN3WTF10TextStreamE(skew.get(), writableStream); }));
@@ -549,7 +546,6 @@ void TestGuestPointerSafety() {
 
         roChars.UnlockReadWrite();
         writableStream.text.buffer = nullptr;
-        writableStream.text.characters8 = nullptr;
         writableStream.text.length = 0;
     }
 

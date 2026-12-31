@@ -5,6 +5,7 @@
 #include "prx/libcairo/include/Surface.hpp"
 #include "prx/libSceNKWebKit/include/PathExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/PathAbi.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -842,3 +843,84 @@ void APS5_VABI _ZNK7WebCore4Path5applyERKN3WTF8FunctionIFvRKNS_11PathElementEEEE
 }
 
 }
+
+namespace NKWebKit::WebCoreAbi {
+
+namespace {
+
+template<typename TPath>
+CairoContext* EnsureAbiContext(TPath& self) {
+    if (!self.context) self.context = CairoCreatePathContext_nid_no_patch();
+    return self.context;
+}
+
+template<typename TPath>
+void ReplaceAbiContext(TPath& self, CairoContext* context) {
+    CairoContext* const old = self.context;
+    self.context = context;
+    if (old) CairoDestroyPathContext_nid_no_patch(old);
+}
+
+template<typename TPath>
+void CopyAbiElements(TPath& self, const TPath& other) {
+    if (!other.elements) {
+        self.elements.reset();
+        return;
+    }
+    if (!self.elements) {
+        self.elements.emplace();
+        if constexpr (std::is_same_v<TPath, Path610>) self.elements->Reserve(other.elements->Capacity());
+    }
+    if (other.elements->Size() > self.elements->Capacity()) self.elements->Clear();
+    self.elements->Reserve(other.elements->Size());
+    self.elements->Resize(0);
+    self.elements->Append(other.elements->begin(), other.elements->Size());
+}
+
+template<typename TPath>
+void CopyAbiContents(TPath& self, const TPath& other) {
+    CairoAppendPathAndMatrix_nid_no_patch(EnsureAbiContext(self), other.context);
+    CopyAbiElements(self, other);
+}
+
+template<typename TPath>
+void ClearAbiPath(TPath& self) {
+    if (!self.context) return;
+    CairoResetPath_nid_no_patch(self.context);
+    self.elements.emplace();
+}
+
+}  // namespace
+
+template<typename TPath>
+void ConstructPath(TPath& self, const TPath& other) {
+    new (&self) TPath;
+    if (other.context) CopyAbiContents(self, other);
+}
+
+template<typename TPath>
+void AssignPath(TPath& self, const TPath& other) {
+    if (&self == &other) return;
+    if (!other.context) {
+        ReplaceAbiContext(self, nullptr);
+        self.elements.emplace();
+        return;
+    }
+    ClearAbiPath(self);
+    CopyAbiContents(self, other);
+}
+
+template<typename TPath>
+void DestroyPath(TPath& self) {
+    self.elements.reset();
+    ReplaceAbiContext(self, nullptr);
+}
+
+template void ConstructPath(Path& self, const Path& other);
+template void ConstructPath(Path610& self, const Path610& other);
+template void AssignPath(Path& self, const Path& other);
+template void AssignPath(Path610& self, const Path610& other);
+template void DestroyPath(Path& self);
+template void DestroyPath(Path610& self);
+
+}  // namespace NKWebKit::WebCoreAbi

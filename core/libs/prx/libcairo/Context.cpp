@@ -181,6 +181,14 @@ void APS5_VABI cairo_destroy(CairoContext* context) {
     aps5_cairo_destroy(Backend(context));
 }
 
+CairoContext* CairoReference_nid_no_patch(CairoContext* context) {
+    return Guest(aps5_cairo_reference(Backend(context)));
+}
+
+void CairoDestroy_nid_no_patch(CairoContext* context) {
+    aps5_cairo_destroy(Backend(context));
+}
+
 void APS5_VABI cairo_save(CairoContext* context) {
     aps5_cairo_save(Backend(context));
 }
@@ -419,6 +427,39 @@ void APS5_VABI cairo_path_destroy(CairoPath* path) {
     aps5_cairo_path_destroy(reinterpret_cast<cairo_path_t*>(path));
 }
 
+CairoContext* CairoCreatePathContext_nid_no_patch() {
+    cairo_surface_t* const surface = aps5_cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1);
+    cairo_t* const context = aps5_cairo_create(surface);
+    aps5_cairo_surface_destroy(surface);
+    return Guest(context);
+}
+
+void CairoDestroyPathContext_nid_no_patch(CairoContext* context) {
+    aps5_cairo_destroy(Backend(context));
+}
+
+void CairoResetPath_nid_no_patch(CairoContext* context) {
+    aps5_cairo_identity_matrix(Backend(context));
+    aps5_cairo_new_path(Backend(context));
+}
+
+void CairoAppendPathAndMatrix_nid_no_patch(CairoContext* context, CairoContext* source) {
+    cairo_matrix_t matrix;
+    aps5_cairo_get_matrix(Backend(source), &matrix);
+    aps5_cairo_set_matrix(Backend(context), &matrix);
+    cairo_path_t* const path = aps5_cairo_copy_path(Backend(source));
+    aps5_cairo_append_path(Backend(context), path);
+    aps5_cairo_path_destroy(path);
+}
+
+void CairoGetPathExtents_nid_no_patch(CairoContext* context, double& x1, double& y1, double& x2, double& y2) {
+    aps5_cairo_path_extents(Backend(context), &x1, &y1, &x2, &y2);
+}
+
+void CairoDestroyPath_nid_no_patch(CairoPath* path) {
+    aps5_cairo_path_destroy(reinterpret_cast<cairo_path_t*>(path));
+}
+
 void APS5_VABI cairo_set_source_rgb(CairoContext* context, double red, double green, double blue) {
     aps5_cairo_set_source_rgb(Backend(context), red, green, blue);
 }
@@ -496,10 +537,6 @@ CairoContext* CairoCreate_nid_no_patch(CairoSurface* target) {
 int CairoStatus_nid_no_patch(CairoContext* context) {
     if (!context) return CAIRO_STATUS_NULL_POINTER;
     return aps5_cairo_status(Backend(context));
-}
-
-void CairoDestroy_nid_no_patch(CairoContext* context) {
-    aps5_cairo_destroy(Backend(context));
 }
 
 void CairoRectangle_nid_no_patch(CairoContext* context, double x, double y, double width, double height) {

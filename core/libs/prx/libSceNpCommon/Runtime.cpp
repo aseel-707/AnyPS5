@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceNpCommon/include/Api.hpp"
 #include "prx/libSceUserService/UserService.hpp"
@@ -230,9 +231,11 @@ bool IsAsciiLetter(char c) {
 }
 
 bool IsOnlineIdText(const char* text) {
-    const std::size_t length = std::strlen(text);
-    if (length < NP_ONLINE_ID_MIN || length > NP_ONLINE_ID_MAX || !IsAsciiLetter(text[0])) return false;
-    return std::all_of(text + 1, text + length, [](char c) {
+    std::string copied;
+    if (CopyGuestString_nid_no_patch(text, NP_ONLINE_ID_MAX + 1, copied) != 0) return false;
+    const std::size_t length = copied.size();
+    if (length < NP_ONLINE_ID_MIN || length > NP_ONLINE_ID_MAX || !IsAsciiLetter(copied[0])) return false;
+    return std::all_of(copied.begin() + 1, copied.end(), [](char c) {
         return IsAsciiLetter(c) || (c >= '0' && c <= '9') || c == '_' || c == '-';
     });
 }
@@ -532,13 +535,17 @@ void* const NpSemaphoreVtable[] = {
     reinterpret_cast<void*>(&_ZN3sce2np9SemaphoreD1Ev), reinterpret_cast<void*>(&_ZN3sce2np9SemaphoreD0Ev),
 };
 
-void RequireSemaphoreInit(const NpSemaphoreObject* self) {
-    if (self->state == 0) sceNpPanic();
+NpSemaphoreObject RequireSemaphoreInit(const NpSemaphoreObject* self) {
+    NpSemaphoreObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local)) || local.state == 0) sceNpPanic();
+    return local;
 }
 
 void ReleaseSemaphore(NpSemaphoreObject* self) {
-    if (self->state == NP_SEMAPHORE_OPENED) NotImplemented_nid_no_patch("sce::np::Semaphore: closing an opened semaphore (sceKernelCloseSema)");
-    else if (self->state == NP_SEMAPHORE_CREATED) sceNpDeleteSema(self->sema);
+    NpSemaphoreObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) sceNpPanic();
+    if (local.state == NP_SEMAPHORE_OPENED) NotImplemented_nid_no_patch("sce::np::Semaphore: closing an opened semaphore (sceKernelCloseSema)");
+    else if (local.state == NP_SEMAPHORE_CREATED) sceNpDeleteSema(local.sema);
 }
 
 
@@ -553,7 +560,8 @@ void* const NpCondVtable[] = {
 };
 
 void RequireMutexInit(const NpMutexObject* self, const char* function) {
-    if (!self->isInit) throw std::invalid_argument(std::string(function) + ": the mutex is not initialized");
+    NpMutexObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local)) || !local.isInit) GuestFault_nid_no_patch(function);
 }
 
 void RequireMutexResult(int result, const char* function) {
@@ -752,12 +760,40 @@ void* const NpEventFlagVtable[] = {
     reinterpret_cast<void*>(&_ZN3sce2np9EventFlagD1Ev), reinterpret_cast<void*>(&_ZN3sce2np9EventFlagD0Ev),
 };
 
-void RequireEventFlagInit(const NpEventFlagObject* self, const char* message) {
-    if (self->state == 0) throw std::invalid_argument(message);
+NpEventFlagObject RequireEventFlagInit(const NpEventFlagObject* self, const char* function) {
+    NpEventFlagObject local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local)) || local.state == 0) GuestFault_nid_no_patch(function);
+    return local;
+}
+
+template <typename Field>
+Field* CalloutField(void* base, std::size_t offset) {
+    return reinterpret_cast<Field*>(reinterpret_cast<std::uintptr_t>(base) + offset);
+}
+
+template <typename T>
+bool CopyCalloutIn(T& out, const void* source) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&out, source, sizeof(out));
+    errno = savedErrno;
+    return copied;
+}
+
+template <typename T>
+bool CopyCalloutOut(void* destination, const T& value) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
+    errno = savedErrno;
+    return copied;
 }
 
 NpAllocator GuestAllocator(const void* allocator, const char* function) {
     return LoadGuestOrFault<NpAllocator>(allocator, function);
+}
+
+NpAllocator* EmbeddedAllocator(NpAllocatorEx* allocator) {
+    if (allocator == nullptr) return nullptr;
+    return reinterpret_cast<NpAllocator*>(reinterpret_cast<std::uintptr_t>(allocator) + offsetof(NpAllocatorEx, allocator));
 }
 
 void* AllocateObject(std::size_t size, NpAllocator* allocator) {
@@ -1082,6 +1118,7 @@ int APS5_VABI sceNpHeapGetStat(const NpHeap* heap, NpHeapStat* stat) {
     const bool read = GuestCopyIn_nid_no_patch(&local, heap, sizeof(local));
     errno = savedErrno;
     if (!read) return NP_ERROR_INVALID_ARGUMENT;
+    if (local.mspace == nullptr) return EINVAL;
     MallocManagedSize stats {};
     stats.size = sizeof(stats);
     stats.version = 1;

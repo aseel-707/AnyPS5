@@ -144,7 +144,10 @@ def load_db(path, *, offline=False):
 
 def source_files(root):
     found = []
-    for current, dirs, files in os.walk(Path(root)):
+    def raise_walk_error(error):
+        raise error
+
+    for current, dirs, files in os.walk(Path(root), onerror=raise_walk_error):
         dirs[:] = [name for name in dirs if name.lower() not in {"test", "tests"}]
         for name in files:
             if name.endswith(".cpp"):
@@ -411,6 +414,8 @@ def collect_real_names():
 
 
 def source_locations(nids):
+    if not nids:
+        return []
     matches = []
     for path in source_files(PRX):
         try:

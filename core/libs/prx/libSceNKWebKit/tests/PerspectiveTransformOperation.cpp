@@ -306,7 +306,6 @@ static bool ThrowsGuestFault(F function) {
 static NKWebKit::WtfAbi::TextStream NewStream() {
     NKWebKit::WtfAbi::StringBuilder builder{};
     builder.shouldCrashOnOverflow = true;
-    builder.is8Bit = true;
     NKWebKit::WtfAbi::TextStream stream{builder};
     stream.formattingFlags = 0;
     stream.multiLineMode = false;
@@ -640,9 +639,7 @@ static void TestBlendAndDump() {
         NKWebKit::WtfAbi::StringImpl bufImpl{4, 64, roChars.address, 4};
         NKWebKit::WtfAbi::TextStream writableStream = NewStream();
         writableStream.text.buffer = &bufImpl;
-        writableStream.text.characters8 = static_cast<unsigned char*>(roChars.address);
         writableStream.text.length = 7;
-        writableStream.text.is8Bit = true;
         roChars.LockReadOnly();
 
         Require(ThrowsGuestFault([&] {
@@ -650,11 +647,10 @@ static void TestBlendAndDump() {
         }));
         Require(writableStream.text.length == 7);
         Require(writableStream.text.buffer == &bufImpl && bufImpl.refCount == 4);
-        Require(writableStream.text.characters8 == static_cast<unsigned char*>(roChars.address));
+        Require(bufImpl.data == roChars.address);
 
         roChars.UnlockReadWrite();
         writableStream.text.buffer = nullptr;
-        writableStream.text.characters8 = nullptr;
         writableStream.text.length = 0;
     }
 

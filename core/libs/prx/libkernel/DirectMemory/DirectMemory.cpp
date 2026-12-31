@@ -352,7 +352,10 @@ static int mprotect(void* addr, size_t len, int prot) {
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
     for (const auto& [pieceStart, end] : OutsidePastEnd(start, start + len)) {
         auto* piece = reinterpret_cast<void*>(pieceStart);
-        if (prot != PROT_NONE && KernelArena::Get().Owns(piece, end - pieceStart)) CommitArenaRange(piece, end - pieceStart, WinProtFromPosix(prot));
+        if (prot != PROT_NONE && KernelArena::Get().Owns(piece, end - pieceStart)) {
+            CommitArenaRange(piece, end - pieceStart, WinProtFromPosix(prot));
+            continue;
+        }
         auto cursor = pieceStart;
         while (cursor < end) {
             MEMORY_BASIC_INFORMATION memory{};
@@ -759,6 +762,8 @@ struct PhysicalSpan {
 struct ProtectedRange {
     std::uintptr_t end;
     int prot;
+    std::uint64_t map = 0;
+    bool nativeUnknown = false;
 };
 
 struct ProtectionNode {
@@ -798,6 +803,9 @@ struct DirectMemoryState {
     std::map<std::uintptr_t, ProtectedRange> protections;
     std::map<std::uintptr_t, std::uintptr_t> sharedMappings;
     std::atomic<std::size_t> sharedMappingCount{0};
+
+    bool gpuMapped = false;
+    std::uint64_t lastMap = 0;
     std::mutex reservationLock;
     ReservationRanges reservations;
     ReservationRanges poolCommits;
@@ -825,6 +833,8 @@ auto& g_protectionLock = MemoryState().protectionLock;
 auto& g_protections = MemoryState().protections;
 auto& g_sharedMappings = MemoryState().sharedMappings;
 auto& g_sharedMappingCount = MemoryState().sharedMappingCount;
+
+auto& g_gpuMapped = MemoryState().gpuMapped;
 auto& g_reservationLock = MemoryState().reservationLock;
 auto& g_reservations = MemoryState().reservations;
 auto& g_poolCommits = MemoryState().poolCommits;
@@ -1853,20 +1863,62 @@ bool InMapperWindow(const void* addr, size_t len) {
     return base != 0 && start >= base && len <= bytes && start - base <= bytes - len;
 }
 
-#if defined(__linux__)
 bool HasContiguousNativeProtection(std::uintptr_t start, std::uintptr_t end, int nativeProtection) {
     auto it = g_protections.upper_bound(start);
     if (it == g_protections.begin()) return false;
     --it;
     std::uintptr_t cursor = start;
     while (cursor < end && it != g_protections.end() && it->first <= cursor) {
-        if (it->second.end <= cursor || LinuxProtFromSce(it->second.prot) != nativeProtection) return false;
+        if (it->second.end <= cursor || it->second.nativeUnknown || LinuxProtFromSce(it->second.prot) != nativeProtection) return false;
         cursor = std::min(end, it->second.end);
         ++it;
     }
     return cursor == end;
 }
-#endif
+
+bool KeepsHostRights(const GuestAllocations::Mutation& mutation, const void* addr, size_t len, int prot) {
+    if (!mutation.KeepsRights(addr, len, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0)) return false;
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    std::lock_guard lock(g_protectionLock);
+    return HasContiguousNativeProtection(start, start + len, LinuxProtFromSce(prot));
+}
+
+void ForgetNativeProtection(const void* addr, size_t len) {
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    const auto end = start + len;
+    std::lock_guard lock(g_protectionLock);
+    auto it = g_protections.upper_bound(start);
+    if (it != g_protections.begin() && std::prev(it)->second.end > start) --it;
+    for (; it != g_protections.end() && it->first < end; ++it) it->second.nativeUnknown = true;
+}
+
+void NoteKeptRights(const void* addr, size_t len, int prot) {
+    static std::atomic<std::uint64_t> changes{0};
+    static std::atomic<std::uint64_t> changedBytes{0};
+    const auto bytes = changedBytes.fetch_add(len, std::memory_order_relaxed) + len;
+    const auto count = changes.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((count & (count - 1)) == 0) std::fprintf(stderr, "[memory] protection 0x%x of %p+0x%zx leaves the host's rights as they are, so its imports stay (#%llu, %.1f MiB so far)\n", prot, addr, len, static_cast<unsigned long long>(count), static_cast<double>(bytes) / 1048576.0);
+}
+
+void ForgetMap(const void* addr, size_t len);
+
+struct ForgetMapAtEnd {
+    const void* addr;
+    size_t len;
+    ~ForgetMapAtEnd() { ForgetMap(addr, len); }
+};
+
+class SplitMapsAround {
+public:
+    SplitMapsAround(const void* addr, size_t len);
+    ~SplitMapsAround();
+    SplitMapsAround(const SplitMapsAround&) = delete;
+    SplitMapsAround& operator=(const SplitMapsAround&) = delete;
+
+private:
+    std::uintptr_t start;
+    std::uintptr_t end;
+};
 
 void Unmap(void* addr, size_t len);
 static ProtectionNode MakeProtectionSplitNode();
@@ -2361,15 +2413,36 @@ void* MapPlaced(void* addr, size_t len, int prot, int flags, size_t alignment) {
     return aligned;
 }
 
+void SplitProtection(std::map<std::uintptr_t, ProtectedRange>& protections, std::uintptr_t at) {
+    const auto next = protections.lower_bound(at);
+    if (next == protections.begin() || std::prev(next)->second.end <= at) return;
+    const auto range = std::prev(next);
+    protections.emplace_hint(next, at, range->second);
+    range->second.end = at;
+}
+
 void EraseProtections(std::uintptr_t start, std::uintptr_t end, std::map<std::uintptr_t, ProtectedRange>& protections = g_protections) {
-    auto it = protections.lower_bound(start);
-    if (it != protections.begin() && std::prev(it)->second.end > start) --it;
-    while (it != protections.end() && it->first < end) {
-        const auto rangeStart = it->first;
-        const auto range = it->second;
-        it = protections.erase(it);
-        if (rangeStart < start) protections.emplace(rangeStart, ProtectedRange{start, range.prot});
-        if (range.end > end) it = protections.emplace(end, ProtectedRange{range.end, range.prot}).first;
+    try {
+        SplitProtection(protections, end);
+    } catch (const std::bad_alloc&) {
+    }
+    const auto first = protections.lower_bound(start);
+    if (first != protections.begin()) std::prev(first)->second.end = std::min(std::prev(first)->second.end, start);
+    protections.erase(first, protections.lower_bound(end));
+}
+
+void JoinProtections(std::uintptr_t start, std::uintptr_t end) {
+    auto range = g_protections.lower_bound(start);
+    if (range != g_protections.begin()) --range;
+    while (range != g_protections.end()) {
+        const auto next = std::next(range);
+        if (next == g_protections.end() || next->first > end) return;
+        if (range->second.end == next->first && range->second.map == next->second.map && range->second.prot == next->second.prot && range->second.nativeUnknown == next->second.nativeUnknown) {
+            range->second.end = next->second.end;
+            g_protections.erase(next);
+        } else {
+            range = next;
+        }
     }
 }
 
@@ -2410,16 +2483,19 @@ void EraseReservations(const void* addr, size_t len) {
     TakeReservationRanges(g_poolCommits, start, start + len);
 }
 
-void MovePoolCommitment(const void* addr, size_t len, PoolCommitment commitment) {
+GuestAllocations::Spans MovePoolCommitment(const void* addr, size_t len, PoolCommitment commitment) {
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
     const auto end = start + len;
+    GuestAllocations::Spans decommitted;
     std::lock_guard lock(g_reservationLock);
     if (commitment == PoolCommitment::Commit) {
         g_poolCommits.merge(TakeReservationRanges(g_reservations, start, end));
     } else if (commitment == PoolCommitment::Decommit) {
         auto taken = TakeReservationRanges(g_poolCommits, start, end);
+        for (const auto& [first, range] : taken) decommitted.emplace_back(first, range.end - first);
         while (!taken.empty()) ReturnReservationRange(taken.extract(taken.begin()));
     }
+    return decommitted;
 }
 
 static ProtectionNode MakeProtectionSplitNode() {
@@ -2464,7 +2540,7 @@ static void EraseProtectionsNoexceptLocked(std::uintptr_t start, std::uintptr_t 
         if (rangeStart < start && range.end > end) {
             it->second.end = start;
             splitNode.protection.key() = end;
-            splitNode.protection.mapped() = ProtectedRange{range.end, range.prot};
+            splitNode.protection.mapped() = ProtectedRange{range.end, range.prot, range.map};
             g_protections.insert(std::move(splitNode.protection));
             break;
         }
@@ -2582,11 +2658,56 @@ int ReportedProtection(int prot) {
     return prot;
 }
 
-void RecordProtection(const void* addr, size_t len, int prot) {
+void ForgetMap(const void* addr, size_t len) {
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
     std::lock_guard lock(g_protectionLock);
     EraseProtections(start, start + len);
-    if (prot >= 0) g_protections.emplace(start, ProtectedRange{start + len, ReportedProtection(prot)});
+}
+
+SplitMapsAround::SplitMapsAround(const void* addr, size_t len) : start(reinterpret_cast<std::uintptr_t>(addr)), end(start + len) {
+    std::lock_guard lock(g_protectionLock);
+    try {
+        SplitProtection(g_protections, start);
+        SplitProtection(g_protections, end);
+    } catch (...) {
+        JoinProtections(start, end);
+        throw;
+    }
+}
+
+SplitMapsAround::~SplitMapsAround() {
+    std::lock_guard lock(g_protectionLock);
+    JoinProtections(start, end);
+}
+
+void RecordMap(const void* addr, size_t len, int prot) {
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    std::lock_guard lock(g_protectionLock);
+    EraseProtections(start, start + len);
+    g_protections.emplace(start, ProtectedRange{start + len, ReportedProtection(prot), ++MemoryState().lastMap});
+    if (len != 0 && (prot & GuestProtGpuReadWrite) != 0) g_gpuMapped = true;
+}
+
+void RecordProtection(const void* addr, size_t len, int prot) {
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    const auto end = start + len;
+    std::lock_guard lock(g_protectionLock);
+    try {
+        SplitProtection(g_protections, start);
+        SplitProtection(g_protections, end);
+        auto range = g_protections.lower_bound(start);
+        for (auto cursor = start; cursor < end; ++range) {
+            if (range == g_protections.end() || range->first > cursor) range = g_protections.emplace_hint(range, cursor, ProtectedRange{range == g_protections.end() ? end : std::min(end, range->first), 0});
+            range->second.prot = ReportedProtection(prot);
+            range->second.nativeUnknown = false;
+            cursor = range->second.end;
+        }
+    } catch (...) {
+        EraseProtections(start, end);
+        throw;
+    }
+    JoinProtections(start, end);
+    if (len != 0 && (prot & GuestProtGpuReadWrite) != 0) g_gpuMapped = true;
 }
 
 static void RecordProtectionNoexcept(std::uintptr_t start, std::uintptr_t end, int prot, ProtectionNode& splitNode, ProtectionNode& newNode, bool shared) noexcept {
@@ -2594,7 +2715,8 @@ static void RecordProtectionNoexcept(std::uintptr_t start, std::uintptr_t end, i
     EraseProtectionsNoexceptLocked(start, end, splitNode);
     if (prot >= 0) {
         newNode.protection.key() = start;
-        newNode.protection.mapped() = ProtectedRange{end, ReportedProtection(prot)};
+        newNode.protection.mapped() = ProtectedRange{end, ReportedProtection(prot), ++MemoryState().lastMap};
+        if ((prot & GuestProtGpuReadWrite) != 0) g_gpuMapped = true;
         g_protections.insert(std::move(newNode.protection));
     }
     if (shared) {
@@ -3594,7 +3716,7 @@ int DoMapAnon(void** addr, size_t len, int prot, int flags, size_t alignment, bo
             std::lock_guard lock(g_protectionLock);
             auto replacement = g_protections;
             EraseProtections(start, start + len, replacement);
-            const auto recorded = replacement.emplace(start, ProtectedRange{start + len, ReportedProtection(prot)}).first;
+            const auto recorded = replacement.emplace(start, ProtectedRange{start + len, ReportedProtection(prot), ++MemoryState().lastMap}).first;
             result = SCE_KERNEL_ERROR_ENOMEM;
             if (!VirtualFree(*addr, len, MEM_DECOMMIT)) return false;
             if (VirtualAlloc(*addr, len, MEM_COMMIT, WinProtFromPosix(LinuxProtFromSce(prot))) != *addr) {
@@ -4200,8 +4322,10 @@ static int ProtectRegisteredRanges(GuestAllocations::Mutation& mutation, const s
     const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
     GuestAllocations::Spans spans;
     std::size_t registeredSpans = 0;
+    GuestAllocations::Spans unchanged;
     do {
         spans.clear();
+        unchanged.clear();
         for (std::size_t index = 0; index < ranges.size(); ++index) {
             const auto [address, rangeEnd] = ranges[index];
             std::uintptr_t first = 0;
@@ -4236,26 +4360,45 @@ static int ProtectRegisteredRanges(GuestAllocations::Mutation& mutation, const s
             }
             mutation.TrimToRegistered(PS5_PAGE_SIZE, pointer, bytes);
 #endif
-            const auto before = spans.size();
-            mutation.ForRegistered(pointer, bytes, [&](const void* span, std::size_t spanBytes) { spans.emplace_back(reinterpret_cast<std::uintptr_t>(span), spanBytes); });
-            if (requireMappedStart && index == 0 && (spans.size() == before || spans[before].first != reinterpret_cast<std::uintptr_t>(pointer))) return SCE_KERNEL_ERROR_EINVAL;
+            bool startMapped = false;
+            mutation.ForRegistered(pointer, bytes, [&](const void* span, std::size_t spanBytes) {
+                startMapped = startMapped || span == pointer;
+                const bool kept = commitment == PoolCommitment::None && KeepsHostRights(mutation, span, spanBytes, prot);
+                (kept ? unchanged : spans).emplace_back(reinterpret_cast<std::uintptr_t>(span), spanBytes);
+            });
+            if (requireMappedStart && index == 0 && !startMapped) return SCE_KERNEL_ERROR_EINVAL;
         }
         registeredSpans = spans.size();
         spans.insert(spans.end(), unreadableStacks.begin(), unreadableStacks.end());
     } while (mutation.WaitedForPins(spans, deadline));
     spans.resize(registeredSpans);
+    GuestAllocations::Spans runs;
     for (const auto& [spanAddress, spanBytes] : spans) {
         const auto* span = reinterpret_cast<const void*>(spanAddress);
-        mutation.Protect(span, spanBytes, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0, [&] {
+        try {
+            mutation.Protect(span, spanBytes, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0, [&] {
 #if defined(__APPLE__) || defined(__linux__)
-            if (const int error = GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(const_cast<void*>(span), spanBytes, nativeProtection); error != 0)
-                throw std::system_error(error, std::generic_category(), "mprotect failed");
+                const int error = GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(const_cast<void*>(span), spanBytes, nativeProtection);
 #else
-            if (mprotect(const_cast<void*>(span), spanBytes, nativeProtection) != 0) throw std::system_error(errno, std::generic_category(), "mprotect failed");
+                const int error = mprotect(const_cast<void*>(span), spanBytes, nativeProtection) != 0 ? errno : 0;
 #endif
-        });
-        RecordProtection(span, spanBytes, prot);
-        MovePoolCommitment(span, spanBytes, commitment);
+                if (error != 0) throw std::system_error(error, std::generic_category(), "mprotect failed");
+            });
+            RecordProtection(span, spanBytes, prot);
+        } catch (...) {
+            ForgetNativeProtection(span, spanBytes);
+            throw;
+        }
+        for (const auto& [start, length] : MovePoolCommitment(span, spanBytes, commitment)) ForgetMap(reinterpret_cast<const void*>(start), length);
+        if (!runs.empty() && runs.back().first + runs.back().second == spanAddress) runs.back().second += spanBytes;
+        else runs.emplace_back(spanAddress, spanBytes);
+    }
+    if (commitment == PoolCommitment::Commit) {
+        for (const auto& [start, length] : runs) RecordMap(reinterpret_cast<const void*>(start), length, prot);
+    }
+    for (const auto& [spanAddress, spanBytes] : unchanged) {
+        RecordProtection(reinterpret_cast<const void*>(spanAddress), spanBytes, prot);
+        NoteKeptRights(reinterpret_cast<const void*>(spanAddress), spanBytes, prot);
     }
     if (updateWhileRegistryHeld && !ranges.empty()) updateWhileRegistryHeld();
     return 0;
@@ -4617,7 +4760,6 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment, bool*
         } while (mutation.WaitedForPins(TargetSpans(*addr, len), deadline));
         if (mutation.Covers(*addr, len)) {
             if ((flags & GuestMapNoOverwrite) == 0 && RemapFixedIntoRegistered(mutation, *addr, len, 0, GuestMapFixedFlag)) {
-                RecordProtection(*addr, len, -1);
                 RecordReservation(*addr, len, ReservationMappingSerial(mutation, *addr, len));
                 if (receipt != nullptr && receipt->guestSlot != nullptr) receipt->slotWritten = true;
                 RecordMapReceipt(mutation, *addr, len, true, receipt);
@@ -4741,8 +4883,22 @@ bool GuestProtection(uintptr_t addr, int* prot) {
     return true;
 }
 
+bool GuestMapRange(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t* end, int* prot) {
+    std::lock_guard lock(g_protectionLock);
+    const auto next = g_protections.upper_bound(addr);
+    if (next == g_protections.begin()) return false;
+    const auto containing = std::prev(next);
+    if (addr >= containing->second.end || containing->second.map == 0) return false;
+    *start = containing->first;
+    *end = containing->second.end;
+    *prot = containing->second.prot;
+    return true;
+}
+
 void GuestPageTableUsage(std::uint64_t granularity, std::uint64_t* cpuEntries, std::uint64_t* gpuEntries) {
     constexpr std::uint64_t GpuDirectorySpan = 1ULL << 30;
+    constexpr std::uint64_t FirstGpuMappingCpuEntries = 1;
+    constexpr std::uint64_t FirstGpuMappingGpuEntries = 3;
     struct DirectSpan {
         std::uintptr_t start;
         std::uintptr_t end;
@@ -4783,26 +4939,46 @@ void GuestPageTableUsage(std::uint64_t granularity, std::uint64_t* cpuEntries, s
         }
         gpuNext = std::max(gpuNext, last + 1);
     }
-    *cpuEntries = cpu;
-    *gpuEntries = gpu;
+    *cpuEntries = cpu + (g_gpuMapped ? FirstGpuMappingCpuEntries : 0);
+    *gpuEntries = gpu + (g_gpuMapped ? FirstGpuMappingGpuEntries : 0);
 }
 
-bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset, int* memoryType) {
+bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset, int* memoryType, std::uintptr_t mapStart, std::uintptr_t mapEnd) {
     std::uint64_t phys;
     {
         std::lock_guard lock(g_directLock);
         const auto next = g_directMappings.upper_bound(address);
-        if (next == g_directMappings.begin()) return false;
-        const auto it = std::prev(next);
-        if (address >= it->second.end) return false;
+        const auto it = next == g_directMappings.begin() ? g_directMappings.end() : std::prev(next);
+        if (it == g_directMappings.end() || address >= it->second.end) {
+            if (mapStart < mapEnd) {
+                *start = it == g_directMappings.end() ? mapStart : std::max(mapStart, it->second.end);
+                *end = next == g_directMappings.end() ? mapEnd : std::min(mapEnd, next->first);
+            }
+            return false;
+        }
         *start = it->first;
         *end = it->second.end;
-        *offset = it->second.phys;
         phys = it->second.phys + (address - it->first);
+        const auto oneRun = [&] {
+            auto piece = g_directMappings.upper_bound(mapStart);
+            if (piece == g_directMappings.begin()) return false;
+            --piece;
+            for (auto cursor = mapStart; cursor < mapEnd; ++piece) {
+                if (piece == g_directMappings.end() || piece->first > cursor || piece->second.end <= cursor) return false;
+                if (piece->second.phys + (cursor - piece->first) + address != phys + cursor) return false;
+                cursor = piece->second.end;
+            }
+            return true;
+        };
+        if (mapStart < mapEnd && oneRun()) {
+            *start = mapStart;
+            *end = mapEnd;
+        }
     }
+    *offset = phys - (address - *start);
     std::int64_t blockStart = 0;
     std::int64_t blockEnd = 0;
-    if (!DirectMemoryFind(static_cast<std::int64_t>(phys), false, &blockStart, &blockEnd, memoryType)) return false;
+    if (!DirectMemoryFindTypeRun(phys, *offset, phys + (*end - address), &blockStart, &blockEnd, memoryType)) return false;
     const auto behind = phys - static_cast<std::uint64_t>(blockStart);
     const auto ahead = static_cast<std::uint64_t>(blockEnd) - phys;
     if (address - *start > behind) {

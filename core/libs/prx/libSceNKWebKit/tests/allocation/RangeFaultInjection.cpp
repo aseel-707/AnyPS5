@@ -23,7 +23,7 @@ using NKWebKit::WebCoreAbi::CharacterData;
 using NKWebKit::WebCoreAbi::ContainerNode;
 using NKWebKit::WebCoreAbi::ExceptionOrInt16;
 using NKWebKit::WebCoreAbi::ExceptionOrNode;
-using NKWebKit::WebCoreAbi::ExceptionOrVoid;
+using NKWebKit::WebCoreAbi::RangeExceptionOrVoid;
 using NKWebKit::WebCoreAbi::Node;
 using NKWebKit::WebCoreAbi::NodeFlagIsContainerNode;
 using NKWebKit::WebCoreAbi::NodeFlagIsDocumentNode;
@@ -163,7 +163,7 @@ void TestBoundaryEditSetStartCommitOrNothing() {
         Range* range = nullptr;
         Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
 
-        ExceptionOrVoid setupEx{};
+        RangeExceptionOrVoid setupEx{};
         Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
 
         el2->refCountAndParentBit += OneRef;
@@ -176,7 +176,7 @@ void TestBoundaryEditSetStartCommitOrNothing() {
         const std::uint32_t childARef = childA->refCountAndParentBit;
         const std::uint32_t childBRef = childB->refCountAndParentBit;
 
-        ExceptionOrVoid ex{};
+        RangeExceptionOrVoid ex{};
         ex.hasValue = false;
         ex.exception.code = 99;
 
@@ -232,7 +232,7 @@ void TestBoundaryEditSetStartCommitOrNothing() {
 }
 
 void TestBoundaryEditSetEndCollapseAndSelectCommitOrNothing() {
-    auto runCase = [](const std::function<void(Range*, ExceptionOrVoid*, Node**, Node*, Node*)>& action, bool usesAdopted, bool usesResult) {
+    auto runCase = [](const std::function<void(Range*, RangeExceptionOrVoid*, Node**, Node*, Node*)>& action, bool usesAdopted, bool usesResult) {
         for (int failStep = 0;; ++failStep) {
             ResetFaultInjection();
             DomFixture dom;
@@ -250,7 +250,7 @@ void TestBoundaryEditSetEndCollapseAndSelectCommitOrNothing() {
             Range* range = nullptr;
             Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
 
-            ExceptionOrVoid setupEx{};
+            RangeExceptionOrVoid setupEx{};
             Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
 
             if (usesAdopted) el2->refCountAndParentBit += OneRef;
@@ -263,7 +263,7 @@ void TestBoundaryEditSetEndCollapseAndSelectCommitOrNothing() {
             const std::uint32_t childARef = childA->refCountAndParentBit;
             const std::uint32_t childBRef = childB->refCountAndParentBit;
 
-            ExceptionOrVoid ex{};
+            RangeExceptionOrVoid ex{};
             ex.hasValue = false;
             ex.exception.code = 77;
 
@@ -307,19 +307,19 @@ void TestBoundaryEditSetEndCollapseAndSelectCommitOrNothing() {
         }
     };
 
-    runCase([](Range* range, ExceptionOrVoid* ex, Node** slot, Node*, Node*) {
+    runCase([](Range* range, RangeExceptionOrVoid* ex, Node** slot, Node*, Node*) {
         _ZN7WebCore5Range6setEndEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(ex, range, slot, 1);
     }, true, true);
 
-    runCase([](Range* range, ExceptionOrVoid*, Node**, Node*, Node*) {
+    runCase([](Range* range, RangeExceptionOrVoid*, Node**, Node*, Node*) {
         _ZN7WebCore5Range8collapseEb(range, true);
     }, false, false);
 
-    runCase([](Range* range, ExceptionOrVoid* ex, Node**, Node*, Node* childB) {
+    runCase([](Range* range, RangeExceptionOrVoid* ex, Node**, Node*, Node* childB) {
         _ZN7WebCore5Range10selectNodeERNS_4NodeE(ex, range, childB);
     }, false, true);
 
-    runCase([](Range* range, ExceptionOrVoid* ex, Node**, Node* el2, Node*) {
+    runCase([](Range* range, RangeExceptionOrVoid* ex, Node**, Node* el2, Node*) {
         _ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(ex, range, el2);
     }, false, true);
 }
@@ -339,7 +339,7 @@ void TestBoundaryEditConcurrentLastRefRollback() {
     Range* range = nullptr;
     Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
 
-    ExceptionOrVoid setupEx{};
+    RangeExceptionOrVoid setupEx{};
     Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
 
     el2->refCountAndParentBit += OneRef;
@@ -359,7 +359,7 @@ void TestBoundaryEditConcurrentLastRefRollback() {
         }
     };
 
-    ExceptionOrVoid ex{};
+    RangeExceptionOrVoid ex{};
     ex.hasValue = false;
     ex.exception.code = 55;
     RequireNotImplemented([&] {
@@ -399,7 +399,7 @@ void TestDestructionRecordsCompletedReleasesAcrossRetries() {
         Range* range = nullptr;
         Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc) == &range && range != nullptr);
 
-        ExceptionOrVoid ex{};
+        RangeExceptionOrVoid ex{};
         elA->refCountAndParentBit += OneRef;
         Node* startRef = elA;
         Require(_ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(&ex, range, &startRef, 1) == &ex && ex.hasValue);
@@ -543,7 +543,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
 
         Range* range = nullptr;
         Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
-        ExceptionOrVoid setupEx{};
+        RangeExceptionOrVoid setupEx{};
         Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
 
         el2->refCountAndParentBit += OneRef;
@@ -556,7 +556,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         const std::uint32_t childARef = childA->refCountAndParentBit;
         const std::uint32_t childBRef = childB->refCountAndParentBit;
 
-        ExceptionOrVoid ex{};
+        RangeExceptionOrVoid ex{};
         ex.hasValue = false;
         ex.exception.code = 88;
 
@@ -564,7 +564,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         bool touchedRange = false;
         ResetFaultInjection();
         shouldFailCopyOut = [&](void* dst, std::size_t bytes) {
-            if (dst == &ex && bytes == sizeof(ExceptionOrVoid)) {
+            if (dst == &ex && bytes == sizeof(RangeExceptionOrVoid)) {
                 failedResult = true;
                 return true;
             }
@@ -610,7 +610,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
 
         Range* range = nullptr;
         Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
-        ExceptionOrVoid setupEx{};
+        RangeExceptionOrVoid setupEx{};
         Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
 
         el2->refCountAndParentBit += OneRef;
@@ -623,7 +623,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         const std::uint32_t childARef = childA->refCountAndParentBit;
         const std::uint32_t childBRef = childB->refCountAndParentBit;
 
-        ExceptionOrVoid ex{};
+        RangeExceptionOrVoid ex{};
         ex.hasValue = false;
         ex.exception.code = 77;
 
@@ -674,7 +674,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
 
         Range* range = nullptr;
         Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
-        ExceptionOrVoid setupEx{};
+        RangeExceptionOrVoid setupEx{};
         Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
 
         el2->refCountAndParentBit += OneRef;
@@ -686,7 +686,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         const std::uint32_t childARef = childA->refCountAndParentBit;
         const std::uint32_t childBRef = childB->refCountAndParentBit;
 
-        ExceptionOrVoid ex{};
+        RangeExceptionOrVoid ex{};
         ex.hasValue = false;
         ex.exception.code = 88;
 
@@ -746,7 +746,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
 
         Range* range = nullptr;
         Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
-        ExceptionOrVoid setupEx{};
+        RangeExceptionOrVoid setupEx{};
         Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
 
         el2->refCountAndParentBit += OneRef;
@@ -758,7 +758,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         const std::uint32_t childARef = childA->refCountAndParentBit;
         const std::uint32_t childBRef = childB->refCountAndParentBit;
 
-        ExceptionOrVoid ex{};
+        RangeExceptionOrVoid ex{};
         ex.hasValue = false;
         ex.exception.code = 89;
 
@@ -844,7 +844,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
 
         Range* range = nullptr;
         Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
-        ExceptionOrVoid setupEx{};
+        RangeExceptionOrVoid setupEx{};
         Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
 
         el2->refCountAndParentBit += OneRef;
@@ -856,7 +856,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         const std::uint32_t childARef = childA->refCountAndParentBit;
         const std::uint32_t childBRef = childB->refCountAndParentBit;
 
-        ExceptionOrVoid ex{};
+        RangeExceptionOrVoid ex{};
         ex.hasValue = false;
         ex.exception.code = 91;
 
@@ -921,7 +921,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
 
         Range* range = nullptr;
         Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
-        ExceptionOrVoid setupEx{};
+        RangeExceptionOrVoid setupEx{};
         Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
 
         el2->refCountAndParentBit += OneRef;
@@ -933,7 +933,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         const std::uint32_t childARef = childA->refCountAndParentBit;
         const std::uint32_t childBRef = childB->refCountAndParentBit;
 
-        ExceptionOrVoid ex{};
+        RangeExceptionOrVoid ex{};
         ex.hasValue = false;
         ex.exception.code = 92;
 
@@ -1013,7 +1013,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
 
         Range* range = nullptr;
         Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
-        ExceptionOrVoid setupEx{};
+        RangeExceptionOrVoid setupEx{};
         Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
 
         el2->refCountAndParentBit += OneRef;
@@ -1026,7 +1026,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         const std::uint32_t childARef = childA->refCountAndParentBit;
         const std::uint32_t childBRef = childB->refCountAndParentBit;
 
-        ExceptionOrVoid ex{};
+        RangeExceptionOrVoid ex{};
         ex.hasValue = false;
         ex.exception.code = 96;
 
@@ -1034,7 +1034,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         int rangeWriteCalls = 0;
         ResetFaultInjection();
         shouldFailCopyOut = [&](void* dst, std::size_t bytes) {
-            if (dst == &ex && bytes == sizeof(ExceptionOrVoid)) {
+            if (dst == &ex && bytes == sizeof(RangeExceptionOrVoid)) {
                 ++resultWriteCalls;
                 return resultWriteCalls >= 2;
             }
@@ -1082,7 +1082,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
 
         Range* range = nullptr;
         Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
-        ExceptionOrVoid setupEx{};
+        RangeExceptionOrVoid setupEx{};
         Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
 
         el2->refCountAndParentBit += OneRef;
@@ -1093,7 +1093,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         const std::uint32_t el2Ref = el2->refCountAndParentBit;
         const std::uint32_t childARef = childA->refCountAndParentBit;
         const std::uint32_t childBRef = childB->refCountAndParentBit;
-        ExceptionOrVoid ex{};
+        RangeExceptionOrVoid ex{};
         ex.hasValue = false;
         ex.exception.code = 93;
 
@@ -1186,7 +1186,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
 
         Range* range = nullptr;
         Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
-        ExceptionOrVoid setupEx{};
+        RangeExceptionOrVoid setupEx{};
         Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
 
         el2->refCountAndParentBit += OneRef;
@@ -1198,7 +1198,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         const std::uint32_t childARef = childA->refCountAndParentBit;
         const std::uint32_t childBRef = childB->refCountAndParentBit;
 
-        ExceptionOrVoid ex{};
+        RangeExceptionOrVoid ex{};
         ex.hasValue = false;
         ex.exception.code = 94;
 
@@ -1267,7 +1267,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
 
         Range* range = nullptr;
         Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
-        ExceptionOrVoid setupEx{};
+        RangeExceptionOrVoid setupEx{};
         Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
 
         el2->refCountAndParentBit += OneRef;
@@ -1279,7 +1279,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         const std::uint32_t childARef = childA->refCountAndParentBit;
         const std::uint32_t childBRef = childB->refCountAndParentBit;
 
-        ExceptionOrVoid ex{};
+        RangeExceptionOrVoid ex{};
         ex.hasValue = false;
         ex.exception.code = 95;
 
@@ -1316,7 +1316,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         RequireGuestFault([&] {
             _ZNK7WebCore5Range11compareNodeERNS_4NodeE(&cmpResult, range, childA);
         }, "_ZNK7WebCore5Range11compareNodeERNS_4NodeE");
-        ExceptionOrVoid beforeResult{};
+        RangeExceptionOrVoid beforeResult{};
         RequireGuestFault([&] {
             _ZN7WebCore5Range14setStartBeforeERNS_4NodeE(&beforeResult, range, childA);
         }, "_ZN7WebCore5Range14setStartBeforeERNS_4NodeE");
@@ -1353,7 +1353,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
 
         Range* range = nullptr;
         Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
-        ExceptionOrVoid setupEx{};
+        RangeExceptionOrVoid setupEx{};
         Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
 
         el2->refCountAndParentBit += OneRef;
@@ -1365,7 +1365,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         const std::uint32_t childARef = childA->refCountAndParentBit;
         const std::uint32_t childBRef = childB->refCountAndParentBit;
 
-        ExceptionOrVoid ex{};
+        RangeExceptionOrVoid ex{};
         ex.hasValue = false;
         ex.exception.code = 90;
 
@@ -1429,7 +1429,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
 
         Range* range = nullptr;
         Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc1) == &range && range != nullptr);
-        ExceptionOrVoid setupEx{};
+        RangeExceptionOrVoid setupEx{};
         Require(_ZN7WebCore5Range10selectNodeERNS_4NodeE(&setupEx, range, childA) == &setupEx && setupEx.hasValue);
 
         el2->refCountAndParentBit += OneRef;
@@ -1441,7 +1441,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
         const std::uint32_t childARef = childA->refCountAndParentBit;
         const std::uint32_t childBRef = childB->refCountAndParentBit;
 
-        ExceptionOrVoid ex{};
+        RangeExceptionOrVoid ex{};
         ex.hasValue = false;
         ex.exception.code = 97;
 
@@ -1453,7 +1453,7 @@ void TestBoundaryEditResultWriteAndRangeRestoreBothFailKeepsConsistentOwnership(
                 ++slotWrites;
                 return slotWrites >= 2;
             }
-            if (dst == &ex && bytes == sizeof(ExceptionOrVoid)) {
+            if (dst == &ex && bytes == sizeof(RangeExceptionOrVoid)) {
                 ++resultWrites;
                 return resultWrites >= 2;
             }
@@ -1501,7 +1501,7 @@ void TestDestructionSlotClearAndRefRestoreBothFailDoesNotDoubleDerefOnRetry() {
         Range* range = nullptr;
         Require(_ZN7WebCore5Range6createERNS_8DocumentE(&range, doc) == &range && range != nullptr);
 
-        ExceptionOrVoid ex{};
+        RangeExceptionOrVoid ex{};
         elA->refCountAndParentBit += OneRef;
         Node* startRef = elA;
         Require(_ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(&ex, range, &startRef, 1) == &ex && ex.hasValue);
@@ -1555,7 +1555,7 @@ void TestDestructionSlotClearAndRefRestoreBothFailDoesNotDoubleDerefOnRetry() {
         RequireGuestFault([&] {
             _ZNK7WebCore5Range8toStringEv(&textResult, range);
         }, "_ZNK7WebCore5Range8toStringEv");
-        ExceptionOrVoid beforeResult{};
+        RangeExceptionOrVoid beforeResult{};
         RequireGuestFault([&] {
             _ZN7WebCore5Range14setStartBeforeERNS_4NodeE(&beforeResult, range, childA);
         }, "_ZN7WebCore5Range14setStartBeforeERNS_4NodeE");

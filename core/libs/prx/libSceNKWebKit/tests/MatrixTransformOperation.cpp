@@ -167,10 +167,10 @@ TransformationMatrix Make2D(double a, double b, double c, double d, double e, do
 }
 
 std::string ReadStreamText(const TextStream& stream) {
-    if (stream.text.length <= 0)
+    if (stream.text.length == 0)
         return {};
-    if (stream.text.is8Bit && stream.text.characters8)
-        return std::string(reinterpret_cast<const char*>(stream.text.characters8), static_cast<std::size_t>(stream.text.length));
+    if (stream.text.buffer && stream.text.buffer->data && (stream.text.buffer->hashAndFlags & 4u) != 0)
+        return std::string(reinterpret_cast<const char*>(stream.text.buffer->data), static_cast<std::size_t>(stream.text.length));
     if (stream.text.string.impl && stream.text.string.impl->length && stream.text.string.impl->data)
         return std::string(reinterpret_cast<const char*>(stream.text.string.impl->data), stream.text.string.impl->length);
     return {};
@@ -178,7 +178,6 @@ std::string ReadStreamText(const TextStream& stream) {
 
 void InitTextStream(TextStream& stream) {
     std::memset(&stream, 0, sizeof(stream));
-    stream.text.is8Bit = true;
     stream.multiLineMode = true;
 }
 
@@ -192,7 +191,6 @@ void ReleaseTextStream(TextStream& stream) {
         NKWebKit::WtfAbi::Release(stream.text.string.impl);
         stream.text.string.impl = nullptr;
     }
-    stream.text.characters8 = nullptr;
     stream.text.length = 0;
 }
 
@@ -1088,7 +1086,6 @@ void TestGuestPointerFaults() {
     TextStream roBackingStream;
     InitTextStream(roBackingStream);
     roBackingStream.text.buffer = &roBufImpl;
-    roBackingStream.text.characters8 = static_cast<unsigned char*>(readOnly);
     roBackingStream.text.length = 0;
     Require(ThrowsFault([&] { _ZNK7WebCore24MatrixTransformOperation4dumpERN3WTF10TextStreamE(op2d.get(), roBackingStream); }));
     Require(roBackingStream.text.length == 0);

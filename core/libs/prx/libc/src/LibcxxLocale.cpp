@@ -4,6 +4,9 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 
+#include "prx/libc/include/GuestPtr.hpp"
+#include "prx/libc/include/LibcxxIosInit.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -11,6 +14,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -31,6 +35,7 @@ namespace GuestLocale {
 LibcxxFacet* LibcxxClassicCtype_nid_no_patch();
 std::size_t LibcxxClassicFacetIndex_nid_no_patch(LibcxxLocaleId& facet);
 LibcxxFacet* LibcxxClassicFacet_nid_no_patch(LibcxxLocaleId* id);
+LibcxxFacet* LibcxxNamedCollate_nid_no_patch();
 }
 
 struct GuestLocale::LibcxxLocaleImp {
@@ -694,6 +699,9 @@ LibcxxLocaleImp* MakeClassic() {
         {&_ZNSt3__18numpunctIwE2idE_nid_postfix, ClassicNumpunctWide},
         {&_ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix, ClassicTimePutChar},
         {&_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix, LibcxxNumPutFacet_nid_no_patch},
+        {&_ZNSt3__15ctypeIwE2idE_nid_postfix, [] { return GuestLocale::LibcxxClassicFacet_nid_no_patch(&_ZNSt3__15ctypeIwE2idE_nid_postfix); }},
+        {&_ZNSt3__17collateIwE2idE_nid_postfix, [] { return GuestLocale::LibcxxClassicFacet_nid_no_patch(&_ZNSt3__17collateIwE2idE_nid_postfix); }},
+        {&_ZNSt3__17num_putIwNS_19ostreambuf_iteratorIwNS_11char_traitsIwEEEEE2idE_nid_postfix, LibcxxWideNumPutFacet_nid_no_patch},
     };
     auto imp = std::make_unique<LibcxxLocaleImp>(0, std::vector<LibcxxFacet*>{}, "C");
     for (const ClassicEntry& entry : entries) {
@@ -717,6 +725,38 @@ const LibcxxLocale& Classic() {
     return classic;
 }
 
+constexpr int NameTooLong = 63;
+
+std::mutex globalMutex;
+
+LibcxxLocale& Global() {
+    static LibcxxLocale global = [] {
+        Acquire(Classic().imp);
+        return Classic();
+    }();
+    return global;
+}
+
+LibcxxLocaleImp* AcquireGlobal() {
+    const std::lock_guard lock(globalMutex);
+    LibcxxLocaleImp* imp = Global().imp;
+    Acquire(imp);
+    return imp;
+}
+
+LibcxxLocaleImp* MakeNamed(const std::string& name) {
+    if (!name.empty() && name != "C")
+        _ZSt15_Xruntime_errorPKc_nid_postfix(("collate_byname<char>::collate_byname failed to construct for " + name).c_str());
+    auto imp = std::make_unique<LibcxxLocaleImp>(0, Classic().imp->facets, name.empty() ? "" : "C");
+    for (LibcxxFacet* facet : imp->facets)
+        if (facet != nullptr) AddShared(facet);
+    LibcxxFacet* const collate = GuestLocale::LibcxxNamedCollate_nid_no_patch();
+    AddShared(collate);
+    const auto index = GuestLocale::LibcxxClassicFacetIndex_nid_no_patch(_ZNSt3__17collateIcE2idE_nid_postfix);
+    ReleaseShared(std::exchange(imp->facets[index], collate));
+    return imp.release();
+}
+
 LibcxxLocaleImp* ImpOf(const LibcxxLocale* locale) {
     LibcxxLocale snapshot{};
     if (!GuestCopyIn_nid_no_patch(&snapshot, locale, sizeof(snapshot)) || snapshot.imp == nullptr) APS5_INVALID_ARG_EX;
@@ -734,19 +774,147 @@ LibcxxFacet* FacetAt(const LibcxxLocale* locale, LibcxxLocaleId* id) {
     return index < imp->facets.size() ? imp->facets[index] : nullptr;
 }
 
+using NarrowChar = char (APS5_VABI*)(const LibcxxFacet*, char, char);
+using FormatTime = void* (APS5_VABI*)(const LibcxxFacet*, void*, void*, char, const GuestTm*, char, char);
+using Overflow = int (APS5_VABI*)(void*, int);
+
+struct TimeOutputBuffer {
+    const void* vtable;
+    std::byte prefix[0x28];
+    char* current;
+    char* end;
+};
+
+static_assert(offsetof(TimeOutputBuffer, current) == 0x30);
+static_assert(offsetof(TimeOutputBuffer, end) == 0x38);
+
+template <typename T>
+T Read(const T* address) {
+    T value{};
+    if (!GuestPtr<const T>(address).CopyIn(value)) APS5_INVALID_ARG_EX;
+    return value;
+}
+
+template <typename TMethod>
+TMethod Virtual(const void* vtable, std::size_t offset) {
+    if (vtable == nullptr) APS5_INVALID_ARG_EX;
+    const auto method = Read(reinterpret_cast<const TMethod*>(static_cast<const std::byte*>(vtable) + offset));
+    if (method == nullptr) APS5_INVALID_ARG_EX;
+    return method;
+}
+
+void* Emit(void* output, char value) {
+    if (output == nullptr) return nullptr;
+    auto* const buffer = static_cast<TimeOutputBuffer*>(output);
+    auto* const current = Read(&buffer->current);
+    if (current == Read(&buffer->end)) {
+        const auto overflow = Virtual<Overflow>(Read(&buffer->vtable), 0x68);
+        return overflow(buffer, static_cast<unsigned char>(value)) == -1 ? nullptr : output;
+    }
+    if (!GuestPtr<char>(current).CopyOut(value) || !GuestPtr<char*>(&buffer->current).CopyOut(current + 1))
+        APS5_INVALID_ARG_EX;
+    return output;
+}
+
+void* APS5_VABI FormatClassicTime(const LibcxxFacet*, void* output, void*, char, const GuestTm* time,
+                                 char conversion, char modifier) {
+    if (output == nullptr) return nullptr;
+    const char format[]{'%', modifier == 0 ? conversion : modifier, modifier == 0 ? '\0' : conversion, '\0'};
+    const auto formatted = GuestLocale::FormatTimeConversion(Read(time), format, conversion);
+    for (char character : formatted) {
+        output = Emit(output, character);
+        if (output == nullptr) break;
+    }
+    return output;
+}
+
+LibcxxFacet* ClassicTimePut() {
+    static const LibcException::TypeRecord type{
+        _ZTINSt3__16locale5facetE_nid_postfix.vtable,
+        "NSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEEE",
+        &_ZTINSt3__16locale5facetE_nid_postfix,
+    };
+    struct Vtable {
+        std::ptrdiff_t offset;
+        const LibcException::TypeRecord* type;
+        GuestLocale::LibcxxFacetVtable facet;
+        FormatTime put;
+    };
+    static_assert(offsetof(Vtable, put) - offsetof(Vtable, facet) == 0x18);
+
+    static const Vtable vtable{
+        0, &type,
+        {_ZNSt3__16locale5facetD2Ev_nid_postfix, _ZNSt3__16locale5facetD2Ev_nid_postfix,
+         _ZNSt3__16locale5facet16__on_zero_sharedEv_nid_postfix},
+        FormatClassicTime,
+    };
+    static LibcxxFacet facet{&vtable.facet, 0};
+    return &facet;
+}
+
 }
 
 extern "C" {
 
 void APS5_VABI _ZNSt3__16localeC1Ev_nid_postfix(LibcxxLocale* self) {
-    LibcxxLocaleImp* imp = Classic().imp;
-    Acquire(imp);
+    LibcxxLocaleImp* imp = AcquireGlobal();
     try {
         StoreImp(self, imp);
     } catch (...) {
         Release(imp);
         throw;
     }
+}
+
+void APS5_VABI _ZNSt3__16localeC1EPKc_nid_postfix(LibcxxLocale* self, const char* name) {
+    if (self == nullptr) APS5_INVALID_ARG_EX;
+    if (name == nullptr) _ZSt15_Xruntime_errorPKc_nid_postfix("locale constructed with null");
+    std::string text;
+    int error = 0;
+    std::size_t maximum = 1024;
+    do {
+        error = CopyGuestString_nid_no_patch(name, maximum, text);
+        maximum *= 2;
+    } while (error == NameTooLong);
+    if (error != 0) APS5_INVALID_ARG_EX;
+    LibcxxLocaleImp* imp = MakeNamed(text);
+    try {
+        StoreImp(self, imp);
+    } catch (...) {
+        Release(imp);
+        throw;
+    }
+}
+
+void APS5_VABI _ZNSt3__16localeC1ERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE_nid_postfix(LibcxxLocale* self, const void* name) {
+    if (self == nullptr) APS5_INVALID_ARG_EX;
+    const std::string text = ReadLibcxxString(name);
+    if (text.find('\0') != std::string::npos) NotImplemented_nid_no_patch(__func__);
+    LibcxxLocaleImp* imp = MakeNamed(text);
+    try {
+        StoreImp(self, imp);
+    } catch (...) {
+        Release(imp);
+        throw;
+    }
+}
+
+LibcxxLocale* APS5_VABI _ZNSt3__16locale6globalERKS0__nid_postfix(LibcxxLocale* result, const LibcxxLocale* locale) {
+    if (result == nullptr) APS5_INVALID_ARG_EX;
+    LibcxxLocaleImp* const imp = ImpOf(locale);
+    Acquire(imp);
+    {
+        const std::lock_guard lock(globalMutex);
+        try {
+            StoreImp(result, Global().imp);
+        } catch (...) {
+            Release(imp);
+            throw;
+        }
+        Global().imp = imp;
+    }
+    if (std::strcmp(imp->name, "*") != 0) setlocale_nid_postfix(0, imp->name);
+    return result;
 }
 
 void APS5_VABI _ZNSt3__16localeC1ERKS0__nid_postfix(LibcxxLocale* self, const LibcxxLocale* other) {
@@ -842,6 +1010,46 @@ LibcxxFacet* APS5_VABI _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(const L
     LibcxxFacet* facet = FacetAt(self, id);
     if (facet == nullptr) __cxa_bad_cast_nid_postfix();
     return facet;
+}
+
+void* APS5_VABI _ZNKSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE3putES4_RNS_8ios_baseEcPK2tmPKcSC__nid_postfix(
+    const LibcxxFacet* self, void* output, void* stream, char fill, const GuestTm* time,
+    const char* first, const char* last) {
+    LibcxxLocale locale{};
+    _ZNKSt3__18ios_base6getlocEv_nid_postfix(&locale, stream);
+    const std::unique_ptr<LibcxxLocale, decltype(&_ZNSt3__16localeD1Ev_nid_postfix)> owned(
+        &locale, _ZNSt3__16localeD1Ev_nid_postfix);
+    const auto* const ctype = _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(owned.get(), &_ZNSt3__15ctypeIcE2idE_nid_postfix);
+    const auto narrow = [ctype](char value) -> char {
+        return Virtual<NarrowChar>(Read(&ctype->vtable), 0x48)(ctype, value, '\0');
+    };
+
+    auto cursor = reinterpret_cast<std::uintptr_t>(first);
+    const auto end = reinterpret_cast<std::uintptr_t>(last);
+    if (cursor > end) APS5_INVALID_ARG_EX;
+    while (cursor < end) {
+        const auto* literal = reinterpret_cast<const char*>(cursor++);
+        if (narrow(Read(literal)) != '%' || cursor == end) {
+            output = Emit(output, Read(literal));
+            continue;
+        }
+
+        const auto* next = reinterpret_cast<const char*>(cursor++);
+        char conversion = narrow(Read(next));
+        char modifier = 0;
+        if (conversion == 'E' || conversion == 'O') {
+            if (cursor == end) {
+                output = Emit(output, Read(literal));
+                output = Emit(output, Read(next));
+                break;
+            }
+            modifier = conversion;
+            conversion = narrow(Read(reinterpret_cast<const char*>(cursor++)));
+        }
+        if (self == nullptr) APS5_INVALID_ARG_EX;
+        output = Virtual<FormatTime>(Read(&self->vtable), 0x18)(self, output, stream, fill, time, conversion, modifier);
+    }
+    return output;
 }
 
 LibcxxFacet* LibcxxProvidedFacet_nid_no_patch(const LibcxxLocale* locale, LibcxxLocaleId* id) {

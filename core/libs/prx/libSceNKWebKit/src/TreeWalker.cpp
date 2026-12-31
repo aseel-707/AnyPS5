@@ -52,7 +52,6 @@
  *
  */
 
-#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/NodeTraversalExports.hpp"
 #include "prx/libSceNKWebKit/include/TreeWalkerExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"

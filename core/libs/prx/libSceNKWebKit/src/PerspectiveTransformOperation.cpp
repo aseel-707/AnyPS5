@@ -230,7 +230,16 @@ struct RawStringBuilder {
     std::uint8_t pad1[7];
 };
 
-static_assert(sizeof(RawStringBuilder) == sizeof(NKWebKit::WtfAbi::StringBuilder));
+struct RawCurrentStringBuilder {
+    NKWebKit::WtfAbi::StringImpl* stringImpl;
+    NKWebKit::WtfAbi::StringImpl* buffer;
+    std::uint32_t length;
+    bool shouldCrashOnOverflow;
+    std::uint8_t pad[3];
+};
+
+static_assert(sizeof(RawStringBuilder) == sizeof(NKWebKit::WtfAbi::LegacyStringBuilder));
+static_assert(sizeof(RawCurrentStringBuilder) == sizeof(NKWebKit::WtfAbi::StringBuilder));
 
 void AppendStagedStringToGuestStream(
     NKWebKit::WtfAbi::TextStream* destination,
@@ -242,15 +251,78 @@ void AppendStagedStringToGuestStream(
     const GuestArena::HostWrite streamWrite(destination, sizeof(NKWebKit::WtfAbi::TextStream));
     if (!streamWrite.Open() || !GuestWritable_nid_no_patch(destination, sizeof(NKWebKit::WtfAbi::TextStream)))
         GuestFault_nid_no_patch(caller);
-    const auto raw = ReadGuest(reinterpret_cast<const RawStringBuilder*>(&destination->text), caller);
     const unsigned addLen = formatted.impl ? formatted.impl->length : 0u;
+    constexpr std::uint64_t kMaxCapacity = 0x7FFFFFFFu;
+    if (!NKWebKit::WtfAbi::IsLegacy(destination->text)) {
+        const auto cur = ReadGuest(reinterpret_cast<const RawCurrentStringBuilder*>(&destination->text), caller);
+        if (addLen == 0 || cur.length > kMaxCapacity)
+            return;
+        const std::uint64_t currentLen = static_cast<std::uint64_t>(cur.length);
+        const std::uint64_t requiredLen = currentLen + addLen;
+        std::optional<GuestArena::HostWrite> stringImplWrite;
+        std::optional<GuestArena::HostWrite> parentImplWrite;
+        std::optional<GuestArena::HostWrite> bufferImplWrite;
+        if (requiredLen <= kMaxCapacity) {
+            const auto* const activeImpl = cur.buffer ? cur.buffer : cur.stringImpl;
+            std::size_t elemSize = 1u;
+            if (activeImpl) {
+                const auto activeData = ReadGuest(activeImpl, caller);
+                elemSize = (activeData.hashAndFlags & 4u) != 0 ? 1u : sizeof(char16_t);
+            }
+            if (cur.stringImpl) {
+                const auto strImpl = ReadGuest(cur.stringImpl, caller);
+                stringImplWrite.emplace(cur.stringImpl, sizeof(NKWebKit::WtfAbi::StringImpl));
+                if (!stringImplWrite->Open() || !GuestWritable_nid_no_patch(cur.stringImpl, sizeof(NKWebKit::WtfAbi::StringImpl)))
+                    GuestFault_nid_no_patch(caller);
+                if (strImpl.refCount == 2 && (strImpl.hashAndFlags & 3u) == 2u) {
+                    auto* const parentSlot = reinterpret_cast<NKWebKit::WtfAbi::StringImpl* const*>(
+                        reinterpret_cast<const unsigned char*>(cur.stringImpl) + sizeof(NKWebKit::WtfAbi::StringImpl));
+                    auto* const parent = ReadGuest(parentSlot, caller);
+                    if (parent) {
+                        static_cast<void>(ReadGuest(parent, caller));
+                        parentImplWrite.emplace(parent, sizeof(NKWebKit::WtfAbi::StringImpl));
+                        if (!parentImplWrite->Open() || !GuestWritable_nid_no_patch(parent, sizeof(NKWebKit::WtfAbi::StringImpl)))
+                            GuestFault_nid_no_patch(caller);
+                    }
+                }
+                if (!cur.buffer && currentLen > 0) {
+                    if (strImpl.length < currentLen)
+                        GuestFault_nid_no_patch(caller);
+                    RequireReadableGuest(strImpl.data, static_cast<std::size_t>(currentLen) * elemSize, caller);
+                }
+            } else if (!cur.buffer && currentLen > 0) {
+                GuestFault_nid_no_patch(caller);
+            }
+            if (cur.buffer) {
+                const auto bufImpl = ReadGuest(cur.buffer, caller);
+                if (requiredLen <= bufImpl.length) {
+                    if (!bufImpl.data)
+                        GuestFault_nid_no_patch(caller);
+                    auto* const destChars = static_cast<unsigned char*>(const_cast<void*>(bufImpl.data)) + static_cast<std::size_t>(currentLen) * elemSize;
+                    const std::size_t writeBytes = static_cast<std::size_t>(addLen) * elemSize;
+                    const GuestArena::HostWrite charsWrite(destChars, writeBytes);
+                    if (!charsWrite.Open() || !GuestWritable_nid_no_patch(destChars, writeBytes))
+                        GuestFault_nid_no_patch(caller);
+                } else {
+                    const std::uint64_t copyLen = std::max<std::uint64_t>(currentLen, bufImpl.length);
+                    if (copyLen > 0)
+                        RequireReadableGuest(bufImpl.data, static_cast<std::size_t>(copyLen) * elemSize, caller);
+                    bufferImplWrite.emplace(cur.buffer, sizeof(NKWebKit::WtfAbi::StringImpl));
+                    if (!bufferImplWrite->Open() || !GuestWritable_nid_no_patch(cur.buffer, sizeof(NKWebKit::WtfAbi::StringImpl)))
+                        GuestFault_nid_no_patch(caller);
+                }
+            }
+        }
+        _ZN3WTF10TextStreamlsERKNS_6StringE(destination, formatted);
+        return;
+    }
+    const auto raw = ReadGuest(reinterpret_cast<const RawStringBuilder*>(&destination->text), caller);
     if (addLen == 0 || raw.overflowed)
         return;
     if (raw.length < 0)
         GuestFault_nid_no_patch(caller);
     const std::uint64_t currentLen = static_cast<std::uint64_t>(static_cast<unsigned>(raw.length));
     const std::uint64_t requiredLen = currentLen + addLen;
-    constexpr std::uint64_t kMaxCapacity = 0x7FFFFFFFu;
     std::optional<GuestArena::HostWrite> stringImplWrite;
     std::optional<GuestArena::HostWrite> parentImplWrite;
     std::optional<GuestArena::HostWrite> bufferImplWrite;
@@ -618,7 +690,6 @@ void APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStre
         GuestFault_nid_no_patch(__func__);
     NKWebKit::WtfAbi::TextStream staged{};
     staged.text.shouldCrashOnOverflow = true;
-    staged.text.is8Bit = true;
     staged.multiLineMode = false;
     _ZN3WTF10TextStreamlsEPKc(&staged, "perspective(");
     DumpLegacyLength(staged, local.m_p);

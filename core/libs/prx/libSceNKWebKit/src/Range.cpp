@@ -57,7 +57,7 @@ using NKWebKit::WebCoreAbi::ExceptionCodeNotSupportedError;
 using NKWebKit::WebCoreAbi::ExceptionCodeWrongDocumentError;
 using NKWebKit::WebCoreAbi::ExceptionOrBool;
 using NKWebKit::WebCoreAbi::ExceptionOrInt16;
-using NKWebKit::WebCoreAbi::ExceptionOrVoid;
+using NKWebKit::WebCoreAbi::RangeExceptionOrVoid;
 using NKWebKit::WebCoreAbi::Node;
 using NKWebKit::WebCoreAbi::NodeFlagIsCharacterData;
 using NKWebKit::WebCoreAbi::NodeFlagIsContainerNode;
@@ -486,14 +486,14 @@ Node* CheckNodeBeforeAfter(const Node* node, const char* function) {
     return ReadGuest(node, function).parentNode;
 }
 
-void WriteVoidSuccess(ExceptionOrVoid* result, const char* function) {
-    ExceptionOrVoid out{};
+void WriteVoidSuccess(RangeExceptionOrVoid* result, const char* function) {
+    RangeExceptionOrVoid out{};
     out.hasValue = true;
     WriteGuest(result, out, function);
 }
 
-void WriteVoidException(ExceptionOrVoid* result, std::int32_t code, const char* function) {
-    ExceptionOrVoid out{};
+void WriteVoidException(RangeExceptionOrVoid* result, std::int32_t code, const char* function) {
+    RangeExceptionOrVoid out{};
     out.exception.code = code;
     out.exception.message = nullptr;
     out.hasValue = false;
@@ -549,8 +549,8 @@ struct BoundaryUpdateRollbackGuard {
     Range* self{nullptr};
     Range previous{};
     Range updated{};
-    ExceptionOrVoid* result{nullptr};
-    ExceptionOrVoid previousResult{};
+    RangeExceptionOrVoid* result{nullptr};
+    RangeExceptionOrVoid previousResult{};
     Node** adoptedSlot{nullptr};
     Node* adoptedContainer{nullptr};
     std::unordered_map<const Range*, PendingRangeRelease>* pendingMap{nullptr};
@@ -693,14 +693,14 @@ struct BoundaryUpdateRollbackGuard {
 };
 
 void ApplyBoundaryUpdate(
-    ExceptionOrVoid* result,
+    RangeExceptionOrVoid* result,
     Range* self,
     const Range& previous,
     const Range& updated,
     Node* adoptedContainer,
     Node** adoptedSlot,
     const char* function) {
-    ExceptionOrVoid previousResult{};
+    RangeExceptionOrVoid previousResult{};
     if (result) {
         previousResult = ReadGuest(result, function);
         RequireWritableGuest(result, function);
@@ -832,7 +832,7 @@ void ApplyBoundaryUpdate(
 }
 
 void SetStartImpl(
-    ExceptionOrVoid* result, Range* self, Node* container, std::uint32_t offset,
+    RangeExceptionOrVoid* result, Range* self, Node* container, std::uint32_t offset,
     Node** adoptedSlot, const char* function) {
     RequireWritableGuest(result, function);
     static_cast<void>(ReadCoherentRange(self, function));
@@ -868,7 +868,7 @@ void SetStartImpl(
 }
 
 void SetEndImpl(
-    ExceptionOrVoid* result, Range* self, Node* container, std::uint32_t offset,
+    RangeExceptionOrVoid* result, Range* self, Node* container, std::uint32_t offset,
     Node** adoptedSlot, const char* function) {
     RequireWritableGuest(result, function);
     static_cast<void>(ReadCoherentRange(self, function));
@@ -1246,24 +1246,24 @@ void APS5_VABI _ZN7WebCore5RangeD1Ev(Range* self) {
     _ZN7WebCore5RangeD2Ev(self);
 }
 
-ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(
-    ExceptionOrVoid* result, Range* self, Node** refNode, std::uint32_t offset) {
+RangeExceptionOrVoid* APS5_VABI _ZN7WebCore5Range8setStartEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(
+    RangeExceptionOrVoid* result, Range* self, Node** refNode, std::uint32_t offset) {
     Node* node = ReadGuest(refNode, __func__);
     if (!node) GuestFault_nid_no_patch(__func__);
     SetStartImpl(result, self, node, offset, refNode, __func__);
     return result;
 }
 
-ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range6setEndEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(
-    ExceptionOrVoid* result, Range* self, Node** refNode, std::uint32_t offset) {
+RangeExceptionOrVoid* APS5_VABI _ZN7WebCore5Range6setEndEON3WTF3RefINS_4NodeENS1_13DumbPtrTraitsIS3_EEEEj(
+    RangeExceptionOrVoid* result, Range* self, Node** refNode, std::uint32_t offset) {
     Node* node = ReadGuest(refNode, __func__);
     if (!node) GuestFault_nid_no_patch(__func__);
     SetEndImpl(result, self, node, offset, refNode, __func__);
     return result;
 }
 
-ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range14setStartBeforeERNS_4NodeE(
-    ExceptionOrVoid* result, Range* self, Node* refNode) {
+RangeExceptionOrVoid* APS5_VABI _ZN7WebCore5Range14setStartBeforeERNS_4NodeE(
+    RangeExceptionOrVoid* result, Range* self, Node* refNode) {
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadCoherentRange(self, __func__));
     RequireWritableGuest(self, __func__);
@@ -1276,8 +1276,8 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range14setStartBeforeERNS_4NodeE(
     return result;
 }
 
-ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range13setStartAfterERNS_4NodeE(
-    ExceptionOrVoid* result, Range* self, Node* refNode) {
+RangeExceptionOrVoid* APS5_VABI _ZN7WebCore5Range13setStartAfterERNS_4NodeE(
+    RangeExceptionOrVoid* result, Range* self, Node* refNode) {
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadCoherentRange(self, __func__));
     RequireWritableGuest(self, __func__);
@@ -1290,8 +1290,8 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range13setStartAfterERNS_4NodeE(
     return result;
 }
 
-ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range12setEndBeforeERNS_4NodeE(
-    ExceptionOrVoid* result, Range* self, Node* refNode) {
+RangeExceptionOrVoid* APS5_VABI _ZN7WebCore5Range12setEndBeforeERNS_4NodeE(
+    RangeExceptionOrVoid* result, Range* self, Node* refNode) {
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadCoherentRange(self, __func__));
     RequireWritableGuest(self, __func__);
@@ -1304,8 +1304,8 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range12setEndBeforeERNS_4NodeE(
     return result;
 }
 
-ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range11setEndAfterERNS_4NodeE(
-    ExceptionOrVoid* result, Range* self, Node* refNode) {
+RangeExceptionOrVoid* APS5_VABI _ZN7WebCore5Range11setEndAfterERNS_4NodeE(
+    RangeExceptionOrVoid* result, Range* self, Node* refNode) {
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadCoherentRange(self, __func__));
     RequireWritableGuest(self, __func__);
@@ -1327,8 +1327,8 @@ void APS5_VABI _ZN7WebCore5Range8collapseEb(Range* self, bool toStart) {
     ApplyBoundaryUpdate(nullptr, self, current, updated, nullptr, nullptr, __func__);
 }
 
-ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range10selectNodeERNS_4NodeE(
-    ExceptionOrVoid* result, Range* self, Node* refNode) {
+RangeExceptionOrVoid* APS5_VABI _ZN7WebCore5Range10selectNodeERNS_4NodeE(
+    RangeExceptionOrVoid* result, Range* self, Node* refNode) {
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadCoherentRange(self, __func__));
     RequireWritableGuest(self, __func__);
@@ -1351,8 +1351,8 @@ ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range10selectNodeERNS_4NodeE(
     return result;
 }
 
-ExceptionOrVoid* APS5_VABI _ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(
-    ExceptionOrVoid* result, Range* self, Node* refNode) {
+RangeExceptionOrVoid* APS5_VABI _ZN7WebCore5Range18selectNodeContentsERNS_4NodeE(
+    RangeExceptionOrVoid* result, Range* self, Node* refNode) {
     RequireWritableGuest(result, __func__);
     static_cast<void>(ReadCoherentRange(self, __func__));
     RequireWritableGuest(self, __func__);

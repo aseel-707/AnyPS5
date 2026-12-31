@@ -1075,6 +1075,17 @@ std::string HostFileName(CURLoption option, const char* name) {
     return ResolvePathError_nid_no_patch(name, host) == 0 ? host.string() : std::string{};
 }
 
+CURLcode SetPartFile(curl_mimepart* part, const char* filename) {
+    char base[1024];
+    if (!basename_r_nid_postfix(filename, base))
+        throw std::length_error("curl_mime_filedata: the base name does not fit basename's buffer, and curl passes the null result to strdup");
+    std::filesystem::path host;
+    const std::string hostName = ResolvePathError_nid_no_patch(filename, host) == 0 ? host.string() : std::string{};
+    const auto result = ::curl_mime_filedata(part, hostName.c_str());
+    const auto named = ::curl_mime_filename(part, base);
+    return named == CURLE_OK ? result : named;
+}
+
 CURLcode SetEasyPointer(CURL* easy, CURLoption option, void* value, EasyContext* context) {
     switch (option) {
     case CURLOPT_OPENSOCKETFUNCTION:
@@ -1522,6 +1533,16 @@ char* CurlGuestGetenv_nid_no_patch(const char* variable) {
 }
 #endif
 
+CURLcode CurlFormFile_nid_no_patch(curl_mimepart* part, const char* filename) {
+    try {
+        return SetPartFile(part, filename);
+    } catch (const std::bad_alloc&) {
+        return CURLE_OUT_OF_MEMORY;
+    } catch (const std::exception&) {
+        return CURLE_READ_ERROR;
+    }
+}
+
 int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_pushheaders* headers, void* opaque) {
     auto* context = static_cast<MultiContext*>(opaque);
     std::shared_ptr<EasyContext> source;
@@ -1877,7 +1898,7 @@ std::int32_t APS5_VABI curl_easy_setopt_nid_postfix(CURL* handle, std::int32_t g
 }
 
 std::int32_t APS5_VABI curl_easy_getinfo_nid_postfix(CURL* handle, std::int32_t guestInfo, ...) {
-    const auto info = static_cast<CURLINFO>(guestInfo);
+    const auto info = guestInfo == CURLINFO_FILETIME ? CURLINFO_FILETIME_T : static_cast<CURLINFO>(guestInfo);
     if (!handle) return CURLE_UNKNOWN_OPTION;
     CURL_ARGS_START(guestInfo);
     void* output = CURL_ARG(void*);
@@ -2209,15 +2230,9 @@ std::int32_t APS5_VABI curl_mime_filedata_nid_postfix(curl_mimepart* part, const
         if (part) ReplacePartContent(part, nullptr, nullptr);
         return result;
     }
-    char base[1024];
-    if (!basename_r_nid_postfix(filename, base))
-        throw std::length_error("curl_mime_filedata: the base name does not fit basename's buffer, and curl passes the null result to strdup");
-    std::filesystem::path host;
-    const std::string hostName = ResolvePathError_nid_no_patch(filename, host) == 0 ? host.string() : std::string{};
-    const auto result = ::curl_mime_filedata(part, hostName.c_str());
+    const auto result = SetPartFile(part, filename);
     ReplacePartContent(part, nullptr, nullptr);
-    const auto named = ::curl_mime_filename(part, base);
-    return named == CURLE_OK ? result : named;
+    return result;
 }
 
 std::int32_t APS5_VABI curl_multi_timeout_nid_postfix(CURLM* multi_handle, int64_t* milliseconds) {

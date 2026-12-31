@@ -1,9 +1,12 @@
 #pragma once
+
+#include "prx/libSceIcu/UTextAccess.hpp"
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/include/RttiClassIds.hpp"
 #include "prx/libSceIcu/include/StringPiece.hpp"
 #include "prx/libSceIcu/include/Normalizer2ImplStatic.hpp"
 #include "prx/libSceIcu/HashtableObject.hpp"
+#include "prx/libSceIcu/VectorObject.hpp"
 #include "prx/libSceIcu/include/StringPieceInline.hpp"
 #include "prx/libSceIcu/include/Char16Ptr.hpp"
 #include "ConstrainedFieldPosition.hpp"
@@ -22,6 +25,7 @@
 #include "Numeric.hpp"
 #include "Set.hpp"
 #include "UnicodeSetObject.hpp"
+#include "UnicodeStringSearch.hpp"
 #include "HashTable.hpp"
 #include "Version.hpp"
 #include "RecoveredInventory.hpp"
@@ -31,6 +35,7 @@
 #include "prx/libSceIcu/include/CollatorAvailability.hpp"
 #include "prx/libSceIcu/include/Currency.hpp"
 #include "prx/libSceIcu/include/DataSwap.hpp"
+#include "prx/libSceIcu/include/ResourceFallback.hpp"
 #include "prx/libSceIcu/include/ResourceTracer.hpp"
 #include "prx/libSceIcu/include/InvariantChars.hpp"
 #include "prx/libSceIcu/ConverterCcsid.hpp"
@@ -79,6 +84,7 @@
 #include "Character.hpp"
 #include "CharNames.hpp"
 #include "Configuration.hpp"
+#include "Trace.hpp"
 #include "DataInfo.hpp"
 #include "DataSwapper.hpp"
 
