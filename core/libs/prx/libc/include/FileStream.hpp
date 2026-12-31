@@ -182,9 +182,6 @@ class FileStream {
     bool randomDevice = false;
     bool directory = false;
     bool archivedDirectory = false;
-#ifdef _WIN32
-    bool directoryDescriptor = false;
-#endif
     std::atomic<int> _orientation{0};
     char16_t lowSurrogate = 0;
     unsigned pushedBack = 0;
@@ -445,12 +442,6 @@ public:
         archivedDirectory = true;
     }
 
-#ifdef _WIN32
-    void MarkDirectoryDescriptor() {
-        directoryDescriptor = true;
-    }
-#endif
-
     bool IsDirectory() const {
         return directory;
     }
@@ -467,9 +458,6 @@ public:
         pushedBack = 0;
         directory = false;
         archivedDirectory = false;
-#ifdef _WIN32
-        directoryDescriptor = false;
-#endif
         seekableCache = -1;
         if (!handle) {
             StoreHandleAtomic_nid_no_patch(nullptr);
@@ -549,8 +537,7 @@ public:
         std::wstring wideMode;
         for (const char character : std::string_view(mode)) wideMode.push_back(static_cast<unsigned char>(character));
         const int replaced = previous ? _fileno(previous) : -1;
-        directory = false;
-        if (std::exchange(directoryDescriptor, false)) ForgetDirectoryStream_nid_no_patch(replaced);
+        if (std::exchange(directory, false)) ForgetDirectoryStream_nid_no_patch(replaced);
         auto* const standard = HostStandardHandle_nid_no_patch(replaced);
         GuestFileLockForget_nid_no_patch(replaced);
         const int error = errno;
@@ -936,7 +923,7 @@ public:
 #ifdef _WIN32
         const int descriptor = ::_fileno(native);
         GuestFileLockForget_nid_no_patch(descriptor);
-        if (std::exchange(directoryDescriptor, false)) ForgetDirectoryStream_nid_no_patch(descriptor);
+        if (std::exchange(directory, false)) ForgetDirectoryStream_nid_no_patch(descriptor);
         const ClosingDescriptor closing(native, descriptor);
 #else
         const ClosingDescriptor closing(native, ::fileno(native));
@@ -950,7 +937,6 @@ public:
         StoreHandleAtomic_nid_no_patch(nullptr);
         _guest.flags = 0;
         _guest.descriptor = -1;
-        directory = false;
         _orientation.store(0, std::memory_order_relaxed);
         lowSurrogate = 0;
         pushedBack = 0;
