@@ -37,19 +37,19 @@ The full build requires Python 3, which builds ICU's data and runs glslang's scr
 
 Every push to `main`, including a merged pull request, automatically runs full Linux and Windows builds and tests, which include the relinker tests, using the pushed commit without contributor checks. The relinker-only build and tests run separately on macOS, for arm64 and x86_64, and the relinker-only build with the address sanitizer runs on Linux, only when the push changes a file the relinker-only build uses.
 
-For pull requests, full Linux and Windows builds and tests run only when a collaborator with write access selects Actions > Build > Run workflow on `main` and enters up to 40 numbers of open pull requests targeting `main`, separated by spaces or commas; they are merged in that order and built together. A collaborator can start the same manual run from the command line, replacing `1234` with the pull request numbers:
+For pull requests, full Linux and Windows builds and tests run only when a collaborator with write access selects Actions > Manual build > Run workflow on `main` and enters up to 40 numbers of open pull requests targeting `main`, separated by spaces or commas; they are merged in that order and built together. A collaborator can start the same manual run from the command line, replacing `1234` with the pull request numbers:
 
 ```
-gh workflow run build.yml --repo boykopovar/AnyPS5 --ref main --field pr=1234
+gh workflow run build-manual.yml --repo boykopovar/AnyPS5 --ref main --field pr=1234
 ```
 
 When a selected pull request changes a file the relinker-only build uses, the manual run also tests the relinker on macOS arm64 and x86_64 and runs the Linux address-sanitizer tests labeled `tls_function_coverage`, regardless of the author's previous contributions. The full Linux and Windows jobs run the relinker tests registered in their builds. The separate relinker-only matrix adds Linux or Windows when the corresponding full build is disabled.
 
-When a pull request targeting `main` is opened, updated or reopened, a change to relinker inputs runs the relinker-only matrix on Linux, Windows and macOS arm64 and the Linux address-sanitizer tests if the author already has a commit or a merged pull request in `main`. Changes to `core/libs/` or other inputs to the Windows build can also trigger the Windows job. On pull requests it links selected host-only test executables, builds and runs selected `core/libs` tests and checks the libraries it built with `tools/check_emutls_imports.py`, regardless of the author's previous contributions. A change under `core/libs/prx/` also runs the module guard tests, such as `prx_thread_local_destructors`. Its full build and test steps run on pushes and manual runs. The same changes run the `linux-clang` job, which builds `libs` with Clang on Linux.
+When a pull request targeting `main` is opened, updated or reopened, a change to relinker inputs runs the relinker-only matrix on Linux, Windows and macOS arm64 and the Linux address-sanitizer tests if the author already has a commit or a merged pull request in `main`. Changes to `core/libs/` or other inputs to the Windows build can also trigger the Windows job. On pull requests it links selected host-only test executables, builds and runs selected `core/libs` tests and checks the libraries it built with `tools/check_emutls_imports.py`, regardless of the author's previous contributions. Its full build and test steps run on pushes and manual runs.
 
-Pull requests and pushes to `main` run no macOS jobs; the register context tests run on Linux only there. Every macOS job (the relinker on arm64 and x86_64, register context, write watch, pipe write and edge watch) runs on `main` every week, on Thursday at 23:00 UTC, and on manual runs, where the file-gated ones run when selected.
+The file-gated register context tests run on macOS Intel in Release only and the write watch tests on macOS arm64 only on pull requests. Both also run under Rosetta on arm64 when selected on manual runs and pushes to `main`. The file-gated pipe write and edge watch tests run on macOS Intel and arm64.
 
-Automatic build and test jobs for pull requests use a file filter. Use `paths` or `paths-ignore` on the `pull_request` trigger, or `needs: eligibility` with an `if` on the relevant eligibility output in `build.yml`. The Conventions check fails a workflow change that adds a job without one. External GitHub Actions in `.github/workflows/` must be pinned to a 40-character lowercase hexadecimal commit SHA with a trailing version comment (`owner/repo@<sha> # vX.Y.Z`); local `./` actions are exempt, and the Conventions check reports unpinned external references as `action-pin`. All build jobs check out the current `main` and merge the head of each selected pull request into it with `git merge --no-ff`, so a pull request that no longer merges cleanly must be rebased first. New commits require another manual run for full builds.
+Automatic build and test jobs for pull requests use a file filter. Use `paths` or `paths-ignore` on the `pull_request` trigger, or `needs: eligibility` with an `if` on the relevant eligibility output in `build.yml`. The Conventions check fails a workflow change that adds a job without one. All build jobs check out the current `main` and merge the head of each selected pull request into it with `git merge --no-ff`, so a pull request that no longer merges cleanly must be rebased first. New commits require another manual run for full builds.
 
 With `--field full=false`, the manual run skips the full builds. The relinker-only matrix then includes Linux and Windows when selected, and other file-gated jobs can still run.
 
@@ -62,12 +62,6 @@ python3 tools/check_conventions.py
 ```
 
 To check the pull request title and description the same way before opening it, add `--title "<title>" --body <file>`, where the file holds the description written from the template. HTML comments in it, such as the hints of the template, are ignored.
-
-To run commit-message and convention checks automatically on `git commit` and `git push`, enable the versioned Git hooks once per clone:
-
-```
-git config core.hooksPath .githooks
-```
 
 ### Regression tests to run for a change
 
@@ -93,7 +87,7 @@ A change to a library below also replays the results measured on a PS5 for it. [
 | libc | `libc` |
 | libkernel | `kernel kernelx posix` |
 | libSceRtc | `rtc` |
-| libSceAgc packet builders | `agc agcargs agcbuild` |
+| libSceAgc packet builders | `agc agcargs agcbuild agccmd` |
 | libSceNet, libSceHttp, libSceSystemService | `nethttp` |
 | libSceUserService | `userservice` |
 
@@ -102,7 +96,7 @@ cmake --build build --target library_oracle_replay libs
 python3 tools/library-oracle/library_oracle.py kernel kernelx posix
 ```
 
-It fails on a result that differs from the console and is not in [known.tsv](tools/library-oracle/known.tsv). Fix a new difference instead of listing it, unless the entry explains why it is intended or cannot be compared. A listed case also passes when its wrong result changes, so check those by hand if you touch their function. Only some functions are measured, so a pass says nothing about the others. The `library_oracle` test in CTest checks only the script and does not replace this.
+It fails on a result that differs from the console and is not in [known.tsv](tools/library-oracle/known.tsv). Fix a new difference instead of listing it, unless the entry explains why it is intended or cannot be compared. For a listed `diff`, the reported fields and values must match the last column in order. A `*` is a wildcard within a value. Check listed cases by hand if you touch their function. Only some functions are measured, so a pass says nothing about the others. The `library_oracle` test in CTest checks only the script and does not replace this.
 
 ## Branches and pull requests
 

@@ -1,7 +1,6 @@
 #include "prx/libSceVideodec2/include/Api.hpp"
 #include "prx/libSceVideodec2/include/PictureMetadata.hpp"
 #include "prx/libSceVideodec/include/Api.hpp"
-#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstddef>
@@ -48,16 +47,10 @@ struct RestoreErrno {
     ~RestoreErrno() { errno = value; }
 };
 
-struct MappedMemory {
-    std::uint64_t size = 0;
-    std::array<std::uint8_t, 0x48> data{};
-};
-
 struct Decoder {
     std::mutex mutex;
     std::uint64_t handle = 0;
     std::vector<std::uint8_t> picture;
-    std::vector<MappedMemory> mappedMemories;
 };
 
 std::mutex decodersMutex;
@@ -138,10 +131,10 @@ void FillPictureInfo(const Geometry& geometry, const SceVideodec2::OutputInfo& o
     picture->framePitch = geometry.pitch;
     picture->frameHeight = geometry.height;
     picture->isErrorPic = output.isErrorFrame ? 1 : 0;
-    picture->codec.avc.frameCropLeftOffset = geometry.crop.left / 2;
-    picture->codec.avc.frameCropRightOffset = geometry.crop.right / 2;
-    picture->codec.avc.frameCropTopOffset = geometry.crop.top / 2;
-    picture->codec.avc.frameCropBottomOffset = geometry.crop.bottom / 2;
+    picture->codec.avc.frameCropLeftOffset = parsedAvc ? parsedAvc->frameCropLeftOffset : geometry.crop.left / 2;
+    picture->codec.avc.frameCropRightOffset = parsedAvc ? parsedAvc->frameCropRightOffset : geometry.crop.right / 2;
+    picture->codec.avc.frameCropTopOffset = parsedAvc ? parsedAvc->frameCropTopOffset : geometry.crop.top / 2;
+    picture->codec.avc.frameCropBottomOffset = parsedAvc ? parsedAvc->frameCropBottomOffset : geometry.crop.bottom / 2;
     if (parsedAvc == nullptr) return;
     if (parsedAvc->timingInfoPresentFlag) {
         picture->codec.avc.numUnitsInTick = parsedAvc->numUnitsInTick;
@@ -336,7 +329,6 @@ int APS5_VABI sceVideodecDeleteDecoder(Ctrl* ctrl) {
     if (decoder->handle == 0) return VideodecErrorHandle;
     const auto handle = decoder->handle;
     decoder->handle = 0;
-    decoder->mappedMemories.clear();
     try {
         sceVideodec2DeleteDecoder_nid_postfix(handle);
 
@@ -404,7 +396,6 @@ int APS5_VABI sceVideodecReset(Ctrl* ctrl) {
     return 0;
 }
 int APS5_VABI sceVideodecMapMemory(Ctrl* ctrl, const void* memory) {
-    const RestoreErrno restore;
     if (ctrl == nullptr || memory == nullptr) return VideodecErrorArgumentPointer;
     std::uint64_t ctrlSize = 0;
     if (!GuestCopyIn_nid_no_patch(&ctrlSize, ctrl, sizeof(ctrlSize))) GuestFault_nid_no_patch(__func__);
@@ -412,9 +403,9 @@ int APS5_VABI sceVideodecMapMemory(Ctrl* ctrl, const void* memory) {
     std::uint64_t memorySize = 0;
     if (!GuestCopyIn_nid_no_patch(&memorySize, memory, sizeof(memorySize))) GuestFault_nid_no_patch(__func__);
     if (memorySize != 0x20 && memorySize != 0x28 && memorySize != 0x48) return VideodecErrorStructSize;
-    Ctrl localCtrl{};
-    if (!GuestCopyIn_nid_no_patch(&localCtrl, ctrl, sizeof(localCtrl))) GuestFault_nid_no_patch(__func__);
-    if (localCtrl.handle == nullptr) return VideodecErrorHandle;
+    void* handle = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&handle, &ctrl->handle, sizeof(handle))) GuestFault_nid_no_patch(__func__);
+    if (handle == nullptr) return VideodecErrorHandle;
     if (memorySize != 0x20) {
         unsigned char fields[0x1c]{};
         if (!GuestCopyIn_nid_no_patch(fields, static_cast<const unsigned char*>(memory) + 0x8, sizeof(fields))) GuestFault_nid_no_patch(__func__);
@@ -422,13 +413,7 @@ int APS5_VABI sceVideodecMapMemory(Ctrl* ctrl, const void* memory) {
         std::memcpy(&flags, fields + 0x18, sizeof(flags));
         if (flags != 0) return VideodecErrorApiFail;
     }
-    std::array<std::uint8_t, 0x48> localMemory{};
-    if (!GuestCopyIn_nid_no_patch(localMemory.data(), memory, static_cast<std::size_t>(memorySize))) GuestFault_nid_no_patch(__func__);
-    auto decoder = FindDecoder(localCtrl.handle);
-    if (!decoder) return VideodecErrorHandle;
-    std::lock_guard decoderLock(decoder->mutex);
-    if (decoder->handle == 0) return VideodecErrorHandle;
-    decoder->mappedMemories.push_back(MappedMemory{memorySize, localMemory});
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 

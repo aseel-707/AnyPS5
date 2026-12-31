@@ -25,7 +25,6 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -46,7 +45,7 @@ unsigned* Metadata(StringPair* table) {
 }
 
 StringImpl* RetainImpl(StringImpl* impl) {
-    if (impl) std::atomic_ref<unsigned>(impl->refCount).fetch_add(2U, std::memory_order_relaxed);
+    if (impl) impl->refCount += 2U;
     return impl;
 }
 

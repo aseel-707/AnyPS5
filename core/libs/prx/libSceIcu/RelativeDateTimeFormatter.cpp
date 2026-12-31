@@ -11,6 +11,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
@@ -66,9 +67,8 @@ bool CopyOut(void* destination, const void* source, std::size_t bytes) {
 }
 
 std::int32_t ReadStatus(const std::int32_t* status, const char* caller) {
-    if (!status) GuestFault_nid_no_patch(caller);
     std::int32_t value = 0;
-    if (!CopyIn(&value, status, sizeof(value))) GuestFault_nid_no_patch(caller);
+    if (!status || !CopyIn(&value, status, sizeof(value))) GuestFault_nid_no_patch(caller);
     return value;
 }
 
@@ -175,7 +175,7 @@ extern "C" {
 void APS5_VABI ureldatefmt_close_nid_postfix(URelativeDateTimeFormatter* reldatefmt) {
     if (!reldatefmt) return;
     auto slot = UnregisterFormatter(reldatefmt);
-    if (!slot) GuestFault_nid_no_patch(__func__);
+    if (!slot) throw std::invalid_argument("ureldatefmt_close: invalid formatter");
     std::lock_guard slotLock(slot->mutex);
 }
 
@@ -190,7 +190,7 @@ std::int32_t APS5_VABI ureldatefmt_format_nid_postfix(const URelativeDateTimeFor
     }
     if (!formatter) GuestFault_nid_no_patch(__func__);
     const auto slot = AcquireFormatter(formatter);
-    if (!slot) GuestFault_nid_no_patch(__func__);
+    if (!slot) throw std::invalid_argument("ureldatefmt_format: invalid formatter");
 
     std::int32_t outgoing = incoming;
     std::int32_t len = 0;
@@ -217,7 +217,7 @@ std::int32_t APS5_VABI ureldatefmt_formatNumeric_nid_postfix(const URelativeDate
     }
     if (!formatter) GuestFault_nid_no_patch(__func__);
     const auto slot = AcquireFormatter(formatter);
-    if (!slot) GuestFault_nid_no_patch(__func__);
+    if (!slot) throw std::invalid_argument("ureldatefmt_formatNumeric: invalid formatter");
 
     std::int32_t outgoing = incoming;
     std::int32_t len = 0;

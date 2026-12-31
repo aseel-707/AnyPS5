@@ -347,7 +347,6 @@
  */
 
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
-#include "prx/libSceLibreSsl3/include/Asn1Der.hpp"
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyMethod.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyState.hpp"
@@ -425,33 +424,76 @@ constexpr std::uint32_t EcNoPublicKeyFlag = 2;
 constexpr std::array<unsigned char, 9> RsaOid{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01};
 constexpr std::array<unsigned char, 7> EcPublicKeyOid{0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01};
 
-using LibreSsl3::Tlv;
-
-constexpr LibreSsl3::TlvPolicy KeyDerTlvPolicy{
-    .reportErrors = true,
-    .strictDerLength = false,
-    .rejectReservedLengthCount = false,
-    .capLengthAtInt64Max = true,
-    .checkSequenceNotConstructed = true,
-    .maxLengthBytes = sizeof(std::size_t),
-    .headerErrorReason = Asn1RBadObjectHeader,
-    .highTag = LibreSsl3::HighTagPolicy::Ignore,
+struct Tlv {
+    unsigned char tag;
+    std::span<const unsigned char> content;
 };
 
 void PutError(int library, int reason) {
     LibreSslPutError_nid_no_patch(library, AnyFunction, reason);
 }
 
+bool ReadTlv(std::span<const unsigned char>& input, Tlv& value) {
+    if (input.size() < 2) {
+        PutError(ErrLibAsn1, Asn1RBadObjectHeader);
+        return false;
+    }
+    value.tag = input[0];
+    std::size_t offset = 2;
+    std::size_t length = input[1];
+    if (length & 0x80) {
+        std::size_t count = length & 0x7f;
+        if (count == 0 || input.size() - offset < count) {
+            PutError(ErrLibAsn1, Asn1RBadObjectHeader);
+            return false;
+        }
+        while (count != 0 && input[offset] == 0) {
+            ++offset;
+            --count;
+        }
+        if (count > sizeof(std::size_t)) {
+            PutError(ErrLibAsn1, Asn1RBadObjectHeader);
+            return false;
+        }
+        length = 0;
+        for (; count != 0; --count) length = (length << 8) | input[offset++];
+        if (length > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
+            PutError(ErrLibAsn1, Asn1RBadObjectHeader);
+            return false;
+        }
+    }
+    if (length > input.size() - offset) {
+        PutError(ErrLibAsn1, Asn1RTooLong);
+        return false;
+    }
+    value.content = input.subspan(offset, length);
+    input = input.subspan(offset + length);
+    return true;
+}
+
+bool Next(std::span<const unsigned char>& input, unsigned char tag, Tlv& value) {
+    if (!ReadTlv(input, value)) return false;
+    if (value.tag != tag) {
+        if (tag == 0x30 && (value.tag & 0x1f) == 0x10 && (value.tag & 0x20) == 0) {
+            PutError(ErrLibAsn1, Asn1RSequenceNotConstructed);
+        } else {
+            PutError(ErrLibAsn1, Asn1RWrongTag);
+        }
+        return false;
+    }
+    return true;
+}
+
 bool ReadOuterSequence(std::span<const unsigned char>& input, std::span<const unsigned char>& content) {
     Tlv value{};
-    if (!LibreSsl3::Next(input, 0x30, value, KeyDerTlvPolicy)) return false;
+    if (!Next(input, 0x30, value)) return false;
     content = value.content;
     return true;
 }
 
 bool ReadExactSequence(std::span<const unsigned char> input, std::span<const unsigned char>& content) {
     Tlv value{};
-    if (!LibreSsl3::Next(input, 0x30, value, KeyDerTlvPolicy)) return false;
+    if (!Next(input, 0x30, value)) return false;
     if (!input.empty()) {
         PutError(ErrLibAsn1, Asn1RSequenceLengthMismatch);
         return false;
@@ -467,7 +509,7 @@ enum class IntegerKind {
 };
 
 bool PrimitiveTlv(std::span<const unsigned char>& input, unsigned char tag, Tlv& value) {
-    if (!LibreSsl3::Next(input, tag, value, KeyDerTlvPolicy)) {
+    if (!Next(input, tag, value)) {
         PutError(ErrLibAsn1, ErrRNestedAsn1Error);
         return false;
     }
@@ -536,16 +578,31 @@ bool SequenceInteger(std::span<const unsigned char>& body, std::span<const unsig
 bool ValidateTlvSequence(std::span<const unsigned char> bytes) {
     while (!bytes.empty()) {
         Tlv item{};
-        if (!LibreSsl3::ReadTlv(bytes, item, KeyDerTlvPolicy)) return false;
+        if (!ReadTlv(bytes, item)) return false;
     }
     return true;
+}
+
+void AppendLength(std::vector<unsigned char>& output, std::size_t length) {
+    if (length < 128) {
+        output.push_back(static_cast<unsigned char>(length));
+        return;
+    }
+    std::array<unsigned char, sizeof(std::size_t)> bytes{};
+    std::size_t count = 0;
+    while (length) {
+        bytes[bytes.size() - ++count] = static_cast<unsigned char>(length);
+        length >>= 8;
+    }
+    output.push_back(static_cast<unsigned char>(0x80 | count));
+    output.insert(output.end(), bytes.end() - static_cast<std::ptrdiff_t>(count), bytes.end());
 }
 
 std::vector<unsigned char> Wrap(unsigned char tag, std::span<const unsigned char> content) {
     std::vector<unsigned char> output;
     output.reserve(content.size() + 1 + sizeof(std::size_t) + 1);
     output.push_back(tag);
-    LibreSsl3::AppendLength(output, content.size());
+    AppendLength(output, content.size());
     output.insert(output.end(), content.begin(), content.end());
     return output;
 }
@@ -573,7 +630,7 @@ bool IsOid(std::span<const unsigned char> value, std::span<const unsigned char> 
 LibreSsl3Bignum* DecodeBn(std::span<const unsigned char> value) {
     if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return nullptr;
     return reinterpret_cast<LibreSsl3Bignum*>(
-        BN_bin2bn_nid_postfix(value.data(), static_cast<int>(value.size()), nullptr));
+        LibreSslBinToBignum_nid_no_patch(value.data(), static_cast<int>(value.size()), nullptr));
 }
 
 bool EncodeBn(const LibreSsl3Bignum* value, std::vector<unsigned char>& bytes) {
@@ -713,9 +770,25 @@ std::span<const unsigned char> CurveOid(int nid) {
 
 constexpr int Asn1RInvalidObjectEncoding = 216;
 
+bool ValidObjectEncoding(std::span<const unsigned char> content) {
+    if (content.empty()) return false;
+    std::size_t position = 0;
+    while (position < content.size()) {
+        std::uint64_t arc = 0;
+        unsigned char value = 0;
+        do {
+            if (position == content.size()) return false;
+            value = content[position++];
+            if (arc == 0 && value == 0x80) return false;
+            arc = (arc << 7) | (value & 0x7f);
+        } while (value & 0x80);
+    }
+    return true;
+}
+
 bool ParseAlgorithm(std::span<const unsigned char> body, int& type, int& curve) {
     Tlv oid{};
-    if (!LibreSsl3::Next(body, 0x06, oid, KeyDerTlvPolicy)) {
+    if (!Next(body, 0x06, oid)) {
         PutError(ErrLibAsn1, ErrRNestedAsn1Error);
         return false;
     }
@@ -724,12 +797,12 @@ bool ParseAlgorithm(std::span<const unsigned char> body, int& type, int& curve) 
         curve = 0;
         if (!body.empty()) {
             Tlv parameter{};
-            if (!LibreSsl3::ReadTlv(body, parameter, KeyDerTlvPolicy)) {
+            if (!ReadTlv(body, parameter)) {
                 PutError(ErrLibAsn1, ErrRNestedAsn1Error);
                 return false;
             }
             if (parameter.tag == 0x06) {
-                if (!LibreSsl3::IsObjectEncoding(parameter.content, true)) {
+                if (!ValidObjectEncoding(parameter.content)) {
                     PutError(ErrLibAsn1, Asn1RInvalidObjectEncoding);
                     PutError(ErrLibAsn1, ErrRNestedAsn1Error);
                     return false;
@@ -757,7 +830,7 @@ bool ParseAlgorithm(std::span<const unsigned char> body, int& type, int& curve) 
         curve = 0;
         if (!body.empty()) {
             Tlv curveOid{};
-            if (!LibreSsl3::Next(body, 0x06, curveOid, KeyDerTlvPolicy)) {
+            if (!Next(body, 0x06, curveOid)) {
                 PutError(ErrLibEc, EcRDecodeError);
                 return false;
             }
@@ -788,11 +861,11 @@ LibreSsl3EvpPkey* DecodeSpki(std::span<const unsigned char>& input) {
     Tlv algorithm{};
     Tlv bits{};
     if (!ReadOuterSequence(remaining, body)) return nullptr;
-    if (!LibreSsl3::Next(body, 0x30, algorithm, KeyDerTlvPolicy)) {
+    if (!Next(body, 0x30, algorithm)) {
         PutError(ErrLibAsn1, ErrRNestedAsn1Error);
         return nullptr;
     }
-    if (!LibreSsl3::Next(body, 0x03, bits, KeyDerTlvPolicy) || !body.empty()) {
+    if (!Next(body, 0x03, bits) || !body.empty()) {
         if (!body.empty()) PutError(ErrLibAsn1, Asn1RSequenceLengthMismatch);
         PutError(ErrLibAsn1, ErrRNestedAsn1Error);
         return nullptr;
@@ -864,12 +937,12 @@ EcKey* DecodeEcPrivateKey(std::span<const unsigned char>& input, int expectedCur
     if (!body.empty() && body[0] == 0xa0) {
         Tlv paramsTlv{};
         Tlv curveOid{};
-        if (!LibreSsl3::Next(body, 0xa0, paramsTlv, KeyDerTlvPolicy)) {
+        if (!Next(body, 0xa0, paramsTlv)) {
             PutError(ErrLibAsn1, ErrRNestedAsn1Error);
             return nullptr;
         }
         std::span<const unsigned char> paramsContent = paramsTlv.content;
-        if (!LibreSsl3::Next(paramsContent, 0x06, curveOid, KeyDerTlvPolicy) || !paramsContent.empty()) {
+        if (!Next(paramsContent, 0x06, curveOid) || !paramsContent.empty()) {
             PutError(ErrLibEc, EcRDecodeError);
             return nullptr;
         }
@@ -885,12 +958,12 @@ EcKey* DecodeEcPrivateKey(std::span<const unsigned char>& input, int expectedCur
     if (!body.empty() && body[0] == 0xa1) {
         Tlv pubTlv{};
         Tlv bitsTlv{};
-        if (!LibreSsl3::Next(body, 0xa1, pubTlv, KeyDerTlvPolicy)) {
+        if (!Next(body, 0xa1, pubTlv)) {
             PutError(ErrLibAsn1, ErrRNestedAsn1Error);
             return nullptr;
         }
         std::span<const unsigned char> pubContent = pubTlv.content;
-        if (!LibreSsl3::Next(pubContent, 0x03, bitsTlv, KeyDerTlvPolicy) || !pubContent.empty()
+        if (!Next(pubContent, 0x03, bitsTlv) || !pubContent.empty()
             || bitsTlv.content.empty() || bitsTlv.content[0] != 0) {
             PutError(ErrLibEc, EcRDecodeError);
             return nullptr;
@@ -936,7 +1009,7 @@ EcKey* DecodeEcPrivateKey(std::span<const unsigned char>& input, int expectedCur
             PutError(ErrLibEc, EcRDecodeError);
             return nullptr;
         }
-        Bignum* privBn = BN_bin2bn_nid_postfix(
+        Bignum* privBn = LibreSslBinToBignum_nid_no_patch(
             privOctet.content.data(), static_cast<int>(privOctet.content.size()), nullptr);
         if (!privBn) {
             EC_KEY_free_nid_postfix(ec);
@@ -1315,7 +1388,7 @@ LibreSsl3X509Algor* DecodePkcs8Algor(std::span<const unsigned char> body) {
     int paramNid = 0;
     if (!body.empty()) {
         Tlv param{};
-        if (!LibreSsl3::ReadTlv(body, param, KeyDerTlvPolicy)) {
+        if (!ReadTlv(body, param)) {
             PutError(ErrLibAsn1, ErrRNestedAsn1Error);
             return nullptr;
         }
@@ -1359,7 +1432,7 @@ LibreSsl3Pkcs8PrivKeyInfo* DecodePkcs8(std::span<const unsigned char>& input) {
     std::span<const unsigned char> attrsContent{};
     if (!body.empty() && body[0] == 0xa0) {
         Tlv attributes{};
-        if (!LibreSsl3::Next(body, 0xa0, attributes, KeyDerTlvPolicy) || !ValidateTlvSequence(attributes.content)) {
+        if (!Next(body, 0xa0, attributes) || !ValidateTlvSequence(attributes.content)) {
             FreeAlgor(algor);
             PutError(ErrLibAsn1, ErrRNestedAsn1Error);
             return nullptr;
@@ -1677,15 +1750,43 @@ LibreSsl3Certificate* APS5_VABI d2i_X509_bio_nid_postfix(LibreSsl::Bio* bio, Lib
     std::vector<unsigned char> bytes;
     if (!ReadSingleDerObjectFromBio(bio, bytes)) return nullptr;
     if (output) {
-        if (auto* const previous = *output) {
-            std::atomic_ref<std::int32_t> references(reinterpret_cast<LibreSsl3X509*>(previous)->references);
-            if (references.fetch_sub(1, std::memory_order_acq_rel) == 1) FreeCertificate_nid_no_patch(previous);
-            *output = nullptr;
+        LibreSsl3Certificate* previous = nullptr;
+        if (!CopyGuestIn(&previous, output, sizeof(previous)))
+            throw std::invalid_argument("d2i_X509_bio: unreadable output pointer");
+        std::int32_t* references = nullptr;
+        if (previous) {
+            references = &reinterpret_cast<LibreSsl3X509*>(previous)->references;
+            const auto slot = reinterpret_cast<std::uintptr_t>(output);
+            const auto count = reinterpret_cast<std::uintptr_t>(references);
+            if (slot <= count ? count - slot < sizeof(LibreSsl3Certificate*) : slot - count < sizeof(std::int32_t))
+                throw std::invalid_argument("d2i_X509_bio: output slot aliases the previous certificate");
+            if (!GuestReadable_nid_no_patch(references, sizeof(std::int32_t)) ||
+                !GuestWritable_nid_no_patch(references, sizeof(std::int32_t)))
+                throw std::invalid_argument("d2i_X509_bio: unreadable output pointer");
+        }
+        if (!GuestWritable_nid_no_patch(output, sizeof(LibreSsl3Certificate*)))
+            throw std::invalid_argument("d2i_X509_bio: unwritable output pointer");
+        if (previous) {
+            LibreSsl3Certificate* cleared = nullptr;
+            if (!CopyGuestOut(output, &cleared, sizeof(cleared)))
+                throw std::invalid_argument("d2i_X509_bio: unwritable output pointer");
+            std::atomic_ref<std::int32_t> count(*references);
+            if (count.fetch_sub(1, std::memory_order_acq_rel) == 1) FreeCertificate_nid_no_patch(previous);
         }
     }
     std::span<const unsigned char> input(bytes);
     LibreSsl3Certificate* certificate = DecodeCertificate_nid_no_patch(input);
-    if (certificate && output) *output = certificate;
+    if (certificate && output) {
+        struct CertificateGuard {
+            LibreSsl3Certificate* value;
+            ~CertificateGuard() {
+                if (value) FreeCertificate_nid_no_patch(value);
+            }
+        } guard{certificate};
+        if (!CopyGuestOut(output, &certificate, sizeof(certificate)))
+            throw std::invalid_argument("d2i_X509_bio: unwritable output pointer");
+        guard.value = nullptr;
+    }
     return certificate;
 }
 
@@ -1700,7 +1801,7 @@ LibreSsl3EvpPkey* APS5_VABI d2i_PrivateKey_bio_nid_postfix(LibreSsl::Bio* bio, L
         std::span<const unsigned char> counter = seqBody;
         while (!counter.empty()) {
             Tlv item{};
-            if (!LibreSsl3::ReadTlv(counter, item, KeyDerTlvPolicy)) {
+            if (!ReadTlv(counter, item)) {
                 elementCount = 0;
                 break;
             }

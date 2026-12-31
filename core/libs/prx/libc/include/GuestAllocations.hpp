@@ -145,6 +145,7 @@ void GuestAllocationsAddGpu_nid_no_patch(void* mutation, void* pointer, std::siz
 void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* pointer, std::size_t bytes);
 std::chrono::steady_clock::time_point GuestAllocationsPinDeadline_nid_postfix();
 bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<std::uintptr_t, std::size_t>* spans, std::size_t count, std::chrono::steady_clock::time_point deadline);
+void GuestAllocationsCarryPin_nid_no_patch(const std::shared_ptr<const Range>& part);
 void GuestAllocationsRequireAvailable_nid_postfix(void* mutation, const void* pointer, std::size_t bytes);
 bool GuestAllocationsCovers_nid_postfix(void* mutation, const void* pointer, std::size_t bytes);
 void GuestAllocationsTrimToRegistered_nid_postfix(void* mutation, std::size_t page, const void** pointer, std::size_t* bytes);
@@ -155,23 +156,10 @@ Range GuestAllocationsFind_nid_postfix(void* mutation, const void* pointer);
 std::shared_ptr<const Range> GuestAllocationsMutationLookup_nid_no_patch(void* mutation, std::uintptr_t address);
 std::size_t GuestAllocationsUsableSize_nid_no_patch(const void* pointer);
 void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer);
-void GuestAllocationsRollbackRemove_nid_no_patch(void* mutation, const void* pointer) noexcept;
-bool GuestAllocationsTryRemove_nid_no_patch(void* mutation, const void* pointer);
-void GuestAllocationsResize_nid_no_patch(void* mutation, void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu);
 void GuestAllocationsProtect_nid_postfix(void* mutation, const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, const std::function<void()>& apply);
+bool GuestAllocationsKeepsRights_nid_no_patch(void* mutation, const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable);
 void GuestAllocationsProtectGpu_nid_no_patch(void* mutation, const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable, const std::function<void()>& apply);
 void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std::size_t bytes, const std::function<void(const void*, std::size_t, const void*, bool)>& apply);
-bool GuestAllocationsUnmapIfSerial_nid_no_patch(void* mutation, const void* pointer, std::size_t bytes, std::uint64_t mappingSerial, const std::function<void(const void*, std::size_t, const void*, bool)>& apply);
-void* GuestAllocationsPrepareUnmapIfSerial_nid_no_patch(void* mutation, const void* pointer, std::size_t bytes, std::uint64_t mappingSerial);
-std::size_t GuestAllocationsSerialUnmapCount_nid_no_patch(const void* prepared) noexcept;
-void GuestAllocationsSerialUnmapPiece_nid_no_patch(const void* prepared, std::size_t index, void** address, std::size_t* bytes, void** allocation, bool* last) noexcept;
-void GuestAllocationsCommitSerialUnmapPiece_nid_no_patch(void* mutation, void* prepared, std::size_t index) noexcept;
-void GuestAllocationsNotifySerialUnmap_nid_no_patch(void* prepared);
-void GuestAllocationsDestroySerialUnmap_nid_no_patch(void* prepared) noexcept;
-void* GuestAllocationsPrepareReplace_nid_no_patch(void* mutation, void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable);
-void GuestAllocationsCommitReplace_nid_no_patch(void* mutation, void* prepared, bool insertNew, void (*onUnmapPiece)(std::uintptr_t, std::size_t) noexcept) noexcept;
-void GuestAllocationsNotifyReplaceUnmap_nid_no_patch(void* prepared);
-void GuestAllocationsDestroyReplace_nid_no_patch(void* prepared) noexcept;
 Lease GuestAllocationsAcquire_nid_postfix();
 Lease GuestAllocationsAcquireMapped_nid_no_patch(const Mapped& mapped);
 Lease GuestAllocationsAcquireAll_nid_postfix();
@@ -179,6 +167,7 @@ Lease GuestAllocationsAcquireRegistered_nid_postfix();
 std::uint64_t GuestAllocationsRegisteredReadableEnd_nid_postfix(std::uint64_t address, std::uint64_t bytes, std::vector<Range>* pieces);
 std::shared_ptr<const Range> GuestAllocationsLookup_nid_postfix(std::uintptr_t address, bool next);
 std::shared_ptr<const Range> GuestAllocationsPinReadable_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+std::shared_ptr<const Range> GuestAllocationsReadablePart_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestAllocationsRetiring_nid_no_patch();
 std::uint64_t GuestAllocationsRetiringLapsesForTest_nid_no_patch();
 void GuestAllocationsLookupEach_nid_postfix(const std::uintptr_t* addresses, std::size_t count, std::shared_ptr<const Range>* ranges);
@@ -197,7 +186,6 @@ bool GuestAllocationsChangesSince_nid_no_patch(std::uint64_t since, std::vector<
 // nothing to wait for counts against the same bound as a plain spin). Without one the mutation spins
 // until the lease is dropped by another thread.
 void GuestAllocationsSetPinWaiter_nid_postfix(bool (*callback)(std::uintptr_t address, std::size_t bytes));
-void GuestAllocationsSetLeaseCacheDropper_nid_no_patch(void (*callback)(std::uintptr_t address, std::size_t bytes)) noexcept;
 void GuestAllocationsSetGpuMapObserver_nid_postfix(void (*callback)(const Mapped& ranges, std::uint64_t generation));
 void GuestAllocationsSetUnmapObserver_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes));
 bool GuestAllocationsUnmapObservedForTest_nid_postfix();
@@ -206,73 +194,6 @@ void GuestAllocationsNoteGpuMapping_nid_postfix(void* mutation, const void* poin
 
 class Mutation {
 public:
-    class PreparedReplace {
-    public:
-        PreparedReplace() = default;
-        PreparedReplace(void* mutationHandle, void* state) noexcept : mutationHandle(mutationHandle), state(state) {}
-        ~PreparedReplace() noexcept {
-            if (state != nullptr) GuestAllocationsDestroyReplace_nid_no_patch(state);
-        }
-        PreparedReplace(const PreparedReplace&) = delete;
-        PreparedReplace& operator=(const PreparedReplace&) = delete;
-        PreparedReplace(PreparedReplace&& other) noexcept
-            : mutationHandle(std::exchange(other.mutationHandle, nullptr)), state(std::exchange(other.state, nullptr)) {}
-        PreparedReplace& operator=(PreparedReplace&& other) noexcept {
-            if (this != &other) {
-                if (state != nullptr) GuestAllocationsDestroyReplace_nid_no_patch(state);
-                mutationHandle = std::exchange(other.mutationHandle, nullptr);
-                state = std::exchange(other.state, nullptr);
-            }
-            return *this;
-        }
-        void Commit(void (*onUnmapPiece)(std::uintptr_t, std::size_t) noexcept = nullptr) noexcept {
-            GuestAllocationsCommitReplace_nid_no_patch(mutationHandle, state, true, onUnmapPiece);
-        }
-        void CommitUnmapOnly(void (*onUnmapPiece)(std::uintptr_t, std::size_t) noexcept = nullptr) noexcept {
-            GuestAllocationsCommitReplace_nid_no_patch(mutationHandle, state, false, onUnmapPiece);
-        }
-        void NotifyUnmap() { GuestAllocationsNotifyReplaceUnmap_nid_no_patch(state); }
-
-    private:
-        void* mutationHandle = nullptr;
-        void* state = nullptr;
-    };
-
-    class PreparedSerialUnmap {
-    public:
-        PreparedSerialUnmap() = default;
-        PreparedSerialUnmap(void* mutationHandle, void* state) noexcept : mutationHandle(mutationHandle), state(state) {}
-        ~PreparedSerialUnmap() noexcept {
-            if (state != nullptr) GuestAllocationsDestroySerialUnmap_nid_no_patch(state);
-        }
-        PreparedSerialUnmap(const PreparedSerialUnmap&) = delete;
-        PreparedSerialUnmap& operator=(const PreparedSerialUnmap&) = delete;
-        PreparedSerialUnmap(PreparedSerialUnmap&& other) noexcept
-            : mutationHandle(std::exchange(other.mutationHandle, nullptr)), state(std::exchange(other.state, nullptr)) {}
-        PreparedSerialUnmap& operator=(PreparedSerialUnmap&& other) noexcept {
-            if (this != &other) {
-                if (state != nullptr) GuestAllocationsDestroySerialUnmap_nid_no_patch(state);
-                mutationHandle = std::exchange(other.mutationHandle, nullptr);
-                state = std::exchange(other.state, nullptr);
-            }
-            return *this;
-        }
-        std::size_t Count() const noexcept { return state != nullptr ? GuestAllocationsSerialUnmapCount_nid_no_patch(state) : 0; }
-        void Piece(std::size_t index, void** address, std::size_t* bytes, void** allocation, bool* last) const noexcept {
-            GuestAllocationsSerialUnmapPiece_nid_no_patch(state, index, address, bytes, allocation, last);
-        }
-        void CommitPiece(std::size_t index) noexcept {
-            GuestAllocationsCommitSerialUnmapPiece_nid_no_patch(mutationHandle, state, index);
-        }
-        void NotifyUnmap() {
-            if (state != nullptr) GuestAllocationsNotifySerialUnmap_nid_no_patch(state);
-        }
-
-    private:
-        void* mutationHandle = nullptr;
-        void* state = nullptr;
-    };
-
     Mutation() : handle(GuestAllocationsBegin_nid_postfix()) {}
     ~Mutation() { GuestAllocationsEnd_nid_postfix(handle); }
     Mutation(const Mutation&) = delete;
@@ -282,12 +203,6 @@ public:
     void UnregisterImage(const void* image) { GuestAllocationsUnregisterImage_nid_postfix(handle, image); }
     void Add(void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu) { GuestAllocationsAdd_nid_postfix(handle, pointer, bytes, readable, writable, gpu); }
     void Add(void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable) { GuestAllocationsAddGpu_nid_no_patch(handle, pointer, bytes, readable, writable, gpu, gpuWritable); }
-    PreparedReplace PrepareReplace(void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable) {
-        return PreparedReplace(handle, GuestAllocationsPrepareReplace_nid_no_patch(handle, pointer, bytes, readable, writable, gpu, gpuWritable));
-    }
-    PreparedSerialUnmap PrepareUnmapIfSerial(const void* pointer, std::size_t bytes, std::uint64_t mappingSerial) {
-        return PreparedSerialUnmap(handle, GuestAllocationsPrepareUnmapIfSerial_nid_no_patch(handle, pointer, bytes, mappingSerial));
-    }
     void RequireUnpinned(const void* pointer, std::size_t bytes) const { GuestAllocationsRequireUnpinned_nid_postfix(handle, pointer, bytes); }
     [[nodiscard]] bool WaitedForPins(const Spans& spans, std::chrono::steady_clock::time_point deadline) const { return GuestAllocationsWaitedForPins_nid_postfix(handle, spans.data(), spans.size(), deadline); }
     void RequireAvailable(const void* pointer, std::size_t bytes) const { GuestAllocationsRequireAvailable_nid_postfix(handle, pointer, bytes); }
@@ -298,11 +213,8 @@ public:
     Range Find(const void* pointer) const { return GuestAllocationsFind_nid_postfix(handle, pointer); }
     std::shared_ptr<const Range> Lookup(std::uintptr_t address) const { return GuestAllocationsMutationLookup_nid_no_patch(handle, address); }
     void Remove(const void* pointer) { GuestAllocationsRemove_nid_postfix(handle, pointer); }
-    void RollbackRemove(const void* pointer) noexcept { GuestAllocationsRollbackRemove_nid_no_patch(handle, pointer); }
-    bool TryRemove(const void* pointer) { return GuestAllocationsTryRemove_nid_no_patch(handle, pointer); }
-    void Resize(void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu) { GuestAllocationsResize_nid_no_patch(handle, pointer, bytes, readable, writable, gpu); }
     void Unmap(const void* pointer, std::size_t bytes, const std::function<void(const void*, std::size_t, const void*, bool)>& apply) { GuestAllocationsUnmap_nid_postfix(handle, pointer, bytes, apply); }
-    bool UnmapIfSerial(const void* pointer, std::size_t bytes, std::uint64_t mappingSerial, const std::function<void(const void*, std::size_t, const void*, bool)>& apply) { return GuestAllocationsUnmapIfSerial_nid_no_patch(handle, pointer, bytes, mappingSerial, apply); }
+    bool KeepsRights(const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable) const { return GuestAllocationsKeepsRights_nid_no_patch(handle, pointer, bytes, readable, writable, gpu, gpuWritable); }
     void Protect(const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, const std::function<void()>& apply) { GuestAllocationsProtect_nid_postfix(handle, pointer, bytes, readable, writable, gpu, apply); }
     void Protect(const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable, const std::function<void()>& apply) { GuestAllocationsProtectGpu_nid_no_patch(handle, pointer, bytes, readable, writable, gpu, gpuWritable, apply); }
     void NoteGpuMapping(const void* pointer, std::size_t bytes) { GuestAllocationsNoteGpuMapping_nid_postfix(handle, pointer, bytes); }

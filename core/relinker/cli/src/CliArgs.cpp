@@ -44,7 +44,7 @@ const char* Usage() {
            "  --executable <path>            Also convert another executable of the title. Repeatable.\n"
            "  --windows-fixed-base <address> Map the lowest load page at a fixed Windows address instead of 0x400000.\n"
            "  --linux-fixed-base <address>   Load the Linux executable at a fixed address instead of 0x400000.\n"
-           "  --linux-page-zero-alias        Linux: when the input's lowest PT_LOAD has p_vaddr 0 and the image is\n"
+           "  --linux-page-zero-alias        Linux: if a PT_LOAD at address 0 has nonzero p_memsz and the image is\n"
            "                                 rebased to a non-zero fixed base, map one page of it at address 0 too.\n"
            "  --macos-fixed-base <address>   Map the lowest load page of the macOS executable at a fixed address instead of 0x400000.\n"
            "\n"
@@ -66,6 +66,7 @@ const char* Usage() {
            "  --exclude-sce-module <file>    Exclude a bundled module by filename. Repeatable.\n"
            "  --skip-syscall-check           Disable syscall scanning.\n"
            "  --trap-sdk-syscall-stubs       Replace recognized SDK syscall stubs with a trap. For debugging only.\n"
+           "  --lazy-binding                 Deprecated. Enable lazy symbol binding instead of eager binding.\n"
            "\n"
            "Other:\n"
            "  --function-symbol-roots        Analyze function symbols as entry points instead of sized ranges.\n"
@@ -83,7 +84,7 @@ constexpr std::string_view kVerifyRejectedOptions[] = {
     "--windows", "--macos", "--windows-gui", "--windows-diagnostics", "--windows-fixed-base", "--trace-imports", "--linux-fixed-base", "--linux-page-zero-alias", "--macos-fixed-base",
     "--to-intel", "--to-rosetta", "--to-avx", "--frame-red-zone", "--skip-syscall-check", "--trap-sdk-syscall-stubs", "--function-symbol-roots", "unused-filter=",
     "--rosetta-report-host-features",
-    "--rpath", "--registry", "--omit-unavailable-dependencies", "--executable-module", "--autorun", "--patches", "--no-patches",
+    "--rpath", "--registry", "--omit-unavailable-dependencies", "--executable-module", "--lazy-binding", "--autorun", "--patches", "--no-patches",
 };
 
 constexpr std::string_view kModuleDiscoveryOptions[] = {"--sce-module-path", "--module-dir", "--exclude-sce-module", "--skip-sce-module"};
@@ -226,6 +227,8 @@ Args ParseArgs(int argc, char* argv[]) {
             args.toWindows = true;
         } else if (arg == "--macos") {
             args.toMacos = true;
+        } else if (arg == "--lazy-binding") {
+            args.lazyBinding = true;
         } else if (arg == "--omit-unavailable-dependencies") {
             args.omitUnavailableDependencies = true;
         } else if (arg == "--autorun") {
@@ -300,8 +303,12 @@ Args ParseArgs(int argc, char* argv[]) {
 
     if (args.windowsFixedBase && !args.toWindows)
         throw std::runtime_error("--windows-fixed-base requires --windows");
+    if (args.traceImports && args.lazyBinding)
+        throw std::runtime_error("--trace-imports conflicts with --lazy-binding");
     if (args.linuxFixedBase && (args.toWindows || args.toMacos))
         throw std::runtime_error("--linux-fixed-base cannot be used with --windows or --macos");
+    if (args.linuxFixedBase && args.lazyBinding)
+        throw std::runtime_error("--linux-fixed-base conflicts with --lazy-binding");
     if (args.linuxPageZeroAlias && (args.toWindows || args.toMacos))
         throw std::runtime_error("--linux-page-zero-alias cannot be used with --windows or --macos");
     if (args.omitUnavailableDependencies && (args.toWindows || args.toMacos))

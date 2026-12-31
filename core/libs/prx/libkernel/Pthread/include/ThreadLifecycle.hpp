@@ -13,6 +13,5 @@ public:
 };
 
 extern "C" void APS5_VABI scePthreadExit(void* retval);
-extern "C" int JoinAndReleasePthread_nid_no_patch(Pthread thread, void** retval);
 
 #endif

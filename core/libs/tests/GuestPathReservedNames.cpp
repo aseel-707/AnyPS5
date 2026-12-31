@@ -77,6 +77,18 @@ static bool Contains(const std::vector<std::string>& names, const std::string& n
     return std::ranges::find(names, name) != names.end();
 }
 
+static std::string Utf8(const std::filesystem::path& path) {
+    const auto text = path.u8string();
+    return std::string(text.begin(), text.end());
+}
+
+static void CheckOutsideDirectory(const std::string& name) {
+    const auto outside = std::filesystem::current_path().parent_path() / "AnyPS5-Reserved-Outside";
+    std::filesystem::path resolved;
+    Check(ResolvePathInDirectory_nid_no_patch(outside, name.c_str(), resolved) == 0, name);
+    Check(resolved.parent_path() == outside && GuestFileName::FromHost(Utf8(resolved.filename())) == name, name);
+}
+
 static void CheckMissing(const std::string& root, const std::string& name) {
     FileStat status{};
     const auto path = root + "/" + name;
@@ -132,6 +144,7 @@ int main() {
     if (!Check(sceKernelMkdir(root.c_str(), 0777) == 0, root)) return 1;
     Check(Create(root + "/axb", "other"), "axb");
     for (const auto& name : names) {
+        CheckOutsideDirectory(name);
         CheckMissing(root, name);
         CheckFile(root, name);
         CheckDirectory(root, name);

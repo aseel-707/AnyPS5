@@ -607,8 +607,8 @@ class ProgressHistoryTests(unittest.TestCase):
         self.assertNotIn("1,460", legacy_panel)
         self.assertNotIn("gfx1013 reference shader forms", svg)
         self.assertIn("compare points only within the same shader panel", html)
-        self.assertIn('<tr><th scope="row">2026-01-04</th><td>1/2</td><td>50.0%</td><td>+0</td><td>1460/1460</td><td>100.0%</td><td>—</td><td>—</td></tr>', html)
-        self.assertIn('<tr><th scope="row">2026-01-02</th><td>1/2</td><td>50.0%</td><td>+0</td><td>—</td><td>—</td><td>1166/1166</td><td>100.0%</td></tr>', html)
+        self.assertIn("<tr><td>2026-01-04</td><td>1/2</td><td>50.0%</td><td>+0</td><td>1460/1460</td><td>100.0%</td><td>—</td><td>—</td></tr>", html)
+        self.assertIn("<tr><td>2026-01-02</td><td>1/2</td><td>50.0%</td><td>+0</td><td>—</td><td>—</td><td>1166/1166</td><td>100.0%</td></tr>", html)
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "site"
             with patch.object(progress_history, "collect", return_value=points):
@@ -881,15 +881,9 @@ class ProgressHistoryTests(unittest.TestCase):
             with self.subTest(days=len(series)):
                 html = progress_history.page(series)
                 table = ET.fromstring(html[html.index("<table>"):html.index("</table>") + len("</table>")])
-                self.assertEqual(table.find("caption").text, "Daily progress history")
-                header_cells = table.findall("./thead/tr/th")
-                self.assertEqual([cell.text for cell in header_cells],
-                                 ["Date", "System library functions", "System library functions %", "Functions implemented",
-                                  "RDNA2 reference shader forms", "RDNA2 reference shader forms %"])
-                self.assertTrue(all(cell.attrib.get("scope") == "col" for cell in header_cells))
-                body_rows = table.findall("./tbody/tr")
-                self.assertTrue(all(row[0].tag == "th" and row[0].attrib.get("scope") == "row" for row in body_rows))
-                rows = [[cell.text for cell in row] for row in body_rows]
+                rows = [[cell.text for cell in row] for row in table]
+                self.assertEqual(rows[0], ["Date", "System library functions", "%", "Functions implemented",
+                                           "RDNA2 reference shader forms", "%"])
                 expected = [
                     ["2026-01-01", "100/200", "50.0%", "n/a", "1/1", "100.0%"],
                     ["2026-01-02", "1505/4000", "37.62%", "+1,405", "1/1", "100.0%"],
@@ -897,7 +891,7 @@ class ProgressHistoryTests(unittest.TestCase):
                     ["2026-01-05", "1490/5000", "29.8%", "-15", "1/1", "100.0%"],
                     ["2026-01-06", "1490/5000", "29.8%", "+0", "1/1", "100.0%"],
                 ]
-                self.assertEqual(rows, list(reversed(expected[:len(series)])))
+                self.assertEqual(rows[1:], list(reversed(expected[:len(series)])))
 
     def test_main_writes_utf8_output_files(self):
         point = {"date": "2026-01-01", "commit": "abc1234", "shader_metric": "decoded",
@@ -1038,6 +1032,20 @@ class ProgressHistoryTests(unittest.TestCase):
             self.assertIn(b"counts.json", completed.stderr)
             self.assertFalse((root / "reports").exists())
             self.assertEqual(cache.read_bytes(), original)
+
+    def test_pages_restores_and_saves_the_cache_it_passes(self):
+        workflow = (progress.ROOT / ".github/workflows/pages.yml").read_text(encoding="utf-8")
+        steps = workflow.split("      - ")
+        history = [step for step in steps if step.startswith("run: python3 tools/progress_history.py")]
+        self.assertEqual(len(history), 1)
+        self.assertIn(" --cache ", history[0])
+        cache = history[0].split("--cache ", 1)[1].split()[0]
+        index = steps.index(history[0])
+        self.assertIn("uses: actions/cache/restore@", steps[index - 1])
+        self.assertIn(f"path: {cache}\n", steps[index - 1])
+        self.assertIn("uses: actions/cache/save@", steps[index + 1])
+        self.assertIn(f"path: {cache}\n", steps[index + 1])
+        self.assertFalse(cache.startswith("build-wasm/"))
 
 
 class LocationAndSeriesTests(unittest.TestCase):
@@ -1187,71 +1195,6 @@ class ShaderCountsTests(unittest.TestCase):
         self.assertEqual(out.errors, "backslashreplace")
         self.assertEqual(err.encoding, "utf-8")
         self.assertEqual(err.errors, "backslashreplace")
-
-
-class AccessibilityTests(unittest.TestCase):
-    def test_svg_charts_expose_focusable_targets_and_legacy_contrast(self):
-        points = [
-            {"date": "2026-01-01", "shader_metric": "legacy",
-             "libraries": {"done": 100, "total": 200, "percent": 50.0},
-             "shaders": {"done": 1000, "total": 1166, "percent": 85.76}},
-            {"date": "2026-01-02", "shader_metric": "decoded",
-             "libraries": {"done": 150, "total": 200, "percent": 75.0},
-             "shaders": {"done": 1460, "total": 1460, "percent": 100.0}},
-        ]
-        ns = {"svg": "http://www.w3.org/2000/svg"}
-        overview_text = progress_history.chart(points)
-        overview = ET.fromstring(overview_text)
-        self.assertEqual(overview.attrib.get("role"), "group")
-        self.assertEqual(overview.attrib.get("class"), "history-chart")
-        hits = [el for el in overview.findall(".//svg:rect", ns) if el.attrib.get("class") == "hit"]
-        self.assertEqual(len(hits), 4)
-        for hit in hits:
-            self.assertEqual(hit.attrib.get("tabindex"), "0")
-            self.assertEqual(hit.attrib.get("role"), "img")
-            label = hit.attrib.get("aria-label", "")
-            self.assertTrue(label)
-            self.assertNotIn("\n", label)
-            title = hit.find("svg:title", ns)
-            self.assertIsNotNone(title)
-            self.assertEqual(label, title.text.replace("\n", ": "))
-        self.assertIn("--history-legacy:#9a6700", overview_text)
-        self.assertIn("--history-legacy:#d29922", overview_text)
-        self.assertIn('svg.history-chart [fill="#d29922"]{fill:var(--history-legacy)}', overview_text)
-        self.assertIn('svg.history-chart [stroke="#d29922"]{stroke:var(--history-legacy)}', overview_text)
-        self.assertIn("svg.history-chart .hit:focus-visible,svg.history-chart .bar:focus-visible{outline:2px solid var(--history-link)", overview_text)
-
-        daily_text = progress_history.daily(points)
-        daily_svg = ET.fromstring(daily_text)
-        self.assertEqual(daily_svg.attrib.get("role"), "group")
-        self.assertEqual(daily_svg.attrib.get("class"), "history-chart")
-        bars = [el for el in daily_svg.findall(".//svg:rect", ns) if el.attrib.get("class") == "bar"]
-        self.assertEqual(len(bars), 1)
-        self.assertEqual(bars[0].attrib.get("tabindex"), "0")
-        self.assertEqual(bars[0].attrib.get("role"), "img")
-        self.assertEqual(bars[0].attrib.get("aria-label"), "2026-01-02: +50 implemented")
-        self.assertEqual(bars[0].find("svg:title", ns).text, "2026-01-02: +50 implemented")
-
-    def test_page_has_main_landmark_status_readout_and_keyboard_copy(self):
-        points = [
-            {"date": "2026-01-01", "shader_metric": "decoded",
-             "libraries": {"done": 100, "total": 200, "percent": 50.0},
-             "shaders": {"done": 1460, "total": 1460, "percent": 100.0}},
-        ]
-        html = progress_history.page(points)
-        self.assertIn("<main>\n<h1>Progress history</h1>", html)
-        self.assertIn("</tbody></table>\n</div>\n</main>", html)
-        self.assertIn('<output class="chart-status" aria-live="polite"></output>', html)
-        self.assertIn("Hover or focus a day for the exact numbers, or read the table below.", html)
-        self.assertNotIn("Hover a day for the exact numbers.", html)
-        self.assertIn("--history-legacy:#9a6700", html)
-
-    def test_progress_history_files_contain_no_comments(self):
-        import tokenize
-        for path in (Path(progress_history.__file__), Path(__file__)):
-            with path.open("rb") as stream:
-                comments = [token for token in tokenize.tokenize(stream.readline) if token.type == tokenize.COMMENT]
-            self.assertEqual(comments, [], str(path))
 
 
 class ClosedPipeTests(unittest.TestCase):

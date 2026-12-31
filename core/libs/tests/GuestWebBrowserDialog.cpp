@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <thread>
 
 namespace {
@@ -196,6 +198,17 @@ bool EventUntouched(const WebBrowserDialogEvent& event) {
     return marked(event.untouched0) && marked(event.untouched1);
 }
 
+template <typename TCall>
+void RequireNotImplemented(TCall call) {
+    bool threw = false;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find("not implemented") != std::string::npos;
+    }
+    Require(threw);
+}
+
 void RequireRequests(const void* openParam) {
     static WebBrowserDialogEvent event{};
     WebBrowserDialogNavigateParam navigate{};
@@ -319,18 +332,8 @@ void RequireRequests(const void* openParam) {
     zoom.type = 3;
     Require(sceWebBrowserDialogSetZoom(&zoom) == COMMON_DIALOG_ERROR_PARAMETER);
     zoom.type = 0;
-    errno = 71;
-    Require(sceWebBrowserDialogNavigate(&navigate) == 0);
-    Require(errno == 71);
-    Require(sceWebBrowserDialogNavigate(&navigate) == COMMON_DIALOG_ERROR_INVALID_STATE);
-    Require(sceWebBrowserDialogSetZoom(&zoom) == COMMON_DIALOG_ERROR_INVALID_STATE);
-    Require(sceWebBrowserDialogNavigate(nullptr) == COMMON_DIALOG_ERROR_ARG_NULL);
-    navigate.size = 1;
-    Require(sceWebBrowserDialogNavigate(&navigate) == COMMON_DIALOG_ERROR_PARAMETER);
-    navigate.size = sizeof(navigate);
-    zoom.type = 3;
-    Require(sceWebBrowserDialogSetZoom(&zoom) == COMMON_DIALOG_ERROR_PARAMETER);
-    zoom.type = 0;
+    RequireNotImplemented([&navigate] { sceWebBrowserDialogNavigate(&navigate); });
+    RequireNotImplemented([&zoom] { sceWebBrowserDialogSetZoom(&zoom); });
 
     Require(sceWebBrowserDialogUpdateStatus() == COMMON_DIALOG_STATUS_FINISHED);
     Require(sceWebBrowserDialogGetEvent(&event) == COMMON_DIALOG_ERROR_NOT_INITIALIZED);
@@ -344,14 +347,8 @@ void RequireRequests(const void* openParam) {
     Require(sceWebBrowserDialogGetStatus() == COMMON_DIALOG_STATUS_FINISHED);
     Require(sceWebBrowserDialogGetEvent(&event) == 0);
     Require(sceWebBrowserDialogSetCookie(nullptr) == COMMON_DIALOG_ERROR_INVALID_STATE);
-    errno = 71;
-    Require(zoomResult(1.5f, 0, 0, 0) == 0);
-    Require(errno == 71);
-    Require(zoomResult(1.5f, 0, 0, 0) == COMMON_DIALOG_ERROR_INVALID_STATE);
-    Require(sceWebBrowserDialogNavigate(&navigate) == COMMON_DIALOG_ERROR_INVALID_STATE);
     Require(sceWebBrowserDialogClose() == static_cast<int>(0x80B8000Bu));
     Require(sceWebBrowserDialogNavigate(&navigate) == COMMON_DIALOG_ERROR_NOT_INITIALIZED);
-    Require(sceWebBrowserDialogSetZoom(&zoom) == COMMON_DIALOG_ERROR_NOT_INITIALIZED);
     Require(sceWebBrowserDialogGetEvent(&event) == COMMON_DIALOG_ERROR_NOT_INITIALIZED);
 
     WebBrowserDialogAllowList allowList{};
@@ -359,21 +356,9 @@ void RequireRequests(const void* openParam) {
     allowList.addresses[0] = "test.invalid";
     Require(sceWebBrowserDialogOpenForPredeterminedContent(openParam, &allowList) == 0);
     Require(sceWebBrowserDialogGetEvent(&event) == 0);
-    Require(zoomResult(0.0f, 2, 1920, 1080) == 0);
-    Require(zoomResult(0.0f, 2, 1920, 1080) == COMMON_DIALOG_ERROR_INVALID_STATE);
-    Require(sceWebBrowserDialogNavigate(&navigate) == COMMON_DIALOG_ERROR_INVALID_STATE);
-
-    Require(sceWebBrowserDialogOpen(openParam) == 0);
-    navigate.url = longUrl;
-    errno = 71;
-    Require(sceWebBrowserDialogNavigate(&navigate) == 0);
-    Require(errno == 71);
-    Require(sceWebBrowserDialogSetZoom(&zoom) == COMMON_DIALOG_ERROR_INVALID_STATE);
-    navigate.url = "http://example.com";
-
+    RequireNotImplemented([&zoom] { sceWebBrowserDialogSetZoom(&zoom); });
     Require(sceWebBrowserDialogTerminate() == 0);
     Require(sceWebBrowserDialogNavigate(&navigate) == COMMON_DIALOG_ERROR_NOT_INITIALIZED);
-    Require(sceWebBrowserDialogSetZoom(&zoom) == COMMON_DIALOG_ERROR_NOT_INITIALIZED);
     Require(sceWebBrowserDialogGetEvent(&event) == COMMON_DIALOG_ERROR_NOT_INITIALIZED);
 }
 

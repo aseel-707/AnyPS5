@@ -106,7 +106,7 @@ Elfpatcher::Windows::WindowsEntryStub windowsStub(const Elfpatcher::Windows::Win
     for (std::size_t index = 0; index < libraries.size(); ++index) {
         imports.push_back({.Name = "import" + std::to_string(index), .TargetRva = static_cast<std::uint32_t>(0x2000 + index * 8), .Addend = 0, .Library = libraries[index]});
     }
-    return Elfpatcher::Windows::WindowsEntryStubBuilder().Build(0x40000, 0x1000, nativeImports, libraries, imports, runPath, false);
+    return Elfpatcher::Windows::WindowsEntryStubBuilder().Build(0x40000, 0x1000, nativeImports, libraries, imports, runPath, false, false);
 }
 
 void windowsStubLoadsTheAllocatorFirst(const std::string& runPath, const std::u16string& directory, const std::vector<std::uint8_t>& pathOpcode) {
@@ -159,7 +159,7 @@ void windowsStubInitializesMxcsrBeforeGuestEntry() {
     constexpr std::uint32_t dataRva = 0x100000;
     constexpr std::uint32_t entryRva = 0x700000;
     const auto imports = Elfpatcher::Windows::WindowsImportBuilder().Build(dataRva);
-    const auto stub = Elfpatcher::Windows::WindowsEntryStubBuilder().Build(dataRva + 0x10000, entryRva, imports, {}, {}, ".", false);
+    const auto stub = Elfpatcher::Windows::WindowsEntryStubBuilder().Build(dataRva + 0x10000, entryRva, imports, {}, {}, ".", false, false);
     const auto& code = stub.Code.Data;
     bool found = false;
     for (std::size_t offset = 0; offset + 24 <= code.size(); ++offset) {
@@ -198,13 +198,13 @@ void windowsLibSceAmprObjectImportsFallBackToTheLibcProvider() {
     const auto nativeImports = WindowsImportBuilder().Build(0x1000);
     const std::vector<std::string> libraries{"libSceAmpr.prx", "libc.prx"};
     const std::vector<PeImport> amprImport{{.Name = "-mLzBSk-VGs", .TargetRva = 0x2000, .Addend = 0, .Library = "libSceAmpr.prx"}};
-    const auto amprStub = WindowsEntryStubBuilder().Build(0x40000, 0x1000, nativeImports, libraries, amprImport, "$ORIGIN/libs", false);
+    const auto amprStub = WindowsEntryStubBuilder().Build(0x40000, 0x1000, nativeImports, libraries, amprImport, "$ORIGIN/libs", false, false);
     const std::vector<std::uint8_t> fallbackOrder{0, 0, 0, 0, 1, 0, 0, 0};
     require(std::search(amprStub.Data.Data.begin(), amprStub.Data.Data.end(), fallbackOrder.begin(), fallbackOrder.end()) != amprStub.Data.Data.end(),
             "a libSceAmpr-qualified locale object import does not fall back to libc");
 
     const std::vector<PeImport> libcImport{{.Name = "-mLzBSk-VGs", .TargetRva = 0x2000, .Addend = 0, .Library = "libc.prx"}};
-    const auto libcStub = WindowsEntryStubBuilder().Build(0x40000, 0x1000, nativeImports, libraries, libcImport, "$ORIGIN/libs", false);
+    const auto libcStub = WindowsEntryStubBuilder().Build(0x40000, 0x1000, nativeImports, libraries, libcImport, "$ORIGIN/libs", false, false);
     const std::vector<std::uint8_t> libcOrder{1, 0, 0, 0};
     require(std::search(libcStub.Data.Data.begin(), libcStub.Data.Data.end(), libcOrder.begin(), libcOrder.end()) != libcStub.Data.Data.end(),
             "a libc-qualified locale object import does not resolve through libc");
@@ -214,11 +214,17 @@ void windowsKernelVariantImportsSearchCanonicalKernelAfterTheRequestedVariant() 
     using namespace Elfpatcher::Windows;
     const auto nativeImports = WindowsImportBuilder().Build(0x1000);
     const std::vector<std::string> libraries{"libkernel_sys.prx", "libc.prx", "libkernel.prx"};
-    const std::vector<PeImport> imports{{.Name = "getpagesize", .TargetRva = 0x2000, .Addend = 0, .Library = "libkernel_sys.prx"}};
-    const auto stub = WindowsEntryStubBuilder().Build(0x40000, 0x1000, nativeImports, libraries, imports, "$ORIGIN/libs", false);
+    const std::vector<PeImport> imports{
+        {.Name = "getpagesize", .TargetRva = 0x2000, .Addend = 0, .Library = "libkernel_sys.prx"},
+        {.Name = "getpid", .TargetRva = 0x2008, .Addend = 0, .Library = "libkernel_sys.prx"},
+    };
+    const auto stub = WindowsEntryStubBuilder().Build(0x40000, 0x1000, nativeImports, libraries, imports, "$ORIGIN/libs", false, false);
     const std::vector<std::uint8_t> expected{0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0};
-    require(std::search(stub.Data.Data.begin(), stub.Data.Data.end(), expected.begin(), expected.end()) != stub.Data.Data.end(),
-            "a scoped libkernel_sys import does not search the requested variant before canonical libkernel and libc");
+    const auto& data = stub.Data.Data;
+    const auto table = std::search(data.begin(), data.end(), expected.begin(), expected.end());
+    require(table != data.end(), "a scoped libkernel_sys import does not search the requested variant before canonical libkernel and libc");
+    require(std::search(table + expected.size(), data.end(), expected.begin(), expected.end()) == data.end(),
+            "imports with the same kernel fallback order emitted duplicate tables");
 }
 
 void windowsKernelVariantDependenciesLoadCanonicalKernel() {

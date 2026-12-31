@@ -16,14 +16,14 @@ const scopedSources = sources => controllerScopes.flatMap(scope => sources.map(s
 const controllerButtonSources = scopedSources(sdlControllerButtons);
 const controllerAxisSources = scopedSources(sdlControllerAxes);
 const configurationText = () => serialize(entries, settings, controllerRemaps, axisRemaps);
-const settingValue = name => settings.find(setting => setting.name === name)?.value ?? '';
-const controllerRemapValue = button => controllerRemaps.find(remap => remap.button === button)?.destination ?? '';
-const axisRemapValue = axis => axisRemaps.find(remap => remap.axis === axis)?.destination ?? '';
-const mappingSnapshot = () => JSON.stringify([
-    actions.flatMap(action => entries.filter(entry => entry.action === action)),
-    settingDefinitions.map(({name}) => settingValue(name)),
-    controllerButtonSources.map(controllerRemapValue),
-    controllerAxisSources.map(axisRemapValue)
+const settingValue = (name, values = settings) => values.find(setting => setting.name === name)?.value ?? '';
+const controllerRemapValue = (button, remaps = controllerRemaps) => remaps.find(remap => remap.button === button)?.destination ?? '';
+const axisRemapValue = (axis, remaps = axisRemaps) => remaps.find(remap => remap.axis === axis)?.destination ?? '';
+const mappingSnapshot = (source = {entries, settings, controllerRemaps, axisRemaps}) => JSON.stringify([
+    actions.flatMap(action => source.entries.filter(entry => entry.action === action)),
+    settingDefinitions.map(({name}) => settingValue(name, source.settings)),
+    controllerButtonSources.map(button => controllerRemapValue(button, source.controllerRemaps)),
+    controllerAxisSources.map(axis => axisRemapValue(axis, source.axisRemaps))
 ]);
 const snapshot = () => ({
     mapping: mappingSnapshot(),
@@ -44,6 +44,7 @@ let locale = initialLocale();
 let languageControl;
 const bindingControls = new WeakMap();
 const settingControls = new Map();
+const unfinishedSearches = new Map();
 let activeView = ['controls', 'configuration', 'help'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'controls';
 let currentStatus;
 let saveRequest = 0;
@@ -58,7 +59,7 @@ const groupLabel = name => t(`group${groups.findIndex(group => group.name === na
 
 function setStatus(key, values = {}) {
     currentStatus = {key, values};
-    byId('status').textContent = t(key, values);
+    byId('status').textContent = t(key, typeof values === 'function' ? values() : values);
 }
 
 function showView(view, focus = true, updateHash = true) {
@@ -99,6 +100,13 @@ function renderHelp() {
     }
 }
 
+function importFailed({key, message}) {
+    importReport = undefined;
+    byId('import-report').hidden = true;
+    saveRequest++;
+    setStatus('importFailed', () => ({message: key ? t(key) : diagnostic(locale, message)}));
+}
+
 function renderImportReport() {
     if (!importReport) return;
     const report = byId('import-report');
@@ -112,7 +120,7 @@ function renderImportReport() {
         report.append(list);
     }
     if (importReport.errors.length) report.append(element('p', t('preserved'), 'error'));
-    report.hidden = false;
+    report.hidden = activeView === 'help';
 }
 
 function applyLocale() {
@@ -145,9 +153,10 @@ function element(tag, text, className) {
     return node;
 }
 
-function isDirty(includeTitleId = true) {
-    return mappingSnapshot() !== savedConfiguration.mapping ||
-        (includeTitleId && byId('profile-title-id').value !== savedConfiguration.titleId);
+function isDirty(replacement = {}) {
+    const {mapping, titleId} = snapshot();
+    return (mapping !== savedConfiguration.mapping && mapping !== replacement.mapping) ||
+        (titleId !== savedConfiguration.titleId && titleId !== replacement.titleId);
 }
 
 function readDraft() {
@@ -179,18 +188,32 @@ function storeDraft() {
     const {mapping, titleId} = snapshot();
     const mappingDirty = mapping !== savedConfiguration.mapping;
     const titleDirty = titleId !== savedConfiguration.titleId;
-    try {
-        if (mappingDirty || titleDirty) {
-            const raw = JSON.stringify({version: 1, titleId, entries, settings, controllerRemaps, axisRemaps, mappingDirty, titleDirty});
-            if (raw !== storedDraft && raw.length <= maximumDraftLength) {
-                sessionStorage.setItem(recoveryKey, raw);
-                storedDraft = raw;
-            }
-        } else if (storedDraft !== undefined) {
+    if (!mappingDirty && !titleDirty) {
+        if (storedDraft === undefined) return;
+        try {
             sessionStorage.removeItem(recoveryKey);
             storedDraft = undefined;
+        } catch {}
+        return;
+    }
+    const draft = {version: 1, titleId, entries, settings, controllerRemaps, axisRemaps, mappingDirty, titleDirty};
+    const withSavedValues = {
+        ...draft,
+        savedMapping: mappingDirty ? savedConfiguration.mapping : undefined,
+        savedTitleId: titleDirty ? savedConfiguration.titleId : undefined
+    };
+    for (const candidate of [withSavedValues, draft]) {
+        const raw = JSON.stringify(candidate);
+        if (raw === storedDraft) return;
+        if (raw.length > maximumDraftLength) continue;
+        try {
+            sessionStorage.setItem(recoveryKey, raw);
+            storedDraft = raw;
+            return;
+        } catch (error) {
+            if (error.name !== 'QuotaExceededError') return;
         }
-    } catch {}
+    }
 }
 
 function resolveDraft(restore) {
@@ -205,8 +228,8 @@ function resolveDraft(restore) {
         axisRemaps = draft.axisRemaps.map(({axis, destination}) => ({axis, destination}));
         byId('profile-title-id').value = draft.titleId;
         savedConfiguration = {
-            mapping: draft.mappingDirty ? undefined : mappingSnapshot(),
-            titleId: draft.titleDirty ? undefined : draft.titleId
+            mapping: draft.mappingDirty ? draft.savedMapping : mappingSnapshot(),
+            titleId: draft.titleDirty ? draft.savedTitleId : draft.titleId
         };
         renderControllerRemaps();
         renderInputSettings();
@@ -249,41 +272,16 @@ function selectControl(label, choices, value) {
 function button(text, label, click) {
     const control = element('button', text);
     control.type = 'button';
-    if (label) control.setAttribute('aria-label', label);
+    control.setAttribute('aria-label', label);
     control.addEventListener('click', click);
     return control;
 }
 
-function svgIcon(viewBox, width, height, paths, strokeWidth = '1.8') {
-    const create = tag => document.createElementNS ? document.createElementNS('http://www.w3.org/2000/svg', tag) : document.createElement(tag);
-    const svg = create('svg');
-    for (const [name, value] of [['viewBox', viewBox], ['width', String(width)], ['height', String(height)], ['aria-hidden', 'true'], ['focusable', 'false'], ['fill', 'none']]) {
-        svg.setAttribute(name, value);
-    }
-    for (const d of paths) {
-        const path = create('path');
-        for (const [name, value] of [['d', d], ['stroke', 'currentColor'], ['stroke-width', strokeWidth], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round']]) {
-            path.setAttribute(name, value);
-        }
-        svg.append(path);
-    }
-    return svg;
-}
-
 function renderCategories() {
     const icons = ['face-icon', 'shoulder-icon', 'direction-icon', 'stick-icon', 'stick-icon', 'touch-icon'];
-    const svgSpecs = {
-        1: ['0 0 46 16', 42, 15, [
-            'M2.5 3v10h5.5',
-            'M11 5.2c0-1.4 1.1-2.2 2.5-2.2s2.5.8 2.5 2.1c0 1.2-.7 2-2.1 3.2L11 11.2V13h5.2',
-            'M25.5 13V3h3.2c1.6 0 2.5.9 2.5 2.3 0 1.3-.9 2.2-2.2 2.4L31.4 13M25.5 7.8h3.2',
-            'M35 5.2c0-1.4 1.1-2.2 2.5-2.2s2.5.8 2.5 2.1c0 1.2-.7 2-2.1 3.2L35 11.2V13h5.2'
-        ], '1.6'],
-        3: ['0 0 16 16', 16, 16, ['M5 2.5v11h6.5'], '1.8'],
-        4: ['0 0 16 16', 16, 16, ['M4.5 13.5v-11h4c1.9 0 3.1 1 3.1 2.7 0 1.5-1 2.5-2.7 2.8l3.1 5.5M4.5 8h4'], '1.8']
-    };
+    const symbols = ['△ ○ × □', 'L2 R2', '', 'L', 'R', ''];
     groups.forEach((group, index) => {
-        const category = button('', undefined, () => {
+        const category = button('', groupLabel(group.name), () => {
             selectedGroup = group.name;
             byId('search').value = '';
             filterActions();
@@ -294,10 +292,8 @@ function renderCategories() {
         icon.setAttribute('aria-hidden', 'true');
         const mark = element('span', undefined, icons[index]);
         if (index === 0) {
-            for (const symbol of ['△', '○', '×', '□']) mark.append(element('span', symbol));
-        } else if (svgSpecs[index]) {
-            mark.append(svgIcon(...svgSpecs[index]));
-        }
+            for (const symbol of symbols[index].split(' ')) mark.append(element('span', symbol));
+        } else mark.textContent = symbols[index];
         icon.append(mark);
         category.append(icon, element('span', t(`group${index}`), 'category-label'));
         category.addEventListener('keydown', event => {
@@ -401,7 +397,7 @@ function renderBinding(entry, position) {
     return row;
 }
 
-function remapRow(name, destinations, current, assign) {
+function remapRow(name, destinations, current, globalDestination, assign) {
     const row = element('label');
     const source = element('span', name);
     source.dir = 'ltr';
@@ -417,25 +413,40 @@ function remapRow(name, destinations, current, assign) {
         updateOutput();
     });
     row.append(source, select);
+    if (globalDestination) {
+        const hint = element('span', `${t('allControllers')}: \u2066${globalDestination}\u2069`, 'hint');
+        hint.dir = 'auto';
+        source.id = `remap-${name}-label`;
+        hint.id = `remap-${name}-hint`;
+        select.setAttribute('aria-labelledby', source.id);
+        select.setAttribute('aria-describedby', hint.id);
+        row.append(hint);
+    }
     return row;
 }
 
 function renderControllerRemaps() {
     const scope = byId('controller-remap-scope').value;
-    byId('controller-remaps').replaceChildren(...sdlControllerButtons.map(button => scopedSource(scope, button)).map(button =>
-        remapRow(`SDLButton:${button}`, controllerDestinations, controllerRemapValue(button), destination => {
+    byId('controller-remaps').replaceChildren(...sdlControllerButtons.map(source => {
+        const button = scopedSource(scope, source);
+        const globalDestination = scope && controllerRemapValue(source);
+        return remapRow(`SDLButton:${button}`, controllerDestinations, controllerRemapValue(button), globalDestination, destination => {
             const remap = controllerRemaps.find(item => item.button === button);
             if (!destination) controllerRemaps = controllerRemaps.filter(item => item.button !== button);
             else if (remap) remap.destination = destination;
             else controllerRemaps.push({button, destination});
-        })));
-    byId('axis-remaps').replaceChildren(...sdlControllerAxes.map(axis => scopedSource(scope, axis)).map(axis =>
-        remapRow(`SDLAxis:${axis}`, axisDestinations(axis), axisRemapValue(axis), destination => {
+        });
+    }));
+    byId('axis-remaps').replaceChildren(...sdlControllerAxes.map(source => {
+        const axis = scopedSource(scope, source);
+        const globalDestination = scope && axisRemapValue(source);
+        return remapRow(`SDLAxis:${axis}`, axisDestinations(axis), axisRemapValue(axis), globalDestination, destination => {
             const remap = axisRemaps.find(item => item.axis === axis);
             if (!destination) axisRemaps = axisRemaps.filter(item => item.axis !== axis);
             else if (remap) remap.destination = destination;
             else axisRemaps.push({axis, destination});
-        })));
+        });
+    }));
 }
 
 function renderInputSettings() {
@@ -497,6 +508,7 @@ function renderInputSettings() {
 
 function render(focusEntry) {
     const container = byId('mappings');
+    if (container.querySelector('[aria-expanded="true"]')) byId('picker-dialog').close();
     container.replaceChildren();
     for (const group of groups) {
         const section = element('section', undefined, 'group');
@@ -541,9 +553,10 @@ function filterActions() {
     const focused = document.activeElement;
     const focusedAction = focused?.closest('.action');
     const inputActions = actionsForInput(search, entries);
-    if (focused?.closest('.binding')?.querySelector('[aria-invalid="true"]') || focused?.closest('.chord-picker')?.open) {
-        inputActions.add(focusedAction.dataset.action);
+    if (search && focused?.closest('.binding')?.querySelector('[aria-invalid="true"]')) {
+        unfinishedSearches.set(focusedAction.dataset.action, search);
     }
+    if (focused?.closest('.chord-picker')?.open) inputActions.add(focusedAction.dataset.action);
     if (activeView === 'controls') byId('group-title').textContent = search ? t('search') : groupLabel(selectedGroup);
     for (const category of byId('categories').children) {
         category.setAttribute('aria-pressed', String(!search && category.dataset.group === selectedGroup));
@@ -552,8 +565,11 @@ function filterActions() {
     for (const section of document.querySelectorAll('.group')) {
         let matches = 0;
         for (const action of section.querySelectorAll('.action')) {
-            const label = `${section.dataset.group} ${groupLabel(section.dataset.group)} ${action.dataset.action}`.toLowerCase();
-            action.hidden = search ? !label.includes(search) && !inputActions.has(action.dataset.action) : section.dataset.group !== selectedGroup;
+            const name = action.dataset.action;
+            if (unfinishedSearches.get(name) === search && action.querySelector('[aria-invalid="true"]')) inputActions.add(name);
+            else unfinishedSearches.delete(name);
+            const label = `${section.dataset.group} ${groupLabel(section.dataset.group)} ${name}`.toLowerCase();
+            action.hidden = search ? !label.includes(search) && !inputActions.has(name) : section.dataset.group !== selectedGroup;
             if (!action.hidden) matches++;
         }
         section.hidden = matches === 0;
@@ -672,7 +688,7 @@ byId('file').addEventListener('change', async event => {
     event.target.value = '';
     const request = ++replacementRequest;
     try {
-        if (file.size > 1024 * 1024) throw new Error(t('fileTooLarge'));
+        if (file.size > 1024 * 1024) return importFailed({key: 'fileTooLarge'});
         const bytes = await file.arrayBuffer();
         if (request !== replacementRequest) return;
         const text = new TextDecoder('utf-8', {fatal: true}).decode(bytes);
@@ -688,8 +704,8 @@ byId('file').addEventListener('change', async event => {
             return;
         }
         const titleId = inputTitleId(file.name);
-        const replacesTitleId = titleId !== undefined && titleId !== byId('profile-title-id').value;
-        if (!await confirmReplacement(isDirty(replacesTitleId)) || request !== replacementRequest) return;
+        const replacement = {mapping: mappingSnapshot(result), titleId: titleId ?? byId('profile-title-id').value};
+        if (!await confirmReplacement(isDirty(replacement)) || request !== replacementRequest) return;
         if (captureTarget) cancelCapture();
         importReport = result;
         saveRequest++;
@@ -699,7 +715,7 @@ byId('file').addEventListener('change', async event => {
         settings = result.settings;
         controllerRemaps = result.controllerRemaps;
         axisRemaps = result.axisRemaps;
-        savedConfiguration.mapping = mappingSnapshot();
+        savedConfiguration.mapping = replacement.mapping;
         if (titleId !== undefined) savedConfiguration.titleId = titleId;
         renderControllerRemaps();
         renderInputSettings();
@@ -707,10 +723,7 @@ byId('file').addEventListener('change', async event => {
         setStatus('imported', {name: file.name});
     } catch (error) {
         if (request !== replacementRequest) return;
-        importReport = undefined;
-        byId('import-report').hidden = true;
-        saveRequest++;
-        setStatus('importFailed', {message: error instanceof TypeError ? t('invalidUtf8') : diagnostic(locale, error.message)});
+        importFailed(error instanceof TypeError ? {key: 'invalidUtf8'} : {message: error.message});
     }
 });
 byId('download').addEventListener('click', () => {
@@ -735,18 +748,21 @@ byId('download').addEventListener('click', () => {
 });
 byId('copy').addEventListener('click', async () => {
     const request = ++saveRequest;
+    const preview = byId('preview');
+    let content;
+    const matchesPreview = () => !byId('copy').disabled && preview.value === content;
     try {
-        const content = configurationText();
+        content = configurationText();
         const copiedMapping = mappingSnapshot();
         await navigator.clipboard.writeText(content);
         if (request !== saveRequest) return;
         savedConfiguration.mapping = copiedMapping;
         storeDraft();
-        setStatus('copied');
+        if (matchesPreview()) setStatus('copied');
     } catch {
-        if (request !== saveRequest) return;
-        byId('preview').focus();
-        byId('preview').select();
+        if (request !== saveRequest || activeView !== 'configuration' || !matchesPreview()) return;
+        preview.focus();
+        preview.select();
         setStatus('clipboardFailed');
     }
 });

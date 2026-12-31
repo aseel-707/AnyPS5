@@ -1778,17 +1778,6 @@ struct SaveDataMount2 {
     int pad2;
 };
 
-struct SaveDataMountPs4 {
-    std::int32_t user_id;
-    std::int32_t pad;
-    const void* title_id;
-    const SceSaveDataDirName* dir_name;
-    const void* fingerprint;
-    std::uint64_t blocks;
-    std::uint32_t mount_mode;
-    std::uint8_t reserved[32];
-};
-
 struct SaveDataDirNameSearchCond {
     std::int32_t user_id;
     std::int32_t pad;
@@ -1846,6 +1835,13 @@ struct SaveDataMemorySet2 {
     std::uint32_t data_num;
     std::uint32_t slot_id;
     std::uint8_t reserved[24];
+};
+
+struct SaveDataMemorySync {
+    std::int32_t user_id;
+    std::uint32_t slot_id;
+    std::uint32_t option;
+    std::uint8_t reserved[28];
 };
 
 struct SaveDataTransferringMount {

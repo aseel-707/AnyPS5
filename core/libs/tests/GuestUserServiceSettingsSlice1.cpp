@@ -175,6 +175,7 @@ void TestGamePresets(const GuardedPage& guard) {
     Require(sceUserServiceSetGamePresets(user0, &presets) == USER_SERVICE_OK);
 
     UserServiceGamePresets readBack{};
+    readBack.this_size = sizeof(UserServiceGamePresets);
     Require(sceUserServiceGetGamePresets(user0, &readBack) == USER_SERVICE_OK);
     Require(readBack.this_size == sizeof(UserServiceGamePresets));
     Require(readBack.difficulty == 3);

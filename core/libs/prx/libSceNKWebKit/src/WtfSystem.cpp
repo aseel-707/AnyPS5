@@ -41,7 +41,6 @@
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
-#include "prx/libc/include/GuestFilesystemPrimitives.hpp"
 #include <algorithm>
 #include <type_traits>
 #include <vector>
@@ -135,7 +134,7 @@ struct FileHandleGuard {
     int handle = -1;
 
     ~FileHandleGuard() {
-        if (handle >= 0) {
+        if (handle != -1) {
             try {
                 close_nid_postfix(handle);
             } catch (...) {
@@ -240,9 +239,7 @@ bool APS5_VABI _ZN3WTF14FileSystemImpl14MappedFileData13mapFileHandleEiNS0_12Fil
     const WTF::MappedFileData previous = ReadGuestValue(self, __func__);
     if (handle == -1) return false;
     FileStat status{};
-    if (_fstat_nid_postfix(handle, &status) != 0 ||
-        GuestFilesystem::TypeOfMode(status.st_mode) != GuestFilesystem::TypeRegular ||
-        status.st_size < 0 ||
+    if (_fstat_nid_postfix(handle, &status) != 0 || status.st_size < 0 ||
         static_cast<std::uint64_t>(status.st_size) > std::numeric_limits<unsigned>::max()) return false;
     const auto size = static_cast<unsigned>(status.st_size);
     if (!size) return true;
@@ -268,17 +265,10 @@ void APS5_VABI _ZN3WTF14FileSystemImpl14MappedFileDataC1ERKNS_6StringENS0_14Mapp
     if (!GuestCopyIn_nid_no_patch(&previousSuccess, &success, sizeof(previousSuccess)))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     const String hostPath = CopyGuestStringToHost(&path, __func__);
-    const auto representation = _ZNK3WTF6String4utf8ENS_14ConversionModeE(&hostPath, 0);
-    FileHandleGuard file{representation.buffer
-        ? open_nid_postfix(
-              reinterpret_cast<const char*>(representation.buffer + 1),
-              SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NONBLOCK,
-              0666)
-        : -1};
+    FileHandleGuard file{_ZN3WTF14FileSystemImpl8openFileERKNS_6StringENS0_12FileOpenModeENS0_20FileAccessPermissionEb(hostPath, 0, true, false)};
     MappedDataGuard guard{};
-    const bool ok = file.handle >= 0 &&
-        _ZN3WTF14FileSystemImpl14MappedFileData13mapFileHandleEiNS0_12FileOpenModeENS0_14MappedFileModeE(&guard.mapped, file.handle, 0, mapMode);
-    if (file.handle >= 0) _ZN3WTF14FileSystemImpl9closeFileERi(file.handle);
+    const bool ok = _ZN3WTF14FileSystemImpl14MappedFileData13mapFileHandleEiNS0_12FileOpenModeENS0_14MappedFileModeE(&guard.mapped, file.handle, 0, mapMode);
+    _ZN3WTF14FileSystemImpl9closeFileERi(file.handle);
     PublishMappedResult(self, previousSelf, guard, &success, ok, previousSuccess, __func__);
 }
 

@@ -1826,9 +1826,10 @@ struct FontDrawupPoolHeader {
 static_assert(sizeof(FontDrawupPoolHeader) == offsetof(FontDrawupPool, entries));
 
 struct ScopedPoolMutex {
-    PthreadMutex pinned = nullptr;
+    PthreadMutex* locked = nullptr;
+    PthreadMutex handle = nullptr;
     ~ScopedPoolMutex() {
-        if (pinned != nullptr) CheckedPthreadMutexUnlock_nid_no_patch(pinned);
+        if (locked != nullptr) scePthreadMutexUnlock(locked);
     }
 };
 
@@ -1868,9 +1869,14 @@ int PopulatePoolUsage(FontDrawupPool* pool, FontGraphicsMemoryUsage& out) {
     ScopedPoolMutex guard{};
     if (mutex != nullptr) {
         if (!IsObject(mutex)) return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
-        if (CheckedPthreadMutexTimedlock_nid_no_patch(mutex, PoolMutexTimeoutUsec, &guard.pinned) != 0) {
+        PthreadMutex current = nullptr;
+        if (!SafeCopyIn(current, mutex)) return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
+        if (reinterpret_cast<std::uintptr_t>(current) <= 2) return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
+        if (scePthreadMutexTimedlock(mutex, PoolMutexTimeoutUsec) != 0) {
             return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
         }
+        guard.locked = mutex;
+        if (!SafeCopyIn(guard.handle, mutex)) return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
     }
     FontDrawupPoolHeader header{};
     if (!SafeCopyIn(header, reinterpret_cast<const FontDrawupPoolHeader*>(pool))) {
@@ -1881,7 +1887,7 @@ int PopulatePoolUsage(FontDrawupPool* pool, FontGraphicsMemoryUsage& out) {
     }
     if (mutex != nullptr) {
         PthreadMutex currentHandle = nullptr;
-        if (!SafeCopyIn(currentHandle, mutex) || currentHandle != guard.pinned) {
+        if (!SafeCopyIn(currentHandle, mutex) || currentHandle != guard.handle) {
             return FONT_GRAPHICS_ERROR_INVALID_DEVICE;
         }
     }

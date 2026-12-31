@@ -84,7 +84,8 @@ private:
 };
 
 void Collect() {
-    CollectEgl_nid_no_patch();
+    std::erase_if(contexts, [](const auto& item) { return item.second->deleted && item.second.use_count() == 1; });
+    std::erase_if(surfaces, [](const auto& item) { return item.second->deleted && item.second.use_count() == 1; });
 }
 
 }

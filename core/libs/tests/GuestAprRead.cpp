@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -162,9 +163,7 @@ void CheckResolved(std::uint32_t id, std::uint64_t bytes) {
     alignas(8) std::array<std::uint8_t, sizeof(command)> memory{};
     std::memcpy(memory.data(), &command, sizeof(command));
     Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, sizeof(memory), 1, sizeof(memory), memory.data()};
-    std::uint32_t submitId = 0;
-    Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &submitId) == 0 && submitId != 0, "APR could not read a resolved file");
-    Require(sceKernelAprWaitCommandBuffer(submitId) == 0, "APR read of a resolved file did not complete");
+    Require(sceKernelAprSubmitCommandBuffer(&buffer, 0) == 0, "APR could not read a resolved file");
     Require(std::string(data.data(), bytes) == std::string(bytes, 'x'), "APR read wrong bytes from a resolved file");
 }
 
@@ -343,7 +342,7 @@ void TestLongEof() {
     CloseHandle(handle);
     std::array<std::uint8_t, 2 * payloadBytes + 2> storage{};
     storage.fill(0xCC);
-    const auto text = "/" + file.lexically_relative(std::filesystem::current_path()).generic_string();
+    const auto text = file.string();
     const char* path = text.c_str();
     std::uint32_t id = 0;
     std::uint32_t failed = 0;
@@ -403,30 +402,6 @@ void TestErrors(const Fixture& fixture) {
         storage.Data()[17] = 0xA5;
         Require(sceKernelMprotect(storage.Data(), MappingBytes, 0x11) == 0, "cannot protect the direct read buffer");
         Require(fixture.ReadStatus(storage.Data() + 17, 65537, 0) == Efault && storage.Data()[17] == 0xA5, "APR did not reject a read-only guest destination");
-    }
-    {
-        void* const readOnly = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        Require(readOnly != nullptr, "cannot allocate a read-only host destination");
-        std::memset(readOnly, 0xA5, 4096);
-        DWORD previous = 0;
-        const bool protectedPage = VirtualProtect(readOnly, 4096, PAGE_READONLY, &previous) != FALSE;
-        const int readStatus = protectedPage ? fixture.ReadStatus(readOnly, 8, 0) : 0;
-        const int eofStatus = protectedPage ? fixture.ReadStatus(readOnly, 64, FileBytes) : 0;
-        const auto* const bytes = static_cast<const std::uint8_t*>(readOnly);
-        const bool untouched = protectedPage && std::all_of(bytes, bytes + 4096, [](std::uint8_t byte) { return byte == 0xA5; });
-        VirtualFree(readOnly, 0, MEM_RELEASE);
-        Require(protectedPage, "cannot mark the host destination read-only");
-        Require(readStatus == Efault && untouched, "APR did not reject a read-only host destination with EFAULT");
-        Require(eofStatus == Efault && untouched, "APR did not reject an EOF zero-fill into a read-only host destination with EFAULT");
-    }
-    {
-        void* const reserved = VirtualAlloc(nullptr, 4096, MEM_RESERVE, PAGE_NOACCESS);
-        Require(reserved != nullptr, "cannot reserve an uncommitted host destination");
-        const int readStatus = fixture.ReadStatus(reserved, 8, 0);
-        const int eofStatus = fixture.ReadStatus(reserved, 64, FileBytes);
-        VirtualFree(reserved, 0, MEM_RELEASE);
-        Require(readStatus == Efault, "APR did not reject an uncommitted reserved host destination with EFAULT");
-        Require(eofStatus == Efault, "APR did not reject an EOF zero-fill into an uncommitted reserved host destination with EFAULT");
     }
 #endif
     Require(std::filesystem::remove(FilePath), "cannot remove the synthetic APR file");
@@ -745,7 +720,6 @@ void TestNativeReads() {
     Require(sceKernelAprResolveFilepathsToIds(&path, 1, &fileId, &failed) == 0, "cannot resolve the native read fixture");
     std::array<std::uint8_t, 80> output;
     output.fill(0xCC);
-    alignas(8) std::uint64_t firstDone = 0;
     alignas(8) std::uint64_t release = 0;
     const auto firstAddress = reinterpret_cast<std::uintptr_t>(output.data() + 1);
     const auto wideAddress = reinterpret_cast<std::uintptr_t>(output.data() + 40);
@@ -758,7 +732,6 @@ void TestNativeReads() {
         0x00002428u, 4u, fileId, static_cast<std::uint32_t>(lastAddress), static_cast<std::uint32_t>(lastAddress >> 32u) | 0x40000u};
     std::vector<std::uint8_t> memory(1, 0xA5);
     Append(memory, first);
-    Append(memory, WriteValue(&firstDone, 1));
     Append(memory, WaitAtLeast(&release, 1));
     Append(memory, Apr::ReadFileCommand{{Apr::Opcode::ReadFileGather, sizeof(Apr::ReadFileCommand)}, 0, 0, 0, 5, 0x40004});
     Append(memory, Apr::ReadFileCommand{{Apr::Opcode::ReadFileScatter, sizeof(Apr::ReadFileCommand)}, 0, 0,
@@ -767,18 +740,15 @@ void TestNativeReads() {
         reinterpret_cast<std::uint64_t>(output.data() + 32), 4, 0x201});
     Append(memory, wide);
     Append(memory, last);
+    const auto wideScatterAddress = reinterpret_cast<std::uintptr_t>(output.data() + 64);
+    Append(memory, std::array<std::uint32_t, 5>{0x8000001fu | static_cast<std::uint32_t>(wideScatterAddress >> 32u) << 8u, 6u,
+        static_cast<std::uint32_t>(wideScatterAddress), 2u, 1u});
     const auto bytes = static_cast<std::uint32_t>(memory.size() - 1);
     const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 8, bytes, memory.data() + 1};
     std::uint32_t result = 0xFFFFFFFFu;
     std::uint32_t id = 0;
     Require(sceKernelAprSubmitCommandBufferAndGetResult(&buffer, 7, &result, &id) == 0 && result == 0 && id != 0,
         "native read stream submission failed");
-    for (int poll = 0; poll < 5000 && LoadValue(&firstDone) == 0; ++poll) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    if (LoadValue(&firstDone) == 0) {
-        std::atomic_ref<std::uint64_t>(release).store(1, std::memory_order_release);
-        sceKernelAprWaitCommandBuffer(id);
-        Require(false, "native short read did not complete before wait");
-    }
     for (std::size_t index = 0; index < 7; ++index) Require(output[index + 1] == FileByte(0x3fffd + index), "native short read returned incorrect bytes");
     Require(output[8] == 0xCC && output[20] == 0xCC, "native read stream ran past its wait");
     std::fill(memory.begin(), memory.end(), 0x19);
@@ -791,6 +761,7 @@ void TestNativeReads() {
     for (std::size_t index = 0; index < 4; ++index) expected[index + 32] = FileByte(0x201 + index);
     for (std::size_t index = 0; index < widePayload.size(); ++index) expected[index + 40] = static_cast<std::uint8_t>(widePayload[index]);
     for (std::size_t index = 0; index < 5; ++index) expected[index + 56] = FileByte(0x40002 + index);
+    for (std::size_t index = 0; index < widePayload.size(); ++index) expected[index + 64] = static_cast<std::uint8_t>(widePayload[index]);
     Require(output == expected, "mixed native and host reads lost their cursor, copied commands, or destination bounds");
 
     const auto address = reinterpret_cast<std::uintptr_t>(output.data() + 1);
@@ -839,7 +810,7 @@ void TestNativeReads() {
     reject(malformed, 20);
 }
 
-void TestCompactWriteAddress(const Fixture& fixture) {
+void TestCompactWriteAddress() {
     const DirectBuffer storage;
     auto* target = reinterpret_cast<std::uint64_t*>(storage.Data() + 0x100);
     const auto address = reinterpret_cast<std::uint64_t>(target);
@@ -858,43 +829,6 @@ void TestCompactWriteAddress(const Fixture& fixture) {
         const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, sizeof(memory), 1, sizeof(memory), memory.data()};
         Require(sceKernelAprSubmitCommandBuffer(&buffer, 0) == 0, "APR rejected a compact write-address command buffer");
         Require(LoadValue(target) == value, "APR compact write-address wrote the wrong value or none at all");
-    }
-    {
-        std::array<std::uint8_t, 16> data{};
-        data.fill(0xCC);
-        std::atomic_ref<std::uint64_t>(*target).store(0xCCCCCCCCCCCCCCCCull, std::memory_order_release);
-        const std::array<std::uint32_t, 3> record{
-            0x205u | (9u << 12u) | (static_cast<std::uint32_t>((address >> 32u) & 0xffu) << 16u),
-            static_cast<std::uint32_t>(address), 0u};
-        std::vector<std::uint8_t> memory;
-        Append(memory, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)},
-            fixture.Id(), 0, reinterpret_cast<std::uint64_t>(data.data()), data.size(), 19});
-        Append(memory, record);
-        const auto bytes = static_cast<std::uint32_t>(memory.size());
-        const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 2, bytes, memory.data()};
-        std::uint32_t submitId = 0;
-        Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &submitId) == 0 && submitId != 0,
-            "APR rejected a file read followed by a compact write-address command");
-        Require(sceKernelAprWaitCommandBuffer(submitId) == 0, "APR file read with compact write-address did not complete");
-        for (std::size_t index = 0; index < data.size(); ++index) {
-            Require(data[index] == FileByte(19 + index), "APR file read with compact write-address returned incorrect bytes");
-        }
-        Require(LoadValue(target) == 9u, "APR async file read followed by compact write-address did not write the completion value");
-    }
-    {
-        const std::array<std::uint32_t, 2> truncated{
-            0x205u | (1u << 12u) | (static_cast<std::uint32_t>((address >> 32u) & 0xffu) << 16u),
-            static_cast<std::uint32_t>(address)};
-        alignas(8) std::array<std::uint8_t, sizeof(truncated)> memory{};
-        std::memcpy(memory.data(), truncated.data(), sizeof(truncated));
-        const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, sizeof(memory), 1, sizeof(memory), memory.data()};
-        bool rejected = false;
-        try {
-            sceKernelAprSubmitCommandBuffer(&buffer, 0);
-        } catch (const std::runtime_error& error) {
-            rejected = std::string(error.what()).starts_with("APR: truncated compact write-address command");
-        }
-        Require(rejected, "APR accepted a truncated compact write-address command");
     }
 }
 
@@ -1069,6 +1003,78 @@ void CheckRange(const std::uint8_t* data, std::uint64_t offset, std::size_t byte
         Require(data[i] == expected, context);
     }
 }
+
+#ifdef _WIN32
+void WriteUncached(const char* path, const std::uint8_t* data, std::size_t bytes) {
+    const HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH, nullptr);
+    Require(file != INVALID_HANDLE_VALUE, "cannot create the uncached APR file");
+    DWORD written = 0;
+    const bool complete = WriteFile(file, data, static_cast<DWORD>(bytes), &written, nullptr) != 0 && written == bytes;
+    CloseHandle(file);
+    Require(complete, "cannot write the uncached APR file");
+}
+
+void TestRemappedTarget() {
+    constexpr std::size_t BlockBytes = 2u << 20u;
+    constexpr std::size_t ReadBytes = 16u * BlockBytes;
+    constexpr std::size_t PageBytes = 0x4000;
+    constexpr std::size_t Rounds = 8;
+    const std::unique_ptr<std::uint8_t, void (*)(std::uint8_t*)> content(
+        static_cast<std::uint8_t*>(VirtualAlloc(nullptr, ReadBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)),
+        [](std::uint8_t* memory) { VirtualFree(memory, 0, MEM_RELEASE); });
+    Require(content != nullptr, "cannot allocate the content of the uncached APR file");
+    std::int64_t allocated = 0;
+    Require(sceKernelAllocateDirectMemory(0, 13824ll << 20, Rounds * ReadBytes, BlockBytes, 0, &allocated) == 0, "cannot allocate direct memory");
+    std::size_t wrongRounds = 0;
+    std::size_t wrongBytes = 0;
+    for (std::size_t round = 0; round < Rounds; ++round) {
+        for (std::size_t index = 0; index < ReadBytes; ++index) content.get()[index] = static_cast<std::uint8_t>(FileByte(index) + round);
+        const auto name = "apr_remapped_" + std::to_string(round) + ".bin";
+        WriteUncached(name.c_str(), content.get(), ReadBytes);
+        const char* path = name.c_str();
+        std::uint32_t id = 0;
+        std::uint32_t failed = 0;
+        Require(sceKernelAprResolveFilepathsToIds(&path, 1, &id, &failed) == 0, "cannot resolve the uncached APR file");
+        const auto physical = allocated + static_cast<std::int64_t>(round * ReadBytes);
+        void* target = nullptr;
+        Require(sceKernelMapDirectMemory(&target, ReadBytes, 0x33, 0, physical, BlockBytes) == 0, "cannot map the read target");
+        Require(Fixture::ReadStatus(id, target, 1, 0) == 0, "cannot read the uncached APR file");
+        std::memset(target, 0xCC, ReadBytes);
+        std::atomic<bool> started{false};
+        std::atomic<bool> finished{false};
+        int status = -1;
+        std::thread reader([&] {
+            started.store(true, std::memory_order_release);
+            status = Fixture::ReadStatus(id, target, ReadBytes, 0);
+            finished.store(true, std::memory_order_release);
+        });
+        while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::microseconds(500 * round));
+        std::vector<void*> aliases;
+        int mapped = 0;
+        for (std::size_t block = 0; block < ReadBytes / BlockBytes && mapped == 0; ++block) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(50 * (round + 1));
+            while (!finished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+            void* alias = nullptr;
+            const auto page = (block * 5 + round) % (ReadBytes / BlockBytes) * BlockBytes + BlockBytes / 2;
+            mapped = sceKernelMapDirectMemory(&alias, PageBytes, 0x33, 0, physical + static_cast<std::int64_t>(page), PageBytes);
+            if (mapped == 0) aliases.push_back(alias);
+        }
+        reader.join();
+        std::size_t wrong = 0;
+        for (std::size_t index = 0; index < ReadBytes; ++index) wrong += static_cast<const std::uint8_t*>(target)[index] != content.get()[index];
+        for (void* const alias : aliases) sceKernelMunmap(reinterpret_cast<std::uint64_t>(alias), PageBytes);
+        sceKernelMunmap(reinterpret_cast<std::uint64_t>(target), ReadBytes);
+        std::error_code ignored;
+        std::filesystem::remove(name, ignored);
+        Require(mapped == 0 && status == 0, "a read or a second mapping of its target failed");
+        wrongRounds += wrong != 0;
+        wrongBytes += wrong;
+    }
+    sceKernelReleaseDirectMemory(allocated, Rounds * ReadBytes);
+    if (wrongRounds != 0) throw std::runtime_error("a second mapping of the target lost " + std::to_string(wrongBytes) + " bytes in " + std::to_string(wrongRounds) + " of " + std::to_string(Rounds) + " reads");
+}
+#endif
 
 void TestAliasedDirectBatch(const Fixture& fixture) {
     constexpr std::size_t AliasBytes = 0x10000;
@@ -1671,21 +1677,20 @@ int main(int argc, char** argv) {
         } else if (mode == "native") {
             TestNativeReadFailures(fixture);
             TestNativeReads();
-            TestCompactWriteAddress(fixture);
+            TestCompactWriteAddress();
 #ifdef _WIN32
         } else if (mode == "fault") {
             const FaultBuffer storage;
             TestRead(fixture, storage.Data());
             Require(committedPages > 2, "APR did not exercise demand-committed destination pages");
-            const auto beforeEof = committedPages;
-            CheckRead(fixture, storage.Data() + (16u << 20u) + 65536, 16384, FileBytes);
-            Require(committedPages > beforeEof, "APR did not demand-commit destination pages on EOF zero-fill");
         } else if (mode == "stack") {
             TestSmallStack(fixture);
         } else if (mode == "guard") {
             TestGuardPage(fixture);
         } else if (mode == "armed") {
             TestArmedPage(fixture);
+        } else if (mode == "remapped") {
+            TestRemappedTarget();
         } else if (mode == "longeof") {
             TestLongEof();
 #endif

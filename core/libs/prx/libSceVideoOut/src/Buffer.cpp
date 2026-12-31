@@ -1,7 +1,7 @@
-#include "prx/libSceVideoOut/include/Buffer.hpp"
 #include "prx/libSceVideoOut/include/InventoryExports.hpp"
-#include <array>
+#include "prx/libSceVideoOut/include/Buffer.hpp"
 #include <atomic>
+#include <array>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -14,6 +14,7 @@
 #include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HmdOutput.hpp"
 
 AgcDriver::DisplayBuffer DescribeVideoOutBuffer(const VideoOutBuffer& buffer, const BufferAttributeGroup& group) {
     const auto& attribute = group.attribute;
@@ -54,6 +55,16 @@ AgcDriver::DisplayBuffer DescribeBufferMemory(const VideoOutBuffer& buffer, Buff
     return DescribeVideoOutBuffer(buffer, group);
 }
 
+void PublishHmdBuffers(const VideoOutConfig& cfg, int setIndex) {
+    const auto& group = cfg.groups[setIndex];
+    if (!group.hmd2) return;
+    for (std::uint32_t index = 0; index < cfg.buffers.size(); ++index) {
+        if (cfg.buffers[index].groupIndex != setIndex) continue;
+        const auto display = DescribeVideoOutBuffer(cfg.buffers[index], group);
+        if (!AgcDriverHmdRegisterBuffer_nid_no_patch(index, &display)) throw std::runtime_error("VideoOut: the headset has no slot for buffer " + std::to_string(index));
+    }
+}
+
 int CommitBufferGroup(const std::string& function, VideoOutConfig& cfg, int setIndex, int bufferIndexStart, const VideoOutBuffers* buffers, int bufferNum, const BufferAttributeGroup& group) {
     std::unique_lock lock(cfg.mutex);
     cfg.Check();
@@ -83,15 +94,16 @@ int CommitBufferGroup(const std::string& function, VideoOutConfig& cfg, int setI
         AgcDriverCheckGuestMemory_nid_postfix(buffers[i].data, AgcDriverDisplayBufferSize_nid_postfix(display), display.alignment);
     }
     cfg.groups[setIndex] = group;
-    cfg.buffersEverRegistered = true;
     cfg.width = group.attribute.width;
     cfg.height = group.attribute.height;
     for (int i = 0; i < bufferNum; i++) {
         cfg.buffers[bufferIndexStart + i] = registered[i];
+        cfg.buffersEverRegistered.set(bufferIndexStart + i);
         auto& label = cfg.bufferLabels[bufferIndexStart + i];
         AgcDriverStoreGuestLabel_nid_postfix(&label, 0);
     }
     if (group.ps4) cfg.ps4 = true;
+    PublishHmdBuffers(cfg, setIndex);
     return setIndex;
 }
 
@@ -120,9 +132,9 @@ extern "C" {
 
 int APS5_VABI sceVideoOutGetBufferLabelAddress(int handle, uintptr_t* address) try {
     if (address == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
-    auto* driver = VideoOutDriver::TryGet();
-    auto cfg = driver != nullptr ? driver->TryGetConfig(handle) : nullptr;
-    if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    auto& driver = VideoOutDriver::Get();
+    if (!driver.HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    auto cfg = driver.GetConfig(handle);
     std::lock_guard lock(cfg->mutex);
     cfg->CheckAlive();
     if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
@@ -140,6 +152,8 @@ uintptr_t VideoOutBufferLabelAddress_nid_postfix(int handle) {
 }
 
 int APS5_VABI sceVideoOutDriverGetBufferLabelAddress(int handle, std::uintptr_t* address) {
+    if (address == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (VideoOutDriver::TryGet() == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     return sceVideoOutGetBufferLabelAddress(handle, address);
 }
 
@@ -223,6 +237,7 @@ void APS5_VABI sceVideoOutRemoveBufferAttributeOption(VideoOutBufferAttribute2* 
 
 int APS5_VABI sceVideoOutRegisterBuffers2(int handle, int setIndex, int bufferIndexStart, const VideoOutBuffers* buffers, int bufferNum, const VideoOutBufferAttribute2* attribute, int category, void* option) try {
     if (handle <= 0 || handle >= VIDEO_OUT_NUM_MAX) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (handle == VIDEO_OUT_HMD_HANDLE && !VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
     if (cfg == nullptr) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
@@ -240,7 +255,8 @@ int APS5_VABI sceVideoOutRegisterBuffers2(int handle, int setIndex, int bufferIn
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_VALUE");
     }
     if (bufferIndexStart + bufferNum > VIDEO_OUT_BUFFER_NUM_MAX) return VIDEO_OUT_ERROR_INVALID_VALUE;
-    if (category != VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED && category != VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_COMPRESSED) {
+    const bool hmdCategory = category == VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_HMD2 && cfg->busType == VIDEO_OUT_BUS_TYPE_HMD2_MAIN;
+    if (!hmdCategory && category != VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED && category != VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_COMPRESSED) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_CATEGORY");
     }
     VideoOutBufferAttribute2 attributeValue{};
@@ -251,10 +267,22 @@ int APS5_VABI sceVideoOutRegisterBuffers2(int handle, int setIndex, int bufferIn
     if (!GuestPtr<const VideoOutBuffers>(buffers).CopyIn(bufferValues.data(), static_cast<std::size_t>(bufferNum))) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
     }
+    if (hmdCategory) {
+        for (int i = 0; i < bufferNum; ++i) {
+            std::array<std::uint64_t, 2> pair{};
+            std::uint64_t record = 0;
+            if (!GuestPtr<const std::uint64_t>(bufferValues[i].data).CopyIn(pair.data(), pair.size()) || pair[1] != 2
+                || !GuestPtr<const std::uint64_t>(reinterpret_cast<const void*>(pair[0])).CopyIn(&record, 1)) {
+                throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
+            }
+            bufferValues[i].data = reinterpret_cast<const void*>(record >> 24);
+        }
+    }
     BufferAttributeGroup group{};
     group.attribute = attributeValue;
-    group.category = category;
+    group.category = hmdCategory ? VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED : category;
     group.occupied = true;
+    group.hmd2 = hmdCategory;
     const int committed = CommitBufferGroup(__func__, *cfg, setIndex, bufferIndexStart, bufferValues.data(), bufferNum, group);
     return committed < 0 ? committed : 0;
 } catch (const ProcessShutdown&) {
@@ -397,6 +425,9 @@ int APS5_VABI sceVideoOutSubmitChangeBufferAttribute2(int handle, int setIndex, 
         AgcDriverCheckGuestMemory_nid_postfix(reinterpret_cast<const void*>(display.address), AgcDriverDisplayBufferSize_nid_postfix(display), display.alignment);
     }
     cfg->groups[setIndex] = group;
+    PublishHmdBuffers(*cfg, setIndex);
+    lock.unlock();
+    if (group.hmd2) AgcDriverHmdWaitUnused_nid_no_patch();
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
@@ -420,12 +451,17 @@ int APS5_VABI sceVideoOutUnregisterBuffers(int handle, int setIndex) try {
         if (cfg->buffers[i].groupIndex == setIndex && cfg->bufferPending[i] != 0) throw std::runtime_error("VideoOut: cannot unregister a buffer with a pending flip");
     }
     if (shown >= 0 && shown < VIDEO_OUT_BUFFER_NUM_MAX && cfg->buffers[shown].groupIndex == setIndex) cfg->shownBufferUnregistered = true;
+    const bool hmd2 = cfg->groups[setIndex].hmd2;
     cfg->groups[setIndex] = BufferAttributeGroup{};
-    for (auto& buf : cfg->buffers) {
+    for (std::uint32_t index = 0; index < cfg->buffers.size(); ++index) {
+        auto& buf = cfg->buffers[index];
         if (buf.groupIndex == setIndex) {
             buf = VideoOutBuffer{};
+            if (hmd2) AgcDriverHmdUnregisterBuffer_nid_no_patch(index);
         }
     }
+    lock.unlock();
+    if (hmd2) AgcDriverHmdWaitUnused_nid_no_patch();
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();

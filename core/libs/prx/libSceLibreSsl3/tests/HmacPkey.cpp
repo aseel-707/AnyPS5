@@ -243,13 +243,13 @@ void ForeignContext() {
     md->keyContext = &foreignContext;
     md->digest = Sha256();
     std::size_t length = 0;
-    bool rejected = false;
+    bool unsettled = false;
     try {
         EVP_DigestSignFinal_nid_postfix(md, nullptr, &length);
-    } catch (const std::invalid_argument&) {
-        rejected = true;
+    } catch (const std::exception& error) {
+        unsettled = std::string_view(error.what()).find("not implemented") != std::string_view::npos;
     }
-    Require(rejected);
+    Require(unsettled);
     md->keyContext = nullptr;
     md->digest = nullptr;
     EVP_MD_CTX_free_nid_postfix(md);

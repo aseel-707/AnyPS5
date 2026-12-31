@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <string>
 #include <utility>
 #include "NpUniversalDataSystem.hpp"
@@ -26,78 +27,65 @@ Owned<NpUniversalDataSystemEvent>& PublicEvents();
 
 namespace {
 
-NpUniversalDataSystemEventPropertyObject* ValueFindObject(Uds::Value& value, const void* target);
+bool ValueHoldsObject(const Uds::Value& value, const void* target);
 
-NpUniversalDataSystemEventPropertyObject* ObjectFindObject(NpUniversalDataSystemEventPropertyObject* object, const void* target) {
-    if (object == target) return object;
-    for (auto& [key, value] : object->properties) {
-        if (auto* found = ValueFindObject(value, target)) return found;
+bool ObjectHoldsObject(const NpUniversalDataSystemEventPropertyObject* object, const void* target) {
+    if (object == target) return true;
+    for (const auto& [key, value] : object->properties) {
+        if (ValueHoldsObject(value, target)) return true;
     }
-    return nullptr;
+    return false;
 }
 
-NpUniversalDataSystemEventPropertyObject* ArrayFindObject(NpUniversalDataSystemEventPropertyArray* array, const void* target) {
-    for (auto& value : array->values) {
-        if (auto* found = ValueFindObject(value, target)) return found;
+bool ArrayHoldsObject(const NpUniversalDataSystemEventPropertyArray* array, const void* target) {
+    for (const auto& value : array->values) {
+        if (ValueHoldsObject(value, target)) return true;
     }
-    return nullptr;
+    return false;
 }
 
-NpUniversalDataSystemEventPropertyObject* ValueFindObject(Uds::Value& value, const void* target) {
-    if (auto* object = std::get_if<std::shared_ptr<NpUniversalDataSystemEventPropertyObject>>(&value)) {
-        return ObjectFindObject(object->get(), target);
+bool ValueHoldsObject(const Uds::Value& value, const void* target) {
+    if (const auto* object = std::get_if<std::shared_ptr<NpUniversalDataSystemEventPropertyObject>>(&value)) {
+        return ObjectHoldsObject(object->get(), target);
     }
-    if (auto* array = std::get_if<std::shared_ptr<NpUniversalDataSystemEventPropertyArray>>(&value)) {
-        return ArrayFindObject(array->get(), target);
+    if (const auto* array = std::get_if<std::shared_ptr<NpUniversalDataSystemEventPropertyArray>>(&value)) {
+        return ArrayHoldsObject(array->get(), target);
     }
-    return nullptr;
+    return false;
 }
 
 }
 
 namespace Uds {
 
-NpUniversalDataSystemEventPropertyObject* FindPublicObject(const void* target) {
-    if (target == nullptr) return nullptr;
+bool PublicObjectIsLive(const void* target) {
     NotifyEventPropertyCheckpoint(EventPropertyCheckpoint::TraversalBegin);
-    NpUniversalDataSystemEventPropertyObject* found = nullptr;
-    PublicEventPropertyObjects().ForEach([&](auto* root) {
-        if (found == nullptr) found = ObjectFindObject(root, target);
+    bool found = false;
+    PublicEventPropertyObjects().ForEach([&](const auto* root) {
+        if (!found && ObjectHoldsObject(root, target)) found = true;
     });
-    if (found == nullptr) {
-        PublicEventPropertyArrays().ForEach([&](auto* root) {
-            if (found == nullptr) found = ArrayFindObject(root, target);
+    if (!found) {
+        PublicEventPropertyArrays().ForEach([&](const auto* root) {
+            if (!found && ArrayHoldsObject(root, target)) found = true;
         });
     }
-    if (found == nullptr) {
-        PublicEvents().ForEach([&](auto* root) {
-            if (found == nullptr) found = ObjectFindObject(&root->properties, target);
+    if (!found) {
+        PublicEvents().ForEach([&](const auto* root) {
+            if (!found && ObjectHoldsObject(&root->properties, target)) found = true;
         });
     }
     NotifyEventPropertyCheckpoint(EventPropertyCheckpoint::TraversalEnd);
     return found;
 }
 
-bool PublicObjectIsLive(const void* target) {
-    return FindPublicObject(target) != nullptr;
-}
-
 }
 
 namespace {
 
-int resolveTargetAndKey(
-    NpUniversalDataSystemEventPropertyObject* object,
-    const char* key,
-    NpUniversalDataSystemEventPropertyObject*& target,
-    std::string& copiedKey,
-    const char* funcName)
-{
-    target = Uds::FindPublicObject(object);
-    if (target == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_OBJECT;
-    if (key == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_KEY;
-    Uds::CopyGuestStringChecked(key, copiedKey, funcName);
-    if (copiedKey.empty()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_KEY;
+int checkTarget(const NpUniversalDataSystemEventPropertyObject* object, const char* key, std::string& name) {
+    if (object == nullptr || !Uds::PublicObjectIsLive(object)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_OBJECT;
+    if (const int error = Uds::CopyText(key, name, SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_KEY); error != 0) return error;
+    if (name.empty()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_KEY;
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -109,15 +97,12 @@ int APS5_VABI sceNpUniversalDataSystemCreateEventPropertyObject(NpUniversalDataS
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (new_object == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
-    if (!Uds::GuestWritablePreservingErrno(new_object, sizeof(*new_object))) {
-        return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
-    }
     auto* created = Uds::PublicEventPropertyObjects().Adopt(std::make_unique<NpUniversalDataSystemEventPropertyObject>());
-    Uds::RollbackGuard releaseCreated([created] { Uds::PublicEventPropertyObjects().Release(created); });
-    if (!Uds::GuestCopyOutPreservingErrno(new_object, &created, sizeof(created))) {
+    const bool copied = GuestCopyOut_nid_no_patch(new_object, &created, sizeof(created));
+    if (!copied) {
+        Uds::PublicEventPropertyObjects().Release(created);
         return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
     }
-    releaseCreated.Dismiss();
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -133,13 +118,12 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetString(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    NpUniversalDataSystemEventPropertyObject* target = nullptr;
-    std::string copiedKey;
-    if (const int error = resolveTargetAndKey(object, key, target, copiedKey, __func__); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
-    if (value == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE;
-    std::string copiedValue;
-    Uds::CopyGuestStringChecked(value, copiedValue, __func__);
-    target->Set(copiedKey, std::move(copiedValue));
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
+    std::string text;
+    if (const int error = Uds::CopyText(value, text, SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE); error != 0) return error;
+    object->Set(key, std::move(text));
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -148,10 +132,10 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetInt32(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    NpUniversalDataSystemEventPropertyObject* target = nullptr;
-    std::string copiedKey;
-    if (const int error = resolveTargetAndKey(object, key, target, copiedKey, __func__); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
-    target->Set(copiedKey, value);
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
+    object->Set(key, value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -160,10 +144,10 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetUInt32(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    NpUniversalDataSystemEventPropertyObject* target = nullptr;
-    std::string copiedKey;
-    if (const int error = resolveTargetAndKey(object, key, target, copiedKey, __func__); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
-    target->Set(copiedKey, value);
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
+    object->Set(key, value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -172,10 +156,10 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetInt64(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    NpUniversalDataSystemEventPropertyObject* target = nullptr;
-    std::string copiedKey;
-    if (const int error = resolveTargetAndKey(object, key, target, copiedKey, __func__); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
-    target->Set(copiedKey, value);
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
+    object->Set(key, value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -184,10 +168,10 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetUInt64(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    NpUniversalDataSystemEventPropertyObject* target = nullptr;
-    std::string copiedKey;
-    if (const int error = resolveTargetAndKey(object, key, target, copiedKey, __func__); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
-    target->Set(copiedKey, value);
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
+    object->Set(key, value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -196,10 +180,10 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetFloat32(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    NpUniversalDataSystemEventPropertyObject* target = nullptr;
-    std::string copiedKey;
-    if (const int error = resolveTargetAndKey(object, key, target, copiedKey, __func__); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
-    target->Set(copiedKey, value);
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
+    object->Set(key, value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -208,10 +192,10 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetFloat64(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    NpUniversalDataSystemEventPropertyObject* target = nullptr;
-    std::string copiedKey;
-    if (const int error = resolveTargetAndKey(object, key, target, copiedKey, __func__); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
-    target->Set(copiedKey, value);
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
+    object->Set(key, value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -220,10 +204,10 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetBool(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    NpUniversalDataSystemEventPropertyObject* target = nullptr;
-    std::string copiedKey;
-    if (const int error = resolveTargetAndKey(object, key, target, copiedKey, __func__); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
-    target->Set(copiedKey, value);
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
+    object->Set(key, value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -232,13 +216,19 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetBinary(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    NpUniversalDataSystemEventPropertyObject* target = nullptr;
-    std::string copiedKey;
-    if (const int error = resolveTargetAndKey(object, key, target, copiedKey, __func__); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
     if (value == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE;
-    Uds::Binary copied;
-    Uds::CopyGuestBinaryChecked(value, value_size, copied, __func__);
-    target->Set(copiedKey, std::move(copied));
+    Uds::Binary bytes;
+    if (value_size > bytes.max_size()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_OUT_OF_MEMORY;
+    try {
+        bytes.resize(value_size);
+    } catch (const std::bad_alloc&) {
+        return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_OUT_OF_MEMORY;
+    }
+    if (!GuestCopyIn_nid_no_patch(bytes.data(), value, value_size)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE;
+    object->Set(key, std::move(bytes));
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -250,25 +240,17 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetObject(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    NpUniversalDataSystemEventPropertyObject* target = nullptr;
-    std::string copiedKey;
-    if (const int error = resolveTargetAndKey(object, key, target, copiedKey, __func__); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
-    const NpUniversalDataSystemEventPropertyObject* source = nullptr;
-    if (value != nullptr) {
-        source = Uds::FindPublicObject(value);
-        if (source == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_OBJECT;
-    }
-    if (value_ptr != nullptr && !Uds::GuestWritablePreservingErrno(value_ptr, sizeof(*value_ptr))) {
-        return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
-    }
-    auto child = std::make_shared<NpUniversalDataSystemEventPropertyObject>(source != nullptr ? source->Clone() : NpUniversalDataSystemEventPropertyObject{});
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
+    if (value != nullptr && !Uds::PublicObjectIsLive(value)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_OBJECT;
+    auto child = std::make_shared<NpUniversalDataSystemEventPropertyObject>(value != nullptr ? value->Clone() : NpUniversalDataSystemEventPropertyObject{});
     if (value_ptr != nullptr) {
         auto* pointer = child.get();
-        if (!Uds::GuestCopyOutPreservingErrno(value_ptr, &pointer, sizeof(pointer))) {
-            return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
-        }
+        const bool copied = GuestCopyOut_nid_no_patch(value_ptr, &pointer, sizeof(pointer));
+        if (!copied) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
     }
-    target->Set(copiedKey, std::move(child));
+    object->Set(key, std::move(child));
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -280,25 +262,17 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyObjectSetArray(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
-    NpUniversalDataSystemEventPropertyObject* target = nullptr;
-    std::string copiedKey;
-    if (const int error = resolveTargetAndKey(object, key, target, copiedKey, __func__); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
-    const NpUniversalDataSystemEventPropertyArray* source = nullptr;
-    if (value != nullptr) {
-        source = Uds::FindPublicArray(value);
-        if (source == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
-    }
-    if (value_ptr != nullptr && !Uds::GuestWritablePreservingErrno(value_ptr, sizeof(*value_ptr))) {
-        return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
-    }
-    auto child = std::make_shared<NpUniversalDataSystemEventPropertyArray>(source != nullptr ? source->Clone() : NpUniversalDataSystemEventPropertyArray{});
+    std::string name;
+    if (const int error = checkTarget(object, key, name); error != SCE_NP_UNIVERSAL_DATA_SYSTEM_OK) return error;
+    key = name.c_str();
+    if (value != nullptr && !Uds::PublicArrayIsLive(value)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
+    auto child = std::make_shared<NpUniversalDataSystemEventPropertyArray>(value != nullptr ? value->Clone() : NpUniversalDataSystemEventPropertyArray{});
     if (value_ptr != nullptr) {
         auto* pointer = child.get();
-        if (!Uds::GuestCopyOutPreservingErrno(value_ptr, &pointer, sizeof(pointer))) {
-            return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
-        }
+        const bool copied = GuestCopyOut_nid_no_patch(value_ptr, &pointer, sizeof(pointer));
+        if (!copied) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
     }
-    target->Set(copiedKey, std::move(child));
+    object->Set(key, std::move(child));
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 

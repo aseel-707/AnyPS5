@@ -1,6 +1,7 @@
 #include "prx/libSceSrcUtl/include/Api.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -85,6 +86,28 @@ bool IsRate(const std::uint32_t (&rates)[N], std::uint32_t rate) {
     return std::find(std::begin(rates), std::end(rates), rate) != std::end(rates);
 }
 
+template <std::size_t N>
+std::size_t RateIndex(const std::uint32_t (&rates)[N], int rate) {
+    return static_cast<std::size_t>(std::find(std::begin(rates), std::end(rates), static_cast<std::uint32_t>(rate)) - std::begin(rates));
+}
+
+std::array<std::atomic<int>, std::size(SRC_UTILITY_INPUT_RATES) * std::size(SRC_UTILITY_OUTPUT_RATES)> g_delaySamples{};
+
+int ResampleCore(void* handle, std::int32_t inputSamples, const void* inputBuffer, std::int32_t maxOutputSamples, void* outputBuffer, std::uint32_t* outputSamples, bool guestBuffers);
+
+int MeasureDelaySamples(std::uint32_t inputRate, std::uint32_t outputRate, int& delay) {
+    std::vector<std::uint8_t> handle(SRC_UTILITY_HANDLE_SIZE);
+    const std::vector<float> input(inputRate);
+    std::vector<float> output(outputRate);
+    if (const int status = sceSrcUtilityInitialize(1, 0, inputRate, outputRate, handle.data())) return status;
+    const std::unique_ptr<std::uint8_t, decltype(&sceSrcUtilityFinalize)> finalize(handle.data(), &sceSrcUtilityFinalize);
+    std::uint32_t produced = 0;
+    const int status = ResampleCore(handle.data(), static_cast<std::int32_t>(inputRate), input.data(), static_cast<std::int32_t>(outputRate), output.data(), &produced, false);
+    if (status != 0) return status;
+    delay = static_cast<int>(outputRate - produced);
+    return 0;
+}
+
 bool CopyInPreserveErrno(void* dst, const void* src, std::size_t bytes) {
     const int savedErrno = errno;
     const bool ok = GuestCopyIn_nid_no_patch(dst, src, bytes);
@@ -95,13 +118,6 @@ bool CopyInPreserveErrno(void* dst, const void* src, std::size_t bytes) {
 bool CopyOutPreserveErrno(void* dst, const void* src, std::size_t bytes) {
     const int savedErrno = errno;
     const bool ok = GuestCopyOut_nid_no_patch(dst, src, bytes);
-    errno = savedErrno;
-    return ok;
-}
-
-bool WritablePreserveErrno(void* dst, std::size_t bytes) {
-    const int savedErrno = errno;
-    const bool ok = GuestWritable_nid_no_patch(dst, bytes);
     errno = savedErrno;
     return ok;
 }
@@ -203,6 +219,65 @@ int InitializeHandle(void* handle, std::uint32_t ajmContext, bool ownsContext, s
         sceAjmInstanceDestroy(ajmContext, instance);
         return SRC_UTILITY_ERROR_INVALID_HANDLE;
     }
+    return 0;
+}
+
+int ResampleCore(void* handle, std::int32_t inputSamples, const void* inputBuffer, std::int32_t maxOutputSamples, void* outputBuffer, std::uint32_t* outputSamples, bool guestBuffers) {
+    if (!HandleIsInitialized(handle)) return SRC_UTILITY_ERROR_INVALID_HANDLE;
+    if (inputSamples < 0 || maxOutputSamples < 0 || outputSamples == nullptr) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    if ((inputSamples > 0 && inputBuffer == nullptr) || (maxOutputSamples > 0 && outputBuffer == nullptr)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    std::uint32_t state = 0;
+    if (!ReadHandleWord(handle, SRC_UTILITY_STATE_OFFSET, state)) return SRC_UTILITY_ERROR_INVALID_HANDLE;
+    if (state == SRC_UTILITY_STATE_FLUSHED) return SRC_UTILITY_ERROR_FLUSHED;
+
+    std::uint32_t channels = 0;
+    std::uint32_t ajmInstance = 0;
+    std::uint32_t priority = 0;
+    std::uint32_t ajmContext = 0;
+    if (!ReadHandleWord(handle, SRC_UTILITY_CHANNELS_OFFSET, channels) ||
+        !ReadHandleWord(handle, SRC_UTILITY_AJM_INSTANCE_OFFSET, ajmInstance) ||
+        !ReadHandleWord(handle, SRC_UTILITY_PRIORITY_OFFSET, priority) ||
+        !ReadHandleWord(handle, SRC_UTILITY_AJM_CONTEXT_OFFSET, ajmContext)) {
+        return SRC_UTILITY_ERROR_INVALID_HANDLE;
+    }
+    if (channels == 0 || channels > SRC_UTILITY_MAX_CHANNELS) return SRC_UTILITY_ERROR_INVALID_HANDLE;
+
+    const std::size_t frameBytes = static_cast<std::size_t>(channels) * sizeof(float);
+    const std::size_t inBytes = static_cast<std::size_t>(inputSamples) * frameBytes;
+    const std::size_t outBytes = static_cast<std::size_t>(maxOutputSamples) * frameBytes;
+    if (guestBuffers && outBytes > 0 && !ProbeGuestWritable(outputBuffer, outBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    if (guestBuffers && inBytes > 0 && !ProbeGuestReadable(inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    std::vector<std::uint8_t> inLocal;
+    try {
+        inLocal.resize(inBytes);
+    } catch (const std::bad_alloc&) {
+        return SRC_UTILITY_ERROR_INVALID_POINTER;
+    }
+    if (inBytes > 0 && !CopyInPreserveErrno(inLocal.data(), inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    std::vector<std::uint8_t> outLocal;
+    try {
+        outLocal.resize(outBytes);
+    } catch (const std::bad_alloc&) {
+        return SRC_UTILITY_ERROR_INVALID_POINTER;
+    }
+
+    alignas(16) std::array<std::uint8_t, 512> batchBuffer{};
+    AjmBatchInfo batch{};
+    AjmSidebandRunResult sideband{};
+    std::uint32_t batchId = 0;
+    AjmBatchError error{};
+    if (sceAjmBatchInitialize(batchBuffer.data(), batchBuffer.size(), &batch) != 0 ||
+        sceAjmBatchJobRun(&batch, ajmInstance, AJM_SIDEBAND_STREAM, inLocal.data(), inLocal.size(), outLocal.data(), outLocal.size(), &sideband, sizeof(sideband)) != 0 ||
+        sceAjmBatchStart(ajmContext, &batch, EffectivePriority(priority), &error, &batchId) != 0 ||
+        sceAjmBatchWait(ajmContext, batchId, 0xFFFFFFFFu, &error) != 0 ||
+        sideband.status.result != 0) {
+        return SRC_UTILITY_ERROR_AJM;
+    }
+
+    const std::size_t writtenBytes = sideband.stream.outputWritten > 0 ? static_cast<std::size_t>(sideband.stream.outputWritten) : 0u;
+    const std::uint32_t producedSamples = static_cast<std::uint32_t>(writtenBytes / frameBytes);
+    if (writtenBytes > 0 && !CopyOutPreserveErrno(outputBuffer, outLocal.data(), writtenBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
+    if (!CopyOutPreserveErrno(outputSamples, &producedSamples, sizeof(producedSamples))) return SRC_UTILITY_ERROR_INVALID_POINTER;
     return 0;
 }
 
@@ -322,25 +397,21 @@ int APS5_VABI sceSrcUtilityGetAjmContext(const void* handle, std::uint32_t* cont
     return 0;
 }
 
-int APS5_VABI sceSrcUtilityGetDelaySamples(const void* handle, std::uint32_t* delaySamples) {
-    if (handle == nullptr || !HandleIsInitialized(handle)) return SRC_UTILITY_ERROR_INVALID_HANDLE;
-    if (delaySamples == nullptr) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    std::uint32_t state = 0;
-    std::uint32_t ajmInstance = 0;
-    std::uint32_t priority = 0;
-    std::uint32_t ajmContext = 0;
-    if (!ReadHandleWord(handle, SRC_UTILITY_STATE_OFFSET, state) ||
-        !ReadHandleWord(handle, SRC_UTILITY_AJM_INSTANCE_OFFSET, ajmInstance) ||
-        !ReadHandleWord(handle, SRC_UTILITY_PRIORITY_OFFSET, priority) ||
-        !ReadHandleWord(handle, SRC_UTILITY_AJM_CONTEXT_OFFSET, ajmContext)) {
-        return SRC_UTILITY_ERROR_INVALID_HANDLE;
+int APS5_VABI sceSrcUtilityGetDelaySamples(int inputRate, int outputRate) {
+    const std::size_t input = RateIndex(SRC_UTILITY_INPUT_RATES, inputRate);
+    if (input == std::size(SRC_UTILITY_INPUT_RATES)) return SRC_UTILITY_ERROR_INVALID_INPUT_RATE;
+    const std::size_t output = RateIndex(SRC_UTILITY_OUTPUT_RATES, outputRate);
+    if (output == std::size(SRC_UTILITY_OUTPUT_RATES)) return SRC_UTILITY_ERROR_INVALID_OUTPUT_RATE;
+    if (sceKernelIsPs4Process() == 0) {
+        std::int32_t version = 0;
+        if (const int status = sceKernelGetProsperoCompiledSdkVersion(&version)) return status;
     }
-    std::uint32_t delay = 0;
-    const int status = QueryDelaySamples(ajmContext, ajmInstance, priority, delay);
-    if (status != 0) return status;
-    if (state == SRC_UTILITY_STATE_FLUSHED) delay = 0;
-    if (!CopyOutPreserveErrno(delaySamples, &delay, sizeof(delay))) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    return 0;
+    auto& cached = g_delaySamples[input * std::size(SRC_UTILITY_OUTPUT_RATES) + output];
+    if (const int known = cached.load(std::memory_order_relaxed); known != 0) return known - 1;
+    int delay = 0;
+    if (const int status = MeasureDelaySamples(SRC_UTILITY_INPUT_RATES[input], SRC_UTILITY_OUTPUT_RATES[output], delay)) return status;
+    cached.store(delay + 1, std::memory_order_relaxed);
+    return delay;
 }
 
 int APS5_VABI sceSrcUtilityGetHandleSize(std::uint32_t channels, std::uint32_t mode, std::uint32_t input_rate, std::uint32_t output_rate) {
@@ -383,62 +454,7 @@ int APS5_VABI sceSrcUtilityInitializeEx(std::uint32_t* context) {
 }
 
 int APS5_VABI sceSrcUtilityResample(void* handle, std::int32_t inputSamples, const void* inputBuffer, std::int32_t maxOutputSamples, void* outputBuffer, std::uint32_t* outputSamples) {
-    if (!HandleIsInitialized(handle)) return SRC_UTILITY_ERROR_INVALID_HANDLE;
-    if (inputSamples < 0 || maxOutputSamples < 0 || outputSamples == nullptr) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    if ((inputSamples > 0 && inputBuffer == nullptr) || (maxOutputSamples > 0 && outputBuffer == nullptr)) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    std::uint32_t state = 0;
-    if (!ReadHandleWord(handle, SRC_UTILITY_STATE_OFFSET, state)) return SRC_UTILITY_ERROR_INVALID_HANDLE;
-    if (state == SRC_UTILITY_STATE_FLUSHED) return SRC_UTILITY_ERROR_FLUSHED;
-
-    std::uint32_t channels = 0;
-    std::uint32_t ajmInstance = 0;
-    std::uint32_t priority = 0;
-    std::uint32_t ajmContext = 0;
-    if (!ReadHandleWord(handle, SRC_UTILITY_CHANNELS_OFFSET, channels) ||
-        !ReadHandleWord(handle, SRC_UTILITY_AJM_INSTANCE_OFFSET, ajmInstance) ||
-        !ReadHandleWord(handle, SRC_UTILITY_PRIORITY_OFFSET, priority) ||
-        !ReadHandleWord(handle, SRC_UTILITY_AJM_CONTEXT_OFFSET, ajmContext)) {
-        return SRC_UTILITY_ERROR_INVALID_HANDLE;
-    }
-    if (channels == 0 || channels > SRC_UTILITY_MAX_CHANNELS) return SRC_UTILITY_ERROR_INVALID_HANDLE;
-
-    const std::size_t frameBytes = static_cast<std::size_t>(channels) * sizeof(float);
-    const std::size_t inBytes = static_cast<std::size_t>(inputSamples) * frameBytes;
-    const std::size_t outBytes = static_cast<std::size_t>(maxOutputSamples) * frameBytes;
-    if (outBytes > 0 && !ProbeGuestWritable(outputBuffer, outBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    if (inBytes > 0 && !ProbeGuestReadable(inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    std::vector<std::uint8_t> inLocal;
-    try {
-        inLocal.resize(inBytes);
-    } catch (const std::bad_alloc&) {
-        return SRC_UTILITY_ERROR_INVALID_POINTER;
-    }
-    if (inBytes > 0 && !CopyInPreserveErrno(inLocal.data(), inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    std::vector<std::uint8_t> outLocal;
-    try {
-        outLocal.resize(outBytes);
-    } catch (const std::bad_alloc&) {
-        return SRC_UTILITY_ERROR_INVALID_POINTER;
-    }
-
-    alignas(16) std::array<std::uint8_t, 512> batchBuffer{};
-    AjmBatchInfo batch{};
-    AjmSidebandRunResult sideband{};
-    std::uint32_t batchId = 0;
-    AjmBatchError error{};
-    if (sceAjmBatchInitialize(batchBuffer.data(), batchBuffer.size(), &batch) != 0 ||
-        sceAjmBatchJobRun(&batch, ajmInstance, AJM_SIDEBAND_STREAM, inLocal.data(), inLocal.size(), outLocal.data(), outLocal.size(), &sideband, sizeof(sideband)) != 0 ||
-        sceAjmBatchStart(ajmContext, &batch, EffectivePriority(priority), &error, &batchId) != 0 ||
-        sceAjmBatchWait(ajmContext, batchId, 0xFFFFFFFFu, &error) != 0 ||
-        sideband.status.result != 0) {
-        return SRC_UTILITY_ERROR_AJM;
-    }
-
-    const std::size_t writtenBytes = sideband.stream.outputWritten > 0 ? static_cast<std::size_t>(sideband.stream.outputWritten) : 0u;
-    const std::uint32_t producedSamples = static_cast<std::uint32_t>(writtenBytes / frameBytes);
-    if (writtenBytes > 0 && !CopyOutPreserveErrno(outputBuffer, outLocal.data(), writtenBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    if (!CopyOutPreserveErrno(outputSamples, &producedSamples, sizeof(producedSamples))) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    return 0;
+    return ResampleCore(handle, inputSamples, inputBuffer, maxOutputSamples, outputBuffer, outputSamples, true);
 }
 
 int APS5_VABI sceSrcUtilitySetPriority(void* handle, std::uint32_t priority) {
@@ -447,16 +463,11 @@ int APS5_VABI sceSrcUtilitySetPriority(void* handle, std::uint32_t priority) {
     return 0;
 }
 
-int APS5_VABI sceSrcUtilityTerminateEx(std::uint32_t* context) {
-    if (context == nullptr) return SRC_UTILITY_ERROR_INVALID_POINTER;
+int APS5_VABI sceSrcUtilityTerminateEx(const std::uint32_t* context) {
+    if (context == nullptr) NotImplemented_nid_no_patch(__func__);
     std::uint32_t ajmContext = 0;
-    if (!CopyInPreserveErrno(&ajmContext, context, sizeof(ajmContext))) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    if (!WritablePreserveErrno(context, sizeof(ajmContext))) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    if (ajmContext == 0) return SRC_UTILITY_ERROR_AJM;
-    if (sceAjmFinalize(ajmContext) != 0) return SRC_UTILITY_ERROR_AJM;
-    const std::uint32_t clearedContext = 0;
-    if (!CopyOutPreserveErrno(context, &clearedContext, sizeof(clearedContext))) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    return 0;
+    if (!CopyInPreserveErrno(&ajmContext, context, sizeof(ajmContext))) GuestFault_nid_no_patch(__func__);
+    return sceAjmFinalize(ajmContext);
 }
 
 }

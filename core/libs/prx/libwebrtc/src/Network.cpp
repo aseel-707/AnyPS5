@@ -177,7 +177,7 @@ void APS5_VABI _ZN3rtc7NetworkC1ENSt8__sce_v217basic_string_viewIcNS1_11char_tra
     CopyView(description, descriptionGuard, message);
     StringGuard keyGuard;
     _ZN3rtc14MakeNetworkKeyENSt8__sce_v217basic_string_viewIcNS0_11char_traitsIcEEEERKNS_9IPAddressEi_nid_postfix(
-        &keyGuard.value, WebRtcStringView{WebRtcGuestStringData(nameGuard.value), nameGuard.value.size}, &prefixValue, prefixLength);
+        &keyGuard.value, WebRtcGuestStringData(nameGuard.value), nameGuard.value.size, &prefixValue, prefixLength);
 
     WebRtcNetwork image{};
     image.signalTypeChanged = WebRtcSigslotEmptySignal(Signal(network, offsetof(WebRtcNetwork, signalTypeChanged)));

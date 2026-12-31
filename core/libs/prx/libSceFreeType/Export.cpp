@@ -2,8 +2,11 @@
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include FT_OUTLINE_H
 #include FT_SYNTHESIS_H
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 
 #include FT_GASP_H
 #include FT_CID_H
@@ -71,17 +74,10 @@ void FinalizeFace(void* object) {
     auto* face = static_cast<GuestFace*>(host->generic.data);
     SyncSizePointer_nid_no_patch(*face);
     if (face->rec.generic.finalizer) face->rec.generic.finalizer(&face->rec);
-    std::unique_ptr<GuestFace> removed;
-    {
-        std::lock_guard lock(face->library->facesMutex);
-        face->finalized = true;
-        auto& faces = face->library->faces;
-        const auto entry = std::find_if(faces.begin(), faces.end(), [face](const auto& candidate) { return candidate.get() == face; });
-        if (entry != faces.end()) {
-            removed = std::move(*entry);
-            faces.erase(entry);
-        }
-    }
+    face->finalized = true;
+    auto& faces = face->library->faces;
+    const auto entry = std::find_if(faces.begin(), faces.end(), [face](const auto& candidate) { return candidate.get() == face; });
+    if (entry != faces.end()) faces.erase(entry);
 }
 
 static bool CopyGuestOut(void* dst, const void* src, std::size_t size);
@@ -93,10 +89,7 @@ FT_Error PublishFace(GuestLibrary* library, std::unique_ptr<GuestFace> face, FT_
     SyncFace(*face);
     auto* owner = face.get();
     if (!GuestWritable_nid_no_patch(aface, sizeof(*aface))) GuestFault_nid_no_patch(exportName);
-    {
-        std::lock_guard lock(library->facesMutex);
-        library->faces.push_back(std::move(face));
-    }
+    library->faces.push_back(std::move(face));
     host->generic = {owner, FinalizeFace};
     if (host->glyph) host->glyph->generic = {owner, FinalizeSlot};
     if (host->size) host->size->generic = {&owner->size, FinalizeSize};
@@ -119,8 +112,19 @@ FT_Error PublishFace(GuestLibrary* library, std::unique_ptr<GuestFace> face, FT_
 
 bool ReadFontFile(const char* path, std::vector<unsigned char>& bytes) {
     std::filesystem::path hostPath;
-    if (ResolvePathError_nid_no_patch(path, hostPath) != 0) return false;
-    std::ifstream file(hostPath, std::ios::binary);
+    if (ResolvePathError_nid_no_patch(path, hostPath, false, true) != 0) return false;
+    if (AppArchiveOnly_nid_no_patch(hostPath)) {
+        AppArchiveNode node{};
+        if (!AppArchiveLookup_nid_no_patch(hostPath, &node) || node.Directory) return false;
+        if (node.Size > static_cast<std::uint64_t>(std::numeric_limits<FT_Long>::max()))
+            throw std::runtime_error("FreeType: a file larger than the host FT_Long range is not implemented");
+        bytes.resize(static_cast<std::size_t>(node.Size));
+        return bytes.empty() || AppArchiveRead_nid_no_patch(node.Handle, 0, bytes.data(), node.Size) == node.Size;
+    }
+    std::error_code error;
+    const auto nativePath = NativeVerbatimPath_nid_no_patch(hostPath, error);
+    if (error) return false;
+    std::ifstream file(nativePath, std::ios::binary);
     if (!file) return false;
     bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
     return !file.bad();
@@ -183,6 +187,43 @@ static bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
     return ok;
 }
 
+FT_Library ReadGuestLibraryHost(GuestLibrary* library, const char* function) {
+    FT_Library host = nullptr;
+    if (!CopyGuestIn(&host, &library->host, sizeof(host))) GuestFault_nid_no_patch(function);
+    return host;
+}
+
+std::uint64_t ReadGuestLibraryReferences(GuestLibrary* library, const char* function) {
+    std::uint64_t references = 0;
+    if (!CopyGuestIn(&references, &library->references, sizeof(references))) GuestFault_nid_no_patch(function);
+    return references;
+}
+
+GuestMemoryRec* ReadGuestLibraryMemory(GuestLibrary* library, const char* function) {
+    GuestMemoryRec* guestMemory = nullptr;
+    if (!CopyGuestIn(&guestMemory, &library->guestMemory, sizeof(guestMemory))) GuestFault_nid_no_patch(function);
+    return guestMemory;
+}
+
+void WriteGuestLibraryReferences(GuestLibrary* library, std::uint64_t references, const char* function) {
+    if (!CopyGuestOut(&library->references, &references, sizeof(references))) GuestFault_nid_no_patch(function);
+}
+
+void RequireGuestWritable(void* pointer, std::size_t size, const char* function) {
+    const auto preserved = errno;
+    const bool writable = GuestWritable_nid_no_patch(pointer, size);
+    errno = preserved;
+    if (!writable) GuestFault_nid_no_patch(function);
+}
+
+void RequireGuestReadable(const void* pointer, std::size_t size, const char* function) {
+    const auto preserved = errno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(pointer, size);
+    const bool readable = GuestReadable_nid_no_patch(pointer, size);
+    errno = preserved;
+    if (!readable) GuestFault_nid_no_patch(function);
+}
+
 void* GuestAlloc(FT_Memory memory, long size) {
     auto* guest = static_cast<GuestMemoryRec*>(memory->user);
     return guest->alloc(guest, size);
@@ -241,15 +282,12 @@ int APS5_VABI FT_Init_FreeType_nid_postfix(GuestLibrary** alibrary) {
 
 int APS5_VABI FreeTypeNewLibrary_nid_no_patch(GuestMemoryRec* memory, GuestLibrary** alibrary) {
     if (!memory || !alibrary) return FT_Err_Invalid_Argument;
-    auto library = std::make_unique<GuestLibrary>();
-    const auto borrowState = FreeTypeBorrowMemoryRecord_nid_no_patch(memory);
-    if (borrowState == MemoryRecordBorrow::Released) GuestFault_nid_no_patch("FT_New_Library");
-    if (borrowState == MemoryRecordBorrow::Borrowed) library->borrowedMemory = memory;
     GuestMemoryRec record{};
     if (!CopyGuestIn(&record, memory, sizeof(record))) GuestFault_nid_no_patch("FT_New_Library");
     if (!record.alloc || !record.free || !record.realloc) {
         throw std::runtime_error("FT_New_Library: a guest FT_Memory with a null alloc, free or realloc callback is not implemented");
     }
+    auto library = std::make_unique<GuestLibrary>();
     library->memory = std::make_unique<FT_MemoryRec_>(FT_MemoryRec_{memory, GuestAlloc, GuestFree, GuestRealloc});
     const FT_Error error = FT_New_Library(library->memory.get(), &library->host);
     if (error != 0) return error;
@@ -267,16 +305,37 @@ int APS5_VABI FreeTypeNewLibrary_nid_no_patch(GuestMemoryRec* memory, GuestLibra
 }
 
 int APS5_VABI FreeTypeReferenceLibrary_nid_no_patch(GuestLibrary* library) {
-    bool handled = false;
-    const int registeredError = FreeTypeReferenceRegisteredLibrary_nid_no_patch(library, &handled);
-    if (handled) return registeredError;
-    const FT_Error error = FT_Reference_Library(library ? library->host : nullptr);
-    if (error == 0) ++library->references;
+    if (!library) return FT_Reference_Library(nullptr);
+    const FT_Library host = ReadGuestLibraryHost(library, "FT_Reference_Library");
+    std::uint64_t references = ReadGuestLibraryReferences(library, "FT_Reference_Library");
+    RequireGuestWritable(&library->references, sizeof(references), "FT_Reference_Library");
+    const FT_Error error = FT_Reference_Library(host);
+    if (error == 0) {
+        ++references;
+        WriteGuestLibraryReferences(library, references, "FT_Reference_Library");
+    }
     return error;
 }
 
 int APS5_VABI FT_Done_FreeType_nid_postfix(GuestLibrary* library) {
-    return FreeTypeReleaseLibrary_nid_no_patch(library, false);
+    if (!library) return FT_Done_FreeType(nullptr);
+    const FT_Library host = ReadGuestLibraryHost(library, "FT_Done_FreeType");
+    std::uint64_t references = ReadGuestLibraryReferences(library, "FT_Done_FreeType");
+    if (references > 1) {
+        RequireGuestWritable(&library->references, sizeof(references), "FT_Done_FreeType");
+        const FT_Error error = FT_Done_Library(host);
+        if (error == 0) {
+            --references;
+            WriteGuestLibraryReferences(library, references, "FT_Done_FreeType");
+        }
+        return error;
+    }
+    if (ReadGuestLibraryMemory(library, "FT_Done_FreeType")) NotImplemented_nid_no_patch("FT_Done_FreeType");
+    RequireGuestWritable(library, sizeof(*library), "FT_Done_FreeType");
+    if (!DestroyCacheManagers_nid_no_patch(library)) return FT_Err_Invalid_Library_Handle;
+    const FT_Error error = FT_Done_FreeType(host);
+    if (error == 0) delete library;
+    return error;
 }
 
 extern const FT_Module_Class gxv_module_class;
@@ -317,6 +376,60 @@ void APS5_VABI FT_ClassicKern_Free_nid_postfix(GuestFaceRec* face, const std::ui
     FreeTypeClassicKernFree_nid_no_patch(face, table);
 }
 
+int APS5_VABI FT_TrueTypeGX_Validate_nid_postfix(GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** tables, std::uint32_t tableLength) {
+    const GuestFace* owner = FaceOf(face);
+#ifndef ANYPS5_FREETYPE_SYSTEM_DEPS
+    if (owner && tables && owner->library && owner->library->host) AddValidatorModule(owner->library->host, "gxvalid", &gxv_module_class);
+#endif
+    std::array<FT_Bytes, FT_VALIDATE_GX_LENGTH> loaded{};
+    const auto unset = reinterpret_cast<FT_Bytes>(&loaded);
+    loaded.fill(unset);
+    const auto count = static_cast<FT_UInt>(std::min<std::uint32_t>(tableLength, FT_VALIDATE_GX_LENGTH));
+    const FT_Error error = FT_TrueTypeGX_Validate(owner ? owner->host : nullptr, validationFlags, tables ? loaded.data() : nullptr, count);
+    if (count == 0 || loaded[0] == unset) return error;
+    static constexpr std::array<FT_Bytes, FT_VALIDATE_GX_LENGTH> cleared{};
+    bool written = CopyGuestOut(tables, loaded.data(), count * sizeof(FT_Bytes));
+    for (std::uint64_t index = count; written && index < tableLength; index += cleared.size()) {
+        written = CopyGuestOut(tables + index, cleared.data(), std::min<std::uint64_t>(cleared.size(), tableLength - index) * sizeof(FT_Bytes));
+    }
+    if (written) return error;
+    for (FT_UInt index = 0; index < count; ++index) FT_TrueTypeGX_Free(owner->host, loaded[index]);
+    GuestFault_nid_no_patch(__func__);
+}
+
+void APS5_VABI FT_TrueTypeGX_Free_nid_postfix(GuestFaceRec* face, const std::uint8_t* table) {
+    const GuestFace* owner = FaceOf(face);
+    FT_TrueTypeGX_Free(owner ? owner->host : nullptr, reinterpret_cast<FT_Bytes>(table));
+}
+
+extern const FT_Module_Class otv_module_class;
+
+int APS5_VABI FT_OpenType_Validate_nid_postfix(GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** baseTable, const std::uint8_t** gdefTable,
+                                              const std::uint8_t** gposTable, const std::uint8_t** gsubTable, const std::uint8_t** jstfTable) {
+    const GuestFace* owner = FaceOf(face);
+    const std::array<const std::uint8_t**, 5> outputs{baseTable, gdefTable, gposTable, gsubTable, jstfTable};
+#ifndef ANYPS5_FREETYPE_SYSTEM_DEPS
+    if (owner && std::find(outputs.begin(), outputs.end(), nullptr) == outputs.end() && owner->library && owner->library->host) {
+        AddValidatorModule(owner->library->host, "otvalid", &otv_module_class);
+    }
+#endif
+    std::array<FT_Bytes, outputs.size()> tables{};
+    const FT_Error error = FT_OpenType_Validate(owner ? owner->host : nullptr, validationFlags, baseTable ? &tables[0] : nullptr, gdefTable ? &tables[1] : nullptr,
+                                                gposTable ? &tables[2] : nullptr, gsubTable ? &tables[3] : nullptr, jstfTable ? &tables[4] : nullptr);
+    if (error != 0) return error;
+    for (std::size_t index = 0; index < outputs.size(); ++index) {
+        if (CopyGuestOut(outputs[index], &tables[index], sizeof(tables[index]))) continue;
+        for (const FT_Bytes table : tables) FT_OpenType_Free(owner->host, table);
+        GuestFault_nid_no_patch(__func__);
+    }
+    return 0;
+}
+
+void APS5_VABI FT_OpenType_Free_nid_postfix(GuestFaceRec* face, const std::uint8_t* table) {
+    const GuestFace* owner = FaceOf(face);
+    FT_OpenType_Free(owner ? owner->host : nullptr, reinterpret_cast<FT_Bytes>(table));
+}
+
 int APS5_VABI FT_Select_Size_nid_postfix(GuestFaceRec* face, std::int32_t strikeIndex) {
     GuestFace* owner = FaceOf(face);
     const FT_Error error = FT_Select_Size(owner ? owner->host : nullptr, strikeIndex);
@@ -334,7 +447,7 @@ int APS5_VABI FreeTypeNewFace_nid_no_patch(GuestLibrary* library, const char* fi
         throw std::runtime_error("FT_New_Face: a font file larger than the host FT_Long range is not implemented");
     }
     FT_Face host = nullptr;
-    const FT_Error error = FT_New_Memory_Face(library->host, face->bytes.data(), static_cast<FT_Long>(face->bytes.size()), static_cast<FT_Long>(faceIndex), aface ? &host : nullptr);
+    const FT_Error error = FT_New_Memory_Face(ReadGuestLibraryHost(library, "FT_New_Face"), face->bytes.data(), static_cast<FT_Long>(face->bytes.size()), static_cast<FT_Long>(faceIndex), aface ? &host : nullptr);
     if (error != 0 || !aface) return error;
     return PublishFace(library, std::move(face), host, aface, "FT_New_Face");
 }
@@ -347,7 +460,9 @@ int APS5_VABI FreeTypeNewMemoryFace_nid_no_patch(GuestLibrary* library, const un
     }
     auto face = std::make_unique<GuestFace>();
     FT_Face host = nullptr;
-    const FT_Error error = FT_New_Memory_Face(library->host, fileBase, static_cast<FT_Long>(fileSize), static_cast<FT_Long>(OpenFaceIndex(faceIndex)), aface ? &host : nullptr);
+    const FT_Library hostLibrary = ReadGuestLibraryHost(library, "FT_New_Memory_Face");
+    if (fileSize > 0) RequireGuestReadable(fileBase, static_cast<std::size_t>(fileSize), "FT_New_Memory_Face");
+    const FT_Error error = FT_New_Memory_Face(hostLibrary, fileBase, static_cast<FT_Long>(fileSize), static_cast<FT_Long>(OpenFaceIndex(faceIndex)), aface ? &host : nullptr);
     if (error != 0 || !aface) return error;
     return PublishFace(library, std::move(face), host, aface, "FT_New_Memory_Face");
 }
@@ -417,7 +532,7 @@ int APS5_VABI FreeTypeOpenFace_nid_no_patch(GuestLibrary* library, const GuestOp
         native.params = parameters.data();
     }
     FT_Face host = nullptr;
-    const FT_Error error = FT_Open_Face(library->host, &native, static_cast<FT_Long>(OpenFaceIndex(faceIndex)), aface ? &host : nullptr);
+    const FT_Error error = FT_Open_Face(ReadGuestLibraryHost(library, "FT_Open_Face"), &native, static_cast<FT_Long>(OpenFaceIndex(faceIndex)), aface ? &host : nullptr);
     if (error != 0 || !aface) return error;
     return PublishFace(library, std::move(face), host, aface, "FT_Open_Face");
 }

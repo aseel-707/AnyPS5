@@ -366,8 +366,8 @@ int APS5_VABI get_module_info_list_nid_disambig1_nid_postfix(KernelModule* handl
     return get_module_info_list_nid_no_patch(handles, count, actual);
 }
 
-int APS5_VABI get_page_table_stats_nid_disambig1_nid_postfix(int* cpuTotal, int* cpuAvailable, int* gpuTotal, int* gpuAvailable) {
-    return get_page_table_stats_nid_no_patch(cpuTotal, cpuAvailable, gpuTotal, gpuAvailable);
+int APS5_VABI get_page_table_stats_nid_disambig1_nid_postfix(void) {
+    return get_page_table_stats_nid_no_patch();
 }
 
 int APS5_VABI get_sdk_compiled_version_nid_disambig1_nid_postfix(std::int32_t* version) {
@@ -1522,8 +1522,8 @@ int APS5_VABI sceKernelAllocateDirectMemoryForApp_nid_disambig1_nid_postfix(int6
     return sceKernelAllocateDirectMemoryForApp_nid_no_patch(search_start, search_end, len, alignment, memory_type, phys_addr_out);
 }
 
-int APS5_VABI sceKernelAllocateDirectMemoryForMiniApp_nid_disambig1_nid_postfix(int64_t searchStart, int64_t searchEnd, size_t len, size_t alignment, int memoryType, int64_t* physAddrOut) {
-    return sceKernelAllocateDirectMemoryForMiniApp_nid_no_patch(searchStart, searchEnd, len, alignment, memoryType, physAddrOut);
+int APS5_VABI sceKernelAllocateDirectMemoryForMiniApp_nid_disambig1_nid_postfix(void) {
+    return sceKernelAllocateDirectMemoryForMiniApp_nid_no_patch();
 }
 
 int APS5_VABI sceKernelAllocateMainDirectMemory_nid_disambig1_nid_postfix(size_t len, size_t alignment, int memory_type, int64_t* phys_addr_out) {
@@ -1778,8 +1778,8 @@ int APS5_VABI sceKernelDirectMemoryQuery_nid_disambig1_nid_postfix(int64_t offse
     return sceKernelDirectMemoryQuery_nid_no_patch(offset, flags, info, info_size);
 }
 
-int APS5_VABI sceKernelDirectMemoryQueryForId_nid_disambig1_nid_postfix(int pid, int64_t offset, int flags, void* info, size_t infoSize) {
-    return sceKernelDirectMemoryQueryForId_nid_no_patch(pid, offset, flags, info, infoSize);
+int APS5_VABI sceKernelDirectMemoryQueryForId_nid_disambig1_nid_postfix(void) {
+    return sceKernelDirectMemoryQueryForId_nid_no_patch();
 }
 
 int APS5_VABI sceKernelDlsym_nid_disambig1_nid_postfix(KernelModule handle, const char* symbol, void** addr) {
@@ -2554,8 +2554,8 @@ int APS5_VABI sceKernelInternalMapDirectMemory_nid_disambig1_nid_postfix(void** 
     return sceKernelInternalMapDirectMemory_nid_no_patch(addr, len, prot, flags, directMemoryStart, alignment);
 }
 
-int APS5_VABI sceKernelInternalMapNamedDirectMemory_nid_disambig1_nid_postfix(void** addr, size_t len, int prot, int flags, int64_t directMemoryStart, size_t alignment, const char* name) {
-    return sceKernelInternalMapNamedDirectMemory_nid_no_patch(addr, len, prot, flags, directMemoryStart, alignment, name);
+int APS5_VABI sceKernelInternalMapNamedDirectMemory_nid_disambig1_nid_postfix(void) {
+    return sceKernelInternalMapNamedDirectMemory_nid_no_patch();
 }
 
 int APS5_VABI sceKernelInternalMemoryGetAvailableSize_nid_disambig1_nid_postfix(std::size_t* size) {
@@ -2782,8 +2782,8 @@ int APS5_VABI sceKernelMapperGetUsageStatsData_nid_disambig1_nid_postfix(void) {
     return sceKernelMapperGetUsageStatsData_nid_no_patch();
 }
 
-int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold_nid_disambig1_nid_postfix(void) {
-    return sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold_nid_no_patch();
+int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold_nid_disambig1_nid_postfix(int threshold) {
+    return sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold_nid_no_patch(threshold);
 }
 
 int APS5_VABI sceKernelMemoryPoolBatch_nid_disambig1_nid_postfix(const KernelMemoryPoolBatchEntry* entries, int num_entries, int* num_entries_out, int flags) {
@@ -2822,8 +2822,8 @@ int APS5_VABI sceKernelMlock_nid_disambig1_nid_postfix(void* address, std::uint6
     return sceKernelMlock_nid_no_patch(address, length);
 }
 
-int APS5_VABI sceKernelMlockall_nid_disambig1_nid_postfix(int flags) {
-    return sceKernelMlockall_nid_no_patch(flags);
+int APS5_VABI sceKernelMlockall_nid_disambig1_nid_postfix(void) {
+    return sceKernelMlockall_nid_no_patch();
 }
 
 int APS5_VABI sceKernelMmap_nid_disambig1_nid_postfix(void* addr, size_t len, int prot, int flags, int fd, int64_t offset, void** res) {
@@ -3230,8 +3230,8 @@ int APS5_VABI sceKernelVirtualQuery_nid_disambig1_nid_postfix(const void* addr, 
     return sceKernelVirtualQuery_nid_no_patch(addr, flags, info, info_size);
 }
 
-int APS5_VABI sceKernelVirtualQueryAll_nid_disambig1_nid_postfix(const void* addr, int flags, VirtualQueryInfo* info, uint64_t infoSize) {
-    return sceKernelVirtualQueryAll_nid_no_patch(addr, flags, info, infoSize);
+int APS5_VABI sceKernelVirtualQueryAll_nid_disambig1_nid_postfix(void) {
+    return sceKernelVirtualQueryAll_nid_no_patch();
 }
 
 int APS5_VABI sceKernelWaitCommandBufferCompletion_nid_disambig1_nid_postfix(std::uint32_t id) {

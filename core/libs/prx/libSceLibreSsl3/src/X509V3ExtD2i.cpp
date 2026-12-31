@@ -355,7 +355,6 @@
  */
 
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
-#include "prx/libSceLibreSsl3/include/Asn1Der.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/General.hpp"
@@ -693,17 +692,24 @@ void* NewInteger(std::span<const unsigned char> value) {
     return d2i_ASN1_INTEGER_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(value.size()));
 }
 
-constexpr LibreSsl3::NewObjectOptions ExtD2iNewObjectOptions{
-    .checkLengthOverflow = false,
-    .reportDataAllocationError = false,
-};
+void AppendLength(std::vector<unsigned char>& encoded, std::size_t length) {
+    if (length < 0x80) {
+        encoded.push_back(static_cast<unsigned char>(length));
+        return;
+    }
+    unsigned char bytes[sizeof(std::size_t)];
+    unsigned int count = 0;
+    for (std::size_t remaining = length; remaining != 0; remaining >>= 8) bytes[count++] = remaining & 0xff;
+    encoded.push_back(static_cast<unsigned char>(0x80 | count));
+    while (count != 0) encoded.push_back(bytes[--count]);
+}
 
 Asn1String* NewImplicitInteger(std::span<const unsigned char> content) {
     std::vector<unsigned char> encoded;
     try {
         encoded.reserve(content.size() + 5);
         encoded.push_back(static_cast<unsigned char>(IntegerTag));
-        LibreSsl3::AppendLength(encoded, content.size());
+        AppendLength(encoded, content.size());
         encoded.insert(encoded.end(), content.begin(), content.end());
     } catch (const std::bad_alloc&) {
         PutError(MallocFailure);
@@ -768,6 +774,42 @@ void* NewGeneralizedTime(std::span<const unsigned char> content) {
         return nullptr;
     }
     return NewString(GeneralizedTimeType, content);
+}
+
+bool IsObjectEncoding(std::span<const unsigned char> content) {
+    if (content.empty()) return false;
+    std::size_t index = 0;
+    while (index < content.size()) {
+        bool first = true;
+        for (;;) {
+            if (index == content.size()) return false;
+            const unsigned char byte = content[index++];
+            if (first && byte == 0x80) return false;
+            first = false;
+            if (!(byte & 0x80)) break;
+        }
+    }
+    return true;
+}
+
+void* NewObject(std::span<const unsigned char> content) {
+    if (!IsObjectEncoding(content)) {
+        PutError(InvalidObjectEncoding);
+        return nullptr;
+    }
+    auto* data = static_cast<unsigned char*>(malloc_nid_postfix(content.size()));
+    if (!data) return nullptr;
+    std::memcpy(data, content.data(), content.size());
+    auto* object = static_cast<Asn1Object_nid_no_patch*>(calloc_nid_postfix(1, sizeof(Asn1Object_nid_no_patch)));
+    if (!object) {
+        free_nid_postfix(data);
+        PutError(MallocFailure);
+        return nullptr;
+    }
+    object->length = static_cast<int>(content.size());
+    object->data = data;
+    object->flags = ObjectDynamic | ObjectDynamicData;
+    return object;
 }
 
 void* NewNull(std::span<const unsigned char> value) {
@@ -1129,7 +1171,7 @@ LibreSslGeneralName* NewGeneralName(std::span<const unsigned char>& input) {
             if (!DecodeDirectoryName(content, *name)) return nullptr;
             return name.release();
         case RegisteredIdTag:
-            name->value = LibreSsl3::NewObject(content, ExtD2iNewObjectOptions);
+            name->value = NewObject(content);
             break;
         }
     }
@@ -1245,7 +1287,7 @@ Asn1Object_nid_no_patch* ReadObject(std::span<const unsigned char>& input) {
         PutHeaderError(TypeNotPrimitive);
         return nullptr;
     }
-    auto* object = static_cast<Asn1Object_nid_no_patch*>(LibreSsl3::NewObject(input.first(header.length), ExtD2iNewObjectOptions));
+    auto* object = static_cast<Asn1Object_nid_no_patch*>(NewObject(input.first(header.length)));
     if (!object) {
         PutError(NestedAsn1Error);
         return nullptr;
@@ -2125,7 +2167,7 @@ Asn1Type* ReadAnyType(std::span<const unsigned char>& input) {
     void* decoded = nullptr;
     switch (type) {
     case static_cast<int>(ObjectTag):
-        decoded = LibreSsl3::NewObject(content, ExtD2iNewObjectOptions);
+        decoded = NewObject(content);
         break;
     case BitStringType:
         decoded = NewBitString(content);
@@ -2964,7 +3006,7 @@ bool ReadPolicy(std::span<const unsigned char>& body, Asn1Object_nid_no_patch*& 
         PutNestedErrors(2);
         return false;
     }
-    policy = static_cast<Asn1Object_nid_no_patch*>(LibreSsl3::NewObject(body.first(header.length)));
+    policy = static_cast<Asn1Object_nid_no_patch*>(NewObject(body.first(header.length)));
     if (!policy) {
         PutNestedErrors(2);
         return false;
@@ -3798,7 +3840,7 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
     }
     case Decoder::Object: {
         const auto content = Content(value, ObjectTag);
-        return content ? LibreSsl3::NewObject(*content, ExtD2iNewObjectOptions) : nullptr;
+        return content ? NewObject(*content) : nullptr;
     }
     case Decoder::AuthorityKeyId:
         return NewAuthorityKeyId(value);
@@ -3854,13 +3896,25 @@ void LibreSsl3::Private::FreeIssuingDistPoint(void* value) {
 
 extern "C" void* APS5_VABI X509V3_EXT_d2i_nid_postfix(LibreSsl3X509Extension* extension) {
     if (!extension) throw std::invalid_argument(std::string(__func__) + ": null extension");
-    if (extension->object && extension->object->length > 0 && !extension->object->data)
-        throw std::invalid_argument(std::string(__func__) + ": null extension object data");
-    const int nid = OBJ_obj2nid_nid_disambig1_nid_postfix(extension->object);
+    LibreSsl3X509Extension localExtension{};
+    int savedErrno = errno;
+    const bool copiedExtension = GuestCopyIn_nid_no_patch(&localExtension, extension, sizeof(localExtension));
+    errno = savedErrno;
+    if (!copiedExtension) GuestFault_nid_no_patch(__func__);
+    if (localExtension.object) {
+        LibreSslAsn1Object localObject{};
+        savedErrno = errno;
+        const bool copiedObject = GuestCopyIn_nid_no_patch(&localObject, localExtension.object, sizeof(localObject));
+        errno = savedErrno;
+        if (!copiedObject) GuestFault_nid_no_patch(__func__);
+        if (localObject.length > 0 && !localObject.data)
+            throw std::invalid_argument(std::string(__func__) + ": null extension object data");
+    }
+    const int nid = OBJ_obj2nid_nid_disambig1_nid_postfix(localExtension.object);
     if (nid == 0) return nullptr;
     for (const Method& method : Methods) {
         if (method.nid != nid) continue;
-        return Decode(*extension, method.decoder);
+        return Decode(localExtension, method.decoder);
     }
     return nullptr;
 }

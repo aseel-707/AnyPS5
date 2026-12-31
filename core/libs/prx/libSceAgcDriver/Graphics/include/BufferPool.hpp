@@ -82,10 +82,8 @@ public:
     bool CanReclaimIdleDeviceOnHeap(std::uint32_t heap) const;
     VkDeviceSize IdleDeviceRetentionHeadroom(std::uint32_t heap);
     VkDeviceSize ReclaimIdleDeviceOnHeap(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now);
-    static bool DeviceTierEnabled();
     static bool SlabEligible(std::size_t capacity, VkDeviceSize alignment, VkDeviceSize size, VkDeviceSize atom);
     static VkDeviceSize SlabBlockBytes(std::size_t capacity);
-    std::optional<SlabSlot> TryTakeSlot(std::uint32_t memoryType, std::size_t capacity, bool addressable);
     SlabSlot TakeSlot(const Context& context, std::uint32_t memoryType, std::size_t capacity, bool addressable, std::uint32_t spillTypes = 0);
     VkDeviceSize PutSlot(VkDeviceMemory memory, VkDeviceSize offset) noexcept;
     std::size_t SlabBlocks();
@@ -99,6 +97,7 @@ public:
 
 private:
     friend class ImageAllocation;
+    friend struct BufferPoolTestAccess;
     VkDeviceMemory allocateMemoryWithReuse(const VkMemoryAllocateInfo& allocation, const char* operation, std::optional<std::uint32_t> hostType, std::uint32_t* allocatedType, bool newImage, const std::function<bool(std::uint32_t)>& reuse, std::uint32_t spillTypes);
     static constexpr VkDeviceSize imageUnitBytes = 256;
     static constexpr VkDeviceSize imageBlockBytes = VkDeviceSize{4} << 20u;
@@ -140,11 +139,10 @@ private:
         std::byte* mapping = nullptr;
         VkDeviceSize slotBytes = 0;
         std::vector<std::uint32_t> free;
-        std::uint32_t used = 0;
-        std::uint64_t slab = 0;
-        std::uint32_t memoryType = 0;
-        bool deviceLocal = false;
-    };
+            std::uint32_t used = 0;
+            std::uint64_t slab = 0;
+            std::uint32_t memoryType = 0;
+        };
     struct Slab {
         std::vector<SlabBlock*> available;
         std::size_t blocks = 0;
@@ -184,19 +182,23 @@ private:
         std::uint64_t evictions = 0;
     };
     Tier& tierFor(std::size_t capacity, VkMemoryPropertyFlags properties);
+    static bool DeviceTierEnabled();
     static VkDeviceSize deviceBudget(const Context& context);
     static bool DeviceTiered(VkMemoryPropertyFlags properties);
     static std::size_t NextCapacity(std::size_t capacity);
     VkDeviceSize destroy(const BufferAllocation& allocation, bool retained = false) noexcept;
     VkDeviceSize reclaimIdleDevice(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now, bool includeSmall);
-    bool idleDeviceAllocationOnHeap(const BufferAllocation& allocation, std::uint32_t heap, bool includeSlab = false) const;
-    VkDeviceSize deviceSlabRetentionBudget() const noexcept;
-    VkDeviceSize trimEmptySlabBlocks(std::optional<std::uint32_t> heap = std::nullopt, bool* kept = nullptr);
+    bool idleDeviceAllocationOnHeap(const BufferAllocation& allocation, std::uint32_t heap) const;
     VkDeviceSize trim(std::optional<std::uint32_t> heap, bool* kept = nullptr);
+    VkDeviceSize releaseEmptySlabBlock(std::optional<std::uint32_t> heap, bool* kept);
+    VkDeviceSize releaseIdleAllocation();
+    VkDeviceSize releaseCachedImage();
+    bool allocationLimitPaused() const;
     // Moves the tier's least recently used slot (the oldest front of its lists) to `evicted`; the
     // caller destroys those after releasing the mutex, so builds taking buffers on other threads
     // do not wait behind the Vulkan destroy calls. Nothing changes when the vector cannot grow.
     void evictOldest(Tier& tier, std::vector<BufferAllocation>& evicted);
+    void evictFront(Tier& tier, decltype(Tier::free)::iterator slots, std::vector<BufferAllocation>& evicted);
     bool holdOverBudget(Tier& tier, VkDeviceSize bytes, std::uint32_t memoryType, std::chrono::steady_clock::time_point now);
     static VkDeviceSize RetainedFloor();
     static std::chrono::milliseconds ReleaseHysteresis();
@@ -209,6 +211,7 @@ private:
     // The retained-slot bound of each tier (APS5_BUFFER_POOL_SLOTS, default `defaultSlots`), read once.
     static std::size_t MaxSlots();
     std::size_t maxSlots;
+    std::uint32_t allocationLimit;
     VkDeviceSize (*cacheReclaim)(VkDeviceSize bytes, bool newImage);
     VkDevice device;
     PFN_vkUnmapMemory unmap;
@@ -245,11 +248,11 @@ private:
     AgcDriver::Mutex slabMutex;
     std::unordered_map<std::uint64_t, Slab> slabs;
     std::unordered_map<VkDeviceMemory, std::unique_ptr<SlabBlock>> slabBlocks;
-    VkDeviceSize emptyDeviceSlabBytes = 0;
     AgcDriver::Mutex imageMutex;
     std::unordered_map<VkDeviceMemory, std::unique_ptr<ImageBlock>> imageBlocks;
     std::array<ImageBlock*, VK_MAX_MEMORY_TYPES> imageAvailable{};
     std::array<std::atomic<std::chrono::steady_clock::rep>, VK_MAX_MEMORY_TYPES> recoveryPausedUntil{};
+    std::atomic<std::chrono::steady_clock::rep> allocationLimitPausedUntil{0};
     std::atomic<VkDeviceSize> retainedImageSlabBytes{0};
     std::deque<QuarantinedRange> imageQuarantine;
     VkDeviceSize quarantinedImageBytes = 0;

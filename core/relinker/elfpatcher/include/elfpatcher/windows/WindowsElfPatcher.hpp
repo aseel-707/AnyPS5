@@ -16,7 +16,7 @@ public:
     const std::string& GetDiagnostics() const;
     void SetRedZoneRecord(std::vector<std::uint8_t> record);
 
-    std::vector<std::uint8_t> Patch(std::vector<std::uint8_t> sourceElf, const std::vector<Domain::ProgramHeader>& originalHeaders, const Domain::SysVDynamicSection& dynamicSection, std::uint64_t originalPltGotVaddr, const std::string& runPath, bool dependencyDiagnostics, const std::vector<Codegen::TrampolineSite>& trampolines) override;
+    std::vector<std::uint8_t> Patch(std::vector<std::uint8_t> sourceElf, const std::vector<Domain::ProgramHeader>& originalHeaders, const Domain::SysVDynamicSection& dynamicSection, std::uint64_t originalPltGotVaddr, const std::string& runPath, bool lazyBinding, bool dependencyDiagnostics, const std::vector<Codegen::TrampolineSite>& trampolines) override;
 
 private:
     std::function<void(std::uint64_t, std::uint64_t)> progress;

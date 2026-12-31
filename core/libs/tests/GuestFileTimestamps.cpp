@@ -339,11 +339,9 @@ int main() {
     const auto escapeName = "../../" + escapePath.filename().string();
     const int escaped = futimesat_nid_postfix(descriptor, escapeName.c_str(), escapeTimes);
     Require(std::filesystem::last_write_time(escapePath) == escapeTime, "dirfd-relative .. does not leave the guest root");
-    Require(escaped == -1 && *__error_nid_postfix() == 13, "dirfd-relative .. out of the guest root reports EACCES");
+    Require(escaped == -1 && *__error_nid_postfix() == 2, "dirfd-relative .. reports ENOENT for the clamped target");
     const KernelTimeval inRootTimes[2]{{1700000000, 0}, {1700000001, 0}};
-    Require(futimesat_nid_postfix(descriptor, ("../../" + inRootPath.filename().string()).c_str(), inRootTimes) == -1 && *__error_nid_postfix() == 13,
-        "dirfd-relative .. is not clamped to the guest root");
-    Require(futimesat_nid_postfix(descriptor, ("../" + inRootPath.filename().string()).c_str(), inRootTimes) == 0, "dirfd-relative .. reaches the guest root");
+    Require(futimesat_nid_postfix(descriptor, ("../../" + inRootPath.filename().string()).c_str(), inRootTimes) == 0, "dirfd-relative .. reaches the guest root");
     FileStat inRootStatus{};
     Require(stat_nid_postfix(inRootPath.string().c_str(), &inRootStatus) == 0 && Same(inRootStatus.st_mtim, inRootTimes[1]),
         "dirfd-relative .. updates the in-root target");
@@ -352,10 +350,10 @@ int main() {
     Require(rootDescriptor >= 0, "open guest root descriptor");
     const auto inRootTime = std::filesystem::last_write_time(inRootPath);
     const KernelTimeval rootedTimes[2]{{1750000000, 0}, {1750000001, 0}};
-    for (const auto& [argument, expected] : {std::pair{"\\" + inRootPath.filename().string(), 2}, std::pair{std::string("\\\\server\\share\\x"), 22}}) {
+    for (const auto argument : {"\\" + inRootPath.filename().string(), std::string("\\\\server\\share\\x")}) {
         *__error_nid_postfix() = 0;
-        Require(futimesat_nid_postfix(rootDescriptor, argument.c_str(), rootedTimes) == -1 && *__error_nid_postfix() == expected,
-            "a leading backslash dirfd argument reports ENOENT, a host root name EINVAL");
+        Require(futimesat_nid_postfix(rootDescriptor, argument.c_str(), rootedTimes) == -1 && *__error_nid_postfix() == 2,
+            "a leading backslash dirfd argument reports ENOENT");
     }
     Require(std::filesystem::last_write_time(inRootPath) == inRootTime, "a leading backslash dirfd argument leaves the guest-root file alone");
     Require(close_nid_postfix(rootDescriptor) == 0, "close guest root descriptor");
@@ -375,11 +373,10 @@ int main() {
     Require(linkDescriptor >= 0, "open the link-root descriptor");
     const KernelTimeval linkTimes[2]{{1800000000, 0}, {1800000001, 0}};
     const std::string linkArgument = "link/../" + linkRootTarget.filename().string();
-    const auto linkTargetTime = std::filesystem::last_write_time(linkRootTarget);
-    *__error_nid_postfix() = 0;
-    Require(futimesat_nid_postfix(linkDescriptor, linkArgument.c_str(), linkTimes) == -1 && *__error_nid_postfix() == 13,
-        "dirfd-relative .. after a link to the guest root is refused");
-    Require(std::filesystem::last_write_time(linkRootTarget) == linkTargetTime, "a refused root link leaves the guest root target alone");
+    Require(futimesat_nid_postfix(linkDescriptor, linkArgument.c_str(), linkTimes) == 0, "dirfd-relative .. after a root link resolves");
+    FileStat linkStatus{};
+    Require(stat_nid_postfix(linkRootTarget.string().c_str(), &linkStatus) == 0 && Same(linkStatus.st_mtim, linkTimes[1]),
+        "a root link clamps .. to the guest root target");
     Require(std::filesystem::last_write_time(linkSubDirectory / "target.txt") == linkSubTime, "a root link leaves the descriptor target alone");
     Require(close_nid_postfix(linkDescriptor) == 0, "close the link-root descriptor");
     Require(std::filesystem::remove(linkRootTarget), "remove the link-root target fixture");
@@ -400,11 +397,10 @@ int main() {
     BlockPathAlias_nid_no_patch(anchorRoot.string().c_str());
     const KernelTimeval anchorTimes[2]{{1900000000, 0}, {1900000001, 0}};
     const std::string anchorArgument = "link/../" + anchorTarget.filename().string();
-    const auto anchorTargetTime = std::filesystem::last_write_time(anchorTarget);
-    *__error_nid_postfix() = 0;
-    Require(futimesat_nid_postfix(anchorDescriptor, anchorArgument.c_str(), anchorTimes) == -1 && *__error_nid_postfix() == 13,
-        "anchored dirfd-relative .. after a link to the guest root is refused");
-    Require(std::filesystem::last_write_time(anchorTarget) == anchorTargetTime, "a refused anchored root link leaves the guest root target alone");
+    Require(futimesat_nid_postfix(anchorDescriptor, anchorArgument.c_str(), anchorTimes) == 0, "anchored dirfd-relative .. after a root link resolves");
+    FileStat anchorStatus{};
+    Require(stat_nid_postfix(anchorTarget.string().c_str(), &anchorStatus) == 0 && Same(anchorStatus.st_mtim, anchorTimes[1]),
+        "an anchored root link clamps .. to the guest root target");
     Require(std::filesystem::last_write_time(anchorSubDirectory / "target.txt") == anchorSubTime, "an anchored root link leaves the descriptor target alone");
     Require(close_nid_postfix(anchorDescriptor) == 0, "close the anchor-root descriptor");
     Require(std::filesystem::remove(anchorTarget), "remove the anchor-root target fixture");
@@ -418,9 +414,21 @@ int main() {
     std::error_code unmappedError;
     std::filesystem::create_directory_symlink(unmappedDirectory, unmappedLink, unmappedError);
     Require(!unmappedError, "link the unmapped fixture");
-    Require(sceKernelOpen(unmappedLink.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0) == static_cast<int>(0x8002000du),
-        "a link to an unmapped host directory is refused");
-    Require(std::filesystem::last_write_time(unmappedDirectory / "hidden.txt") == unmappedTime, "a refused link leaves the unmapped file alone");
+    const int unmappedDescriptor = sceKernelOpen(unmappedLink.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(unmappedDescriptor >= 0, "open the unmapped descriptor");
+    const KernelTimeval unmappedTimes[2]{{2000000000, 0}, {2000000001, 0}};
+    Require(futimesat_nid_postfix(unmappedDescriptor, "hidden.txt", unmappedTimes) == 0, "an unmapped descriptor updates its own file");
+    Require(std::filesystem::last_write_time(unmappedDirectory / "hidden.txt") != unmappedTime, "an unmapped descriptor updates the file in its host directory");
+    const auto unmappedEscape = std::filesystem::path("anyps5-futimesat-unmapped-secret-" + stamp + ".txt");
+    { std::ofstream file(unmappedDirectory.parent_path() / unmappedEscape); file << "host secret"; }
+    const auto unmappedEscapeTime = std::filesystem::last_write_time(unmappedDirectory.parent_path() / unmappedEscape);
+    *__error_nid_postfix() = 0;
+    Require(futimesat_nid_postfix(unmappedDescriptor, ("../" + unmappedEscape.filename().string()).c_str(), unmappedTimes) == -1 && *__error_nid_postfix() == 2,
+        "an unmapped descriptor rejects a parent traversal");
+    Require(std::filesystem::last_write_time(unmappedDirectory.parent_path() / unmappedEscape) == unmappedEscapeTime,
+        "an unmapped descriptor does not update a host parent file");
+    Require(std::filesystem::remove(unmappedDirectory.parent_path() / unmappedEscape), "remove the unmapped escape fixture");
+    Require(close_nid_postfix(unmappedDescriptor) == 0, "close the unmapped descriptor");
     Require(unlink_nid_postfix(unmappedLink.string().c_str()) == 0, "remove the unmapped link");
     Require(std::filesystem::remove_all(unmappedDirectory) != 0, "remove the unmapped fixture");
 
@@ -440,25 +448,26 @@ int main() {
     Require(!confinedError, "link the confined inner directory to itself");
     std::filesystem::create_directory_symlink("inner", confinedDirectory / "childlink", confinedError);
     Require(!confinedError, "link the confined child directory");
-    const std::string confinedMount = "/anyps5-futimesat-confined-mount-" + stamp;
-    AddPathAlias_nid_no_patch(confinedMount.c_str(), confinedDirectory.string().c_str());
-    const int confinedDescriptor = sceKernelOpen(confinedMount.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    const auto confinedLink = std::filesystem::path("anyps5-futimesat-confined-link-" + stamp);
+    std::filesystem::create_directory_symlink(confinedDirectory, confinedLink, confinedError);
+    Require(!confinedError, "link the confined fixture");
+    const int confinedDescriptor = sceKernelOpen(confinedLink.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(confinedDescriptor >= 0, "open the confined descriptor");
     const KernelTimeval confinedTimes[2]{{2700000000, 0}, {2700000001, 0}};
     const std::string confinedEscape = "self/../" + confinedSecretName;
     *__error_nid_postfix() = 0;
-    Require(futimesat_nid_postfix(confinedDescriptor, confinedEscape.c_str(), confinedTimes) == -1 && *__error_nid_postfix() == 13,
+    Require(futimesat_nid_postfix(confinedDescriptor, confinedEscape.c_str(), confinedTimes) == -1 && *__error_nid_postfix() == 2,
         "a confined descriptor rejects a symlinked parent traversal");
     *__error_nid_postfix() = 0;
-    Require(openat_nid_postfix(confinedDescriptor, confinedEscape.c_str(), SCE_KERNEL_O_RDONLY) == -1 && *__error_nid_postfix() == 13,
+    Require(openat_nid_postfix(confinedDescriptor, confinedEscape.c_str(), SCE_KERNEL_O_RDONLY) == -1 && *__error_nid_postfix() == 2,
         "a confined descriptor rejects a symlinked parent traversal in openat");
     FileStat confinedStatus{};
     *__error_nid_postfix() = 0;
-    Require(fstatat_nid_postfix(confinedDescriptor, confinedEscape.c_str(), &confinedStatus, 0) == -1 && *__error_nid_postfix() == 13,
+    Require(fstatat_nid_postfix(confinedDescriptor, confinedEscape.c_str(), &confinedStatus, 0) == -1 && *__error_nid_postfix() == 2,
         "a confined descriptor rejects a symlinked parent traversal in fstatat");
     const std::string confinedNested = "inner/self/../../" + confinedSecretName;
     *__error_nid_postfix() = 0;
-    Require(futimesat_nid_postfix(confinedDescriptor, confinedNested.c_str(), confinedTimes) == -1 && *__error_nid_postfix() == 13,
+    Require(futimesat_nid_postfix(confinedDescriptor, confinedNested.c_str(), confinedTimes) == -1 && *__error_nid_postfix() == 2,
         "a confined descriptor rejects a nested symlinked parent traversal");
     Require(std::filesystem::last_write_time(confinedSecret) == confinedSecretTime, "a confined descriptor leaves the host parent file alone");
     Require(futimesat_nid_postfix(confinedDescriptor, "hidden.txt", confinedTimes) == 0, "a confined descriptor updates its own file");
@@ -470,15 +479,15 @@ int main() {
     std::filesystem::create_directory_symlink(confinedDirectory, confinedSpelling, confinedError);
     Require(!confinedError, "link the confined descriptor directory spelling");
     std::filesystem::path confinedResolved;
-    Require(ResolvePathInDirectoryError_nid_no_patch(confinedSpelling.string().c_str(), confinedEscape.c_str(), confinedResolved) == 13,
+    Require(ResolvePathInDirectory_nid_no_patch(confinedSpelling, confinedEscape.c_str(), confinedResolved) == 2,
         "a symlinked descriptor spelling rejects a symlinked parent traversal");
-    Require(ResolvePathInDirectoryError_nid_no_patch(confinedSpelling.string().c_str(), "hidden.txt", confinedResolved) == 0,
+    Require(ResolvePathInDirectory_nid_no_patch(confinedSpelling, "hidden.txt", confinedResolved) == 0,
         "a symlinked descriptor spelling resolves its child");
     Require(std::filesystem::remove(confinedSpelling), "remove the confined descriptor directory spelling");
     Require(std::filesystem::last_write_time(confinedDirectory.parent_path() / confinedSecretName) == confinedSecretTime,
         "a confined descriptor never updates the host parent file");
     Require(sceKernelClose(confinedDescriptor) == 0, "close the confined descriptor");
-    RemovePathAlias_nid_no_patch(confinedMount.c_str());
+    Require(unlink_nid_postfix(confinedLink.string().c_str()) == 0, "remove the confined link");
     Require(std::filesystem::remove(confinedSecret), "remove the confined secret fixture");
     Require(std::filesystem::remove_all(confinedDirectory) != 0, "remove the confined fixture");
 

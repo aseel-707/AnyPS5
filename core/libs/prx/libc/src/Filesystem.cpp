@@ -10,6 +10,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "prx/libc/include/WindowsHeldFile.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #else
 #include <unistd.h>
@@ -62,8 +63,8 @@ extern "C" int GuestAccess_nid_no_patch(const char* path, int mode) {
             if (!AppArchiveLookup_nid_no_patch(resolved, &node)) throw std::logic_error("access: " + resolved.string() + " left app0.zar while checking it");
             if (!node.Directory && !resolved.has_filename()) { errno = 20; return -1; }
             if (mode == 0 || mode == 4 || (node.Directory && (mode & 2) == 0)) return 0;
-            if ((mode & 2) != 0) { errno = 30; return -1; }
-            errno = 13;
+            if ((mode & 2) == 0) { errno = 13; return -1; }
+            errno = 30;
             return -1;
         }
         const auto lookupFailure = [&](int error) {
@@ -189,8 +190,10 @@ extern "C" int APS5_VABI remove_nid_postfix(const char* path) {
             const DWORD writable = attributes & ~FILE_ATTRIBUTE_READONLY;
             const bool unlocked = writable != attributes &&
                 SetFileAttributesW(targetPath.c_str(), writable ? writable : FILE_ATTRIBUTE_NORMAL);
-            removed = (attributes & FILE_ATTRIBUTE_DIRECTORY) ?
-                RemoveDirectoryW(targetPath.c_str()) != 0 : DeleteFileW(targetPath.c_str()) != 0;
+            removed = File::RetryWhileHeld([&] {
+                return (attributes & FILE_ATTRIBUTE_DIRECTORY) ?
+                    RemoveDirectoryW(targetPath.c_str()) != 0 : DeleteFileW(targetPath.c_str()) != 0;
+            }, [](bool deleted) { return !deleted && GetLastError() == ERROR_SHARING_VIOLATION; });
             if (!removed && unlocked) {
                 const DWORD nativeError = GetLastError();
                 SetFileAttributesW(targetPath.c_str(), attributes);

@@ -5,14 +5,11 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cerrno>
-#include <cmath>
 #include <cstring>
 #include <initializer_list>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -26,49 +23,7 @@ namespace {
 
 std::atomic<bool> initialized{false};
 std::atomic<bool> audio3dOpen{false};
-std::atomic<bool> reprojectionInitialized{false};
 HmdEventCallback registeredEventCallback = nullptr;
-
-std::mutex stateMutex;
-std::uint8_t virtualDisplaySize = 1;
-std::uint8_t virtualDisplayDepth = 0;
-std::uint8_t virtualDisplayHeight = 0;
-std::uint8_t displayBrightness = 31;
-HmdEyeDistances ipdDistances{0, 0};
-std::int32_t ipdMode = 0;
-std::uint8_t ipdSettingEnableForSystemService = 0;
-std::uint8_t debugMode = 0;
-std::uint8_t debugTextMode = 0;
-std::uint8_t debugSocialScreenMode = 0;
-std::uint8_t demoMode = 0;
-bool vr2dEnabled = false;
-std::array<float, 3> distortionOutputMinColor{0.0f, 0.0f, 0.0f};
-std::array<float, 3> reprojectionOutputMinColor{0.0f, 0.0f, 0.0f};
-
-template <typename T>
-std::int32_t CopyOutValue(T* destination, const T& value) {
-    if (!destination) return Hmd::ParameterNull;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
-    errno = savedErrno;
-    return copied ? 0 : Hmd::ParameterNull;
-}
-
-bool IsValidMinColorChannel(float value) {
-    return std::isfinite(value) && value >= 0.0f && value <= 1.0f;
-}
-
-std::int32_t HandleGatedResult(std::int32_t handle) {
-    (void)handle;
-    return initialized.load() ? Hmd::InvalidHandle : Hmd::NotInitialized;
-}
-
-void ResetSessionState() {
-    std::lock_guard lock(stateMutex);
-    vr2dEnabled = false;
-    distortionOutputMinColor = {0.0f, 0.0f, 0.0f};
-    reprojectionOutputMinColor = {0.0f, 0.0f, 0.0f};
-}
 
 std::int32_t Initialize(const Hmd::InitializeParam* param) {
     if (initialized.load()) return Hmd::AlreadyInitialized;
@@ -145,9 +100,7 @@ std::int32_t APS5_VABI sceHmdInitialize315(const Hmd::InitializeParam* param) {
 }
 
 std::int32_t APS5_VABI sceHmdTerminate() {
-    if (!initialized.exchange(false)) return Hmd::NotInitialized;
-    ResetSessionState();
-    return 0;
+    return initialized.exchange(false) ? 0 : Hmd::NotInitialized;
 }
 
 std::int32_t APS5_VABI sceHmdOpen(std::int32_t userId, std::int32_t type, std::int32_t index,
@@ -212,9 +165,7 @@ int APS5_VABI sceHmdInternalEventInitialize(void) {
 }
 
 int APS5_VABI sceHmdInternalSetVirtualDisplaySize(std::uint8_t size) {
-    if (size > 2) return Hmd::ParameterInvalid;
-    std::lock_guard lock(stateMutex);
-    virtualDisplaySize = size;
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -223,17 +174,13 @@ int APS5_VABI sceHmdInternalSocialScreenSetOutput(std::uint32_t output, const Hm
 }
 
 int APS5_VABI sceHmdInternalGetVirtualDisplayDepth(std::uint8_t* depth) {
-    std::uint8_t value = 0;
-    {
-        std::lock_guard lock(stateMutex);
-        value = virtualDisplayDepth;
-    }
-    return CopyOutValue(depth, value);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdInternalGetEyeStatus(std::int32_t handle, HmdEyeOffset* left, HmdEyeOffset* right) {
-    if (!left || !right) return Hmd::ParameterNull;
-    return HandleGatedResult(handle);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdInternalAnotherScreenOpen(void) {
@@ -252,12 +199,8 @@ int APS5_VABI sceHmdInternalSetCrashReportCommand(std::uint8_t command) {
 }
 
 int APS5_VABI sceHmdInternalGetDebugTextMode(std::uint8_t* mode) {
-    std::uint8_t value = 0;
-    {
-        std::lock_guard lock(stateMutex);
-        value = debugTextMode;
-    }
-    return CopyOutValue(mode, value);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdDistortionGetWorkMemoryAlign(void) {
@@ -284,25 +227,17 @@ int APS5_VABI sceHmdInternalGetPUSerialNumber(char* serialNumber) {
 }
 
 int APS5_VABI sceHmdInternalGetDebugSocialScreenMode(std::uint8_t* mode) {
-    std::uint8_t value = 0;
-    {
-        std::lock_guard lock(stateMutex);
-        value = debugSocialScreenMode;
-    }
-    return CopyOutValue(mode, value);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdInternalSetM2LedBrightness(std::int32_t handle, std::uint32_t ledMask, const std::uint8_t* brightness) {
-    (void)ledMask;
-    if (!brightness) return Hmd::ParameterNull;
-    return HandleGatedResult(handle);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdInternalSetIPD(std::int32_t mode, HmdEyeDistances distances) {
-    if (mode < 0) return Hmd::ParameterInvalid;
-    std::lock_guard lock(stateMutex);
-    ipdMode = mode;
-    ipdDistances = distances;
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -346,18 +281,12 @@ int APS5_VABI sceHmdReprojectionSetUserEventStart(std::int64_t eventQueue, std::
 }
 
 int APS5_VABI sceHmdDistortionSetOutputMinColor(float red, float green, float blue) {
-    if (!initialized.load()) return Hmd::NotInitialized;
-    if (!IsValidMinColorChannel(red) || !IsValidMinColorChannel(green) || !IsValidMinColorChannel(blue)) {
-        return Hmd::ParameterInvalid;
-    }
-    std::lock_guard lock(stateMutex);
-    distortionOutputMinColor = {red, green, blue};
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceHmdInternalSetVirtualDisplayDepth(std::uint8_t depth) {
-    std::lock_guard lock(stateMutex);
-    virtualDisplayDepth = depth;
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -381,12 +310,8 @@ int APS5_VABI sceHmdReprojectionClearUserEventEnd(void) {
 }
 
 int APS5_VABI sceHmdInternalGetIPD(HmdEyeDistances* distances) {
-    HmdEyeDistances value{};
-    {
-        std::lock_guard lock(stateMutex);
-        value = ipdDistances;
-    }
-    return CopyOutValue(distances, value);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdInternalSetVRMode(std::int32_t enabled) {
@@ -426,8 +351,7 @@ int APS5_VABI sceHmdGet2DEyeOffset(std::int32_t handle, HmdEyeOffset* leftOffset
 }
 
 int APS5_VABI sceHmdInternalSetDebugSocialScreenMode(std::uint8_t mode) {
-    std::lock_guard lock(stateMutex);
-    debugSocialScreenMode = mode;
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -498,12 +422,8 @@ int APS5_VABI sceHmdReprojectionQueryOnionBuffAlign(void) {
 }
 
 int APS5_VABI sceHmdInternalGetDebugMode(std::uint8_t* mode) {
-    std::uint8_t value = 0;
-    {
-        std::lock_guard lock(stateMutex);
-        value = debugMode;
-    }
-    return CopyOutValue(mode, value);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 bool APS5_VABI sceHmdInternalIsMiniAppVr2d(void) {
@@ -515,12 +435,7 @@ bool APS5_VABI sceHmdInternalIsCommonDlgVr2d(void) {
 }
 
 int APS5_VABI sceHmdReprojectionSetOutputMinColor(float red, float green, float blue) {
-    if (!IsValidMinColorChannel(red) || !IsValidMinColorChannel(green) || !IsValidMinColorChannel(blue)) {
-        return Hmd::ParameterInvalid;
-    }
-    if (!reprojectionInitialized.load()) return Hmd::NotInitialized;
-    std::lock_guard lock(stateMutex);
-    reprojectionOutputMinColor = {red, green, blue};
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -535,9 +450,8 @@ int APS5_VABI sceHmdReprojectionDebugGetLastInfo(HmdReprojectionDebugInfo* info)
 }
 
 int APS5_VABI sceHmdInternalSetM2LedOn(std::int32_t handle, std::uint32_t ledMask, std::uint32_t brightness) {
-    (void)ledMask;
-    (void)brightness;
-    return HandleGatedResult(handle);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdGetFieldOfView(std::int32_t handle, HmdFieldOfView* fieldOfView) {
@@ -552,26 +466,17 @@ int APS5_VABI sceHmdReprojectionAddDisplayBuffer(std::int32_t bufferIndex, const
 }
 
 int APS5_VABI sceHmdInternalSetIpdSettingEnableForSystemService(std::uint8_t enabled) {
-    if (enabled > 1) return Hmd::ParameterInvalid;
-    std::lock_guard lock(stateMutex);
-    ipdSettingEnableForSystemService = enabled;
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceHmdInternalSetLedOn(std::int32_t handle, std::uint32_t ledMask) {
-    (void)ledMask;
-    return HandleGatedResult(handle);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdInternal3dAudioSendData(std::int32_t port, const void* data, std::int32_t size) {
-    if (port != 0) return Hmd::ParameterInvalid;
-    if (!data) return Hmd::ParameterNull;
-    if (size <= 0) return Hmd::ParameterInvalid;
-    const int savedErrno = errno;
-    const bool readable = GuestReadable_nid_no_patch(data, static_cast<std::size_t>(size));
-    errno = savedErrno;
-    if (!readable) return Hmd::ParameterNull;
-    if (!audio3dOpen.load()) return Hmd::AudioNotOpened;
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -581,8 +486,8 @@ int APS5_VABI sceHmdReprojectionInitialize(const HmdReprojectionInitializeParame
 }
 
 int APS5_VABI sceHmdInternalGetDeviceInformationByHandle(std::int32_t handle, HmdDeviceInformation* information) {
-    if (!information) return Hmd::ParameterNull;
-    return HandleGatedResult(handle);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdReprojectionStopLiveCapture(void) {
@@ -609,8 +514,8 @@ int APS5_VABI sceHmdReprojectionStartCapture(void) {
 }
 
 int APS5_VABI sceHmdInternalGetDefaultLedData(std::int32_t handle, std::uint32_t* mask, HmdLedData* data) {
-    if (!mask || !data) return Hmd::ParameterNull;
-    return HandleGatedResult(handle);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdInternalDfuClose(void) {
@@ -628,8 +533,8 @@ int APS5_VABI sceHmdInternalSetHmuPowerControl(std::uint8_t control) {
 }
 
 int APS5_VABI sceHmdInternalBindDeviceWithUserId(std::int32_t handle, std::int32_t userId) {
-    if (userId == -1 || userId == 0xff) return Hmd::ParameterInvalid;
-    return HandleGatedResult(handle);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdInternalGetHmuSerialNumber(std::uint8_t* serialNumber) {
@@ -685,8 +590,7 @@ int APS5_VABI sceHmdInternalDfuStart(void) {
 }
 
 int APS5_VABI sceHmdInternalSetVirtualDisplayHeight(std::uint8_t height) {
-    std::lock_guard lock(stateMutex);
-    virtualDisplayHeight = height;
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -715,8 +619,7 @@ int APS5_VABI sceHmdInternalSeparateModeClose(void) {
 }
 
 int APS5_VABI sceHmdInternalSetDebugTextMode(std::uint8_t mode) {
-    std::lock_guard lock(stateMutex);
-    debugTextMode = mode;
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -731,12 +634,8 @@ int APS5_VABI sceHmdInternalSetHmuPowerControlForDebug(std::uint8_t control) {
 }
 
 int APS5_VABI sceHmdInternalGetVirtualDisplayHeight(std::uint8_t* height) {
-    std::uint8_t value = 0;
-    {
-        std::lock_guard lock(stateMutex);
-        value = virtualDisplayHeight;
-    }
-    return CopyOutValue(height, value);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdReprojectionStart(const HmdReprojectionFrameParameter* parameter, const HmdReprojectionPose* pose, std::uint64_t flipArg, const void* reserved) {
@@ -755,8 +654,7 @@ int APS5_VABI sceHmdInternalDfuOpen(void) {
 }
 
 int APS5_VABI sceHmdInternalSetDebugMode(std::uint8_t mode) {
-    std::lock_guard lock(stateMutex);
-    debugMode = mode;
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -775,10 +673,7 @@ int APS5_VABI sceHmdInternalCheckDeviceModelMk3(bool* isMk3) {
 }
 
 int APS5_VABI sceHmdSetVr2dEnable(std::int32_t enabled) {
-    if (!initialized.load()) return Hmd::NotInitialized;
-    if (enabled != 0 && enabled != 1) return Hmd::ParameterInvalid;
-    std::lock_guard lock(stateMutex);
-    vr2dEnabled = (enabled != 0);
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -830,12 +725,8 @@ int APS5_VABI sceHmdInternalSetDeviceConnection(std::uint64_t connection) {
 }
 
 int APS5_VABI sceHmdInternalGetVirtualDisplaySize(std::uint8_t* size) {
-    std::uint8_t value = 0;
-    {
-        std::lock_guard lock(stateMutex);
-        value = virtualDisplaySize;
-    }
-    return CopyOutValue(size, value);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdReprojectionUnsetDisplayBuffers(void) {
@@ -877,8 +768,7 @@ int APS5_VABI sceHmdInternalCrashReportOpen(void) {
 }
 
 int APS5_VABI sceHmdInternalSetDemoMode(std::uint8_t mode) {
-    std::lock_guard lock(stateMutex);
-    demoMode = mode;
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -908,12 +798,8 @@ int APS5_VABI sceHmdInternalSetUserType(std::uint8_t userType) {
 }
 
 int APS5_VABI sceHmdInternalGetDemoMode(std::uint8_t* mode) {
-    std::uint8_t value = 0;
-    {
-        std::lock_guard lock(stateMutex);
-        value = demoMode;
-    }
-    return CopyOutValue(mode, value);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdInternalMapSharedMemory(void) {
@@ -947,9 +833,8 @@ int APS5_VABI sceHmdInternalMmapGetCount(void) {
 }
 
 int APS5_VABI sceHmdInternalSetDefaultLedData(std::int32_t handle, std::uint32_t mask, const HmdLedData* data) {
-    (void)mask;
-    if (!data) return Hmd::ParameterNull;
-    return HandleGatedResult(handle);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdGetInertialSensorData(std::int32_t handle, HmdInertialSensorData* data, std::uint32_t count) {
@@ -966,8 +851,7 @@ int APS5_VABI sceHmdInternal3dAudioClose(std::int32_t port) {
 }
 
 int APS5_VABI sceHmdInternalSetBrightness(std::uint8_t brightness) {
-    std::lock_guard lock(stateMutex);
-    displayBrightness = brightness;
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -980,17 +864,13 @@ int APS5_VABI sceHmdInternalSeparateModeSendAudio(const HmdScreenData* data) {
 }
 
 int APS5_VABI sceHmdInternalGetStatusReport(std::int32_t handle, HmdStatusReport* report) {
-    if (!report) return Hmd::ParameterNull;
-    return HandleGatedResult(handle);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdInternalGetBrightness(std::uint8_t* brightness) {
-    std::uint8_t value = 0;
-    {
-        std::lock_guard lock(stateMutex);
-        value = displayBrightness;
-    }
-    return CopyOutValue(brightness, value);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdReprojectionFinalizeCapture(void) {
@@ -1026,12 +906,8 @@ int APS5_VABI sceHmdInternalSetDebugGpo(std::uint32_t value) {
 }
 
 int APS5_VABI sceHmdInternalGetIpdSettingEnableForSystemService(std::uint8_t* enabled) {
-    std::uint8_t value = 0;
-    {
-        std::lock_guard lock(stateMutex);
-        value = ipdSettingEnableForSystemService;
-    }
-    return CopyOutValue(enabled, value);
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceHmdReprojectionDebugGetLastInfoMultilayer(HmdReprojectionMultilayerDebugInfo* info) {
