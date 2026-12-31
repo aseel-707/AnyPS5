@@ -365,6 +365,8 @@ std::atomic<bool> sharedCollectWalks{std::getenv("APS5_NO_SHARED_COLLECT_WALKS")
 std::atomic<std::uint64_t> collectEpochBumps{0};
 std::atomic<std::uint64_t> prefetchRanges{0};
 std::atomic<std::uint64_t> prefetchWalks{0};
+std::atomic<std::uint64_t> prefetchContendedWalks{0};
+std::atomic<std::uint64_t> prefetchRests{0};
 std::atomic<std::uint64_t> unwatchSerial{0};
 
 struct UnwatchChange {
@@ -665,7 +667,7 @@ public:
         for (std::size_t i = 0; i < MemoryCounterCount; ++i) {
             AgcDriver::ProfilePrint_nid_no_patch(" %s %llu calls %.0f MiB %.1f s", MemoryCounterNames[i], static_cast<unsigned long long>(totals[i][0]), totals[i][1] / 1048576.0, totals[i][2] / 1e9);
         }
-        AgcDriver::ProfilePrint_nid_no_patch(" collect-memo hits %llu (%llu from other threads' walks), collect epochs %llu, prefetched %llu ranges (%llu walked)", static_cast<unsigned long long>(collectMemoHits.load()), static_cast<unsigned long long>(sharedWalkHits.load()), static_cast<unsigned long long>(collectEpochBumps.load()), static_cast<unsigned long long>(prefetchRanges.load()), static_cast<unsigned long long>(prefetchWalks.load()));
+        AgcDriver::ProfilePrint_nid_no_patch(" collect-memo hits %llu (%llu from other threads' walks), collect epochs %llu, prefetched %llu ranges (%llu walked, %llu with the tracker contended, %llu rests)", static_cast<unsigned long long>(collectMemoHits.load()), static_cast<unsigned long long>(sharedWalkHits.load()), static_cast<unsigned long long>(collectEpochBumps.load()), static_cast<unsigned long long>(prefetchRanges.load()), static_cast<unsigned long long>(prefetchWalks.load()), static_cast<unsigned long long>(prefetchContendedWalks.load()), static_cast<unsigned long long>(prefetchRests.load()));
         AgcDriver::ProfilePrint_nid_no_patch(" collect-dirty %llu tracker waits %llu / %llu", static_cast<unsigned long long>(collectDirty.load()), static_cast<unsigned long long>(trackerWaits.load()), static_cast<unsigned long long>(trackerAcquisitions.load()));
         AgcDriver::ProfilePrint_nid_no_patch(" | arena 0x%llx+0x%llx image 0x%llx+0x%llx forgets %llu (%.0f MiB)", static_cast<unsigned long long>(PagesBase()), static_cast<unsigned long long>(PagesSize()), static_cast<unsigned long long>(ImagePagesBase()), static_cast<unsigned long long>(ImagePagesSize()), static_cast<unsigned long long>(forgetCalls.load()), forgetBytes.load() / 1048576.0);
         {
@@ -2403,6 +2405,10 @@ public:
         publish();
     }
 
+    bool Contended() const {
+        return tracker.mutex.Contended();
+    }
+
     void Suspend() {
         lock.unlock();
     }
@@ -2742,8 +2748,38 @@ struct CollectPrefetch {
     std::size_t gapSamples = 0;
     std::unordered_map<std::uint64_t, std::uint64_t> lastWalk;
     std::atomic<std::uint64_t> bumps{0};
+    std::atomic<std::uint64_t> restUntil{0};
     std::uint64_t served = 0;
     bool started = false;
+};
+
+class CollectPrefetchPacing {
+public:
+    void Note(CollectPrefetch& prefetch, bool contended) {
+        ++walks;
+        if (contended) {
+            ++contendedWalks;
+            prefetchContendedWalks.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (walks < WindowWalks) return;
+        if (contendedWalks * ContendedShare < walks) rest = 0;
+        else {
+            rest = std::clamp(rest * 2, ShortestRest, LongestRest);
+            prefetch.restUntil.store(SteadyNanoseconds() + rest, std::memory_order_relaxed);
+            prefetchRests.fetch_add(1, std::memory_order_relaxed);
+        }
+        walks = 0;
+        contendedWalks = 0;
+    }
+
+private:
+    static constexpr std::uint32_t WindowWalks = 64;
+    static constexpr std::uint32_t ContendedShare = 8;
+    static constexpr std::uint64_t ShortestRest = 4'000'000;
+    static constexpr std::uint64_t LongestRest = 1'024'000'000;
+    std::uint32_t walks = 0;
+    std::uint32_t contendedWalks = 0;
+    std::uint64_t rest = 0;
 };
 
 CollectPrefetch& collectPrefetch() {
@@ -2762,7 +2798,13 @@ bool collectPrefetchWalking() {
     return collectPrefetchEnabled() && collectPrefetchSetting.load(std::memory_order_relaxed) != 0;
 }
 
+bool collectPrefetchResting() {
+    const auto until = collectPrefetch().restUntil.load(std::memory_order_relaxed);
+    return until != 0 && SteadyNanoseconds() < until;
+}
+
 thread_local bool collectPrefetchThread = false;
+thread_local bool collectPrefetchContended = false;
 
 std::uint64_t prefetchPeriod(const CollectPrefetch& prefetch) {
     std::size_t best = 0;
@@ -2900,8 +2942,11 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
         if (end > from) tracker.publishObserved(from, end - 1, tick, walkStarted);
     }
     if (collectPrefetchThread) {
-        if (done != 0) prefetchWalks.fetch_add(1, std::memory_order_relaxed);
-    } else if (shared && done != 0 && status == Status::Complete && collectPrefetchEnabled()) {
+        if (done != 0) {
+            collectPrefetchContended = lock.Contended();
+            prefetchWalks.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else if (shared && done != 0 && status == Status::Complete && collectPrefetchEnabled() && !collectPrefetchResting()) {
         notePrefetchRange(first, stop);
     }
     if (status != Status::Complete) return {status, 0};
@@ -2913,6 +2958,7 @@ void runCollectPrefetch() {
     auto& prefetch = collectPrefetch();
     std::vector<std::pair<std::uint64_t, std::uint64_t>> pending;
     std::unordered_set<std::uint64_t> seen;
+    CollectPrefetchPacing pacing;
     for (;;) {
         std::uint64_t bump = 0;
         {
@@ -2933,10 +2979,13 @@ void runCollectPrefetch() {
         HostThreadSlot<std::uint64_t, CollectEpochSlot>::Set(lastBumpedEpoch.load(std::memory_order_acquire));
         HostThreadSlot<std::uint64_t, CollectSinceSlot>::Set(SteadyNanoseconds());
         for (const auto& [first, stop] : pending) {
-            if (prefetch.bumps.load(std::memory_order_acquire) != bump) break;
+            if (prefetch.bumps.load(std::memory_order_acquire) != bump || collectPrefetchResting()) break;
             if (!seen.insert(first * 0x9e3779b97f4a7c15ull ^ stop).second) continue;
             prefetchRanges.fetch_add(1, std::memory_order_relaxed);
+            const auto walked = prefetchWalks.load(std::memory_order_relaxed);
+            collectPrefetchContended = false;
             static_cast<void>(observe(first, static_cast<std::size_t>(stop - first), true));
+            if (prefetchWalks.load(std::memory_order_relaxed) != walked) pacing.Note(prefetch, collectPrefetchContended);
         }
     }
 }
@@ -2947,7 +2996,7 @@ void bumpCollectPrefetch() {
     {
         std::lock_guard lock(prefetch.mutex);
         prefetch.bumps.fetch_add(1, std::memory_order_release);
-        if (!collectPrefetchWalking()) return;
+        if (!collectPrefetchWalking() || collectPrefetchResting()) return;
         if (!prefetch.started) {
             prefetch.started = true;
             Libc::StartHostThread(runCollectPrefetch).detach();
@@ -3236,6 +3285,10 @@ void SetCollectPrefetch(bool enabled) {
 
 std::uint64_t CollectPrefetchWalks() {
     return prefetchWalks.load(std::memory_order_relaxed);
+}
+
+std::uint64_t CollectPrefetchRests() {
+    return prefetchRests.load(std::memory_order_relaxed);
 }
 
 namespace {

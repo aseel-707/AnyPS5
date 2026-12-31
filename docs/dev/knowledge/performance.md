@@ -4,6 +4,16 @@ The main benchmark is God of War Ragnarök (`PPSA08330`) on Windows, from start 
 
 ## Open
 
+### 2026-12-31: the collect prefetch thread holds the draw committer up in titles with many epoch bumps per frame
+- Problem: the start of the first level of Viewfinder (PPSA10249) runs at 20 to 24 fps with the GPU busy about 17 ms of a 42 ms frame. Queue 0's draw committer is busy 9.6 of 10 s (112472 commits at 85 us).
+- Cause: the collect prefetch thread (upstream PR 27463) walks ranges under the write tracker mutex after every collect epoch bump. It was measured in a title with 5 bumps per frame and about 32 thousand walks per 10 s. Viewfinder makes about 180 bumps per frame and 320 thousand walks per 10 s. A quarter of the committer's busy samples (`APS5_SAMPLE_COMMITTER`) waited for that mutex.
+- Fix: #@@PR@@ (draft). When at least one in eight of its last 64 walks finds the mutex contended, the thread rests for 4 ms, doubling up to 1024 ms while that repeats. No range is recorded meanwhile.
+- Numbers (Claude, `7741f2ccb06d` without and with the fix, warm shader cache, saved position, standing still, 24 s per run, runs with the same view only): old 21.4 and 19.7 fps in the alternating runs and 23.3 to 23.9 in four earlier ones; new 31.3 and 28.9 fps. `APS5_NO_COLLECT_PREFETCH=1` on the old build: 28.8 and 31.6 fps.
+- God of War menu (flips 305 to 420, mean ms per flip, `APS5_COLD_INDIRECT_PREBUILD=1`): old 398.2, 409.9 and 438.2, new 397.2 and 388.8. Not slower; two runs do not show a gain.
+- Tried in the same scene without a gain: `APS5_DRAW_PIPELINE=1`, `APS5_LABEL_HOLD_WHILE_QUEUED=1`, `APS5_ASYNC_SUBMIT=1` (one valid run each).
+- When measuring: about one run in five starts the level with another camera and gives 35 to 38 fps with either build. Compare the pictures before comparing the numbers.
+- Not measured: the title the prefetch was made for, other PCs, Linux.
+
 ### 2026-12-29: a cold indirect dispatch that stays empty makes the CPU wait for the GPU in every menu frame
 - Problem: `VulkanDevice::CheckColdIndirectArguments` (commit `3623d10af1c`) reads the arguments of a large indirect compute dispatch (32768 SPIR-V words or more) on the CPU while its pipeline is not built. In the menu the arguments stay empty, so the dispatch is skipped, the pipeline is never built and the wait returns in every frame.
 - Fix: #322 (draft), `APS5_COLD_INDIRECT_PREBUILD=1`, off by default. An empty result starts building the pipeline in the background; later dispatches use the GPU indirect path without the CPU wait.

@@ -74,17 +74,21 @@ public:
         return state.compare_exchange_strong(expected, Locked, std::memory_order_acquire, std::memory_order_relaxed);
     }
 
+    bool Contended() const noexcept {
+        return state.load(std::memory_order_relaxed) == ContendedState;
+    }
+
     void unlock() noexcept {
-        if (state.exchange(Unlocked, std::memory_order_release) == Contended) WakeOne(state);
+        if (state.exchange(Unlocked, std::memory_order_release) == ContendedState) WakeOne(state);
     }
 
 private:
     static constexpr std::uint32_t Unlocked = 0;
     static constexpr std::uint32_t Locked = 1;
-    static constexpr std::uint32_t Contended = 2;
+    static constexpr std::uint32_t ContendedState = 2;
 
     [[gnu::noinline]] void lockContended() noexcept {
-        while (state.exchange(Contended, std::memory_order_acquire) != Unlocked) WaitWhile(state, Contended);
+        while (state.exchange(ContendedState, std::memory_order_acquire) != Unlocked) WaitWhile(state, ContendedState);
     }
 
     std::atomic<std::uint32_t> state{Unlocked};
