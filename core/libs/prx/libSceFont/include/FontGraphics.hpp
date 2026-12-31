@@ -33,6 +33,38 @@ int GraphicsDrawupFillRadialGradient(FontGraphicsFrame* graphicsObject, std::uin
 int GraphicsAppendGradientSegment(FontGraphicsFrame* graphicsObject, void* gradient, float position, const void* color);
 int GraphicsDrawupFillTextureImageObject(FontGraphicsFrame* graphicsObject, const void* fillObject, std::uint32_t mode, void** output, float x, float y, float width, float height);
 int GraphicsDrawupFillTexturePatternObject(FontGraphicsFrame* graphicsObject, const void* fillObject, std::uint32_t mode, std::uint32_t format, std::uint32_t select, std::uint32_t dimension1, std::uint32_t option1, std::uint32_t option2, std::uint32_t dimension2, void** output);
+int GraphicsGetDeviceUsage(FontGraphicsDevice* device, FontGraphicsDeviceUsage* usage);
+int GraphicsBeginFrame(FontGraphicsFrame* frame, std::uint64_t flags, FontGraphicsResource** resource);
+int GraphicsEndFrame(FontGraphicsFrame* frame);
+int GraphicsDrawingCancel(FontGraphicsFrame** frame);
+int GraphicsDrawingFinish(FontGraphicsFrame** frame, FontGraphicsDevice* device);
+int GraphicsExchangeResource(FontGraphicsResource* resource, FontGraphicsDesignResource* replacement, FontGraphicsDesignResource** previous);
+int GraphicsSetFramePolicy(FontGraphicsResource* resource, std::int32_t policy, std::uint32_t value);
+int GraphicsSetupClipping(FontGraphicsResource* resource, const FontGraphicsRegion* region);
+int GraphicsSetupColorRates(FontGraphicsResource* resource, float red, float green, float blue, float alpha);
+int GraphicsSetupFillMethod(FontGraphicsResource* resource, const FontGraphicsFillMethod* method);
+int GraphicsSetupFillRates(FontGraphicsResource* resource, const FontGraphicsFillRates* rates);
+int GraphicsSetupGlyphFill(FontGraphicsResource* resource, const FontGraphicsFill* fill);
+int GraphicsSetupGlyphFillPlot(FontGraphicsResource* resource, const FontGraphicsFillPlot* plot);
+int GraphicsSetupHandleDefault(FontGraphicsResource* resource, std::uint64_t flags);
+int GraphicsSetupLocation(FontGraphicsResource* resource, float x, float y);
+int GraphicsSetupPositioning(FontGraphicsResource* resource, std::uint32_t flags, float x, float y);
+int GraphicsSetupRotation(FontGraphicsResource* resource, float angle, float pivotX, float pivotY);
+int GraphicsSetupScaling(FontGraphicsResource* resource, float scaleX, float scaleY, float pivotX, float pivotY);
+int GraphicsSetupShapeFill(FontGraphicsResource* resource, const FontGraphicsFill* fill);
+int GraphicsSetupShapeFillPlot(FontGraphicsResource* resource, const FontGraphicsFillPlot* plot);
+int GraphicsUpdateClipping(FontGraphicsResource* resource, const FontGraphicsRegion* region);
+int GraphicsUpdateColorRates(FontGraphicsResource* resource, float red, float green, float blue, float alpha);
+int GraphicsUpdateFillMethod(FontGraphicsResource* resource, const FontGraphicsFillMethod* method);
+int GraphicsUpdateFillRates(FontGraphicsResource* resource, const FontGraphicsFillRates* rates);
+int GraphicsUpdateGlyphFill(FontGraphicsResource* resource, const FontGraphicsFill* fill);
+int GraphicsUpdateGlyphFillPlot(FontGraphicsResource* resource, const FontGraphicsFillPlot* plot);
+int GraphicsUpdateLocation(FontGraphicsResource* resource, float x, float y);
+int GraphicsUpdatePositioning(FontGraphicsResource* resource, std::uint32_t flags, float x, float y);
+int GraphicsUpdateRotation(FontGraphicsResource* resource, float angle, float pivotX, float pivotY);
+int GraphicsUpdateScaling(FontGraphicsResource* resource, float scaleX, float scaleY, float pivotX, float pivotY);
+int GraphicsUpdateShapeFill(FontGraphicsResource* resource, const FontGraphicsFill* fill);
+int GraphicsUpdateShapeFillPlot(FontGraphicsResource* resource, const FontGraphicsFillPlot* plot);
 
 }
 
