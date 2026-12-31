@@ -151,7 +151,8 @@ static std::filesystem::file_status LinkStatus(const std::filesystem::path& path
         const HANDLE find = FindFirstFileW(path.c_str(), &entry);
         if (find != INVALID_HANDLE_VALUE) {
             FindClose(find);
-            if ((entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && entry.dwReserved0 == IO_REPARSE_TAG_SYMLINK) {
+            if ((entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+                (entry.dwReserved0 == IO_REPARSE_TAG_SYMLINK || entry.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT)) {
                 error.clear();
                 return std::filesystem::file_status(std::filesystem::file_type::symlink);
             }
@@ -267,13 +268,19 @@ extern "C" int RenameGuestPath_nid_no_patch(const char* from, const char* to) {
         destinationError = toCopy.empty() ? 2 : RenameDotError_nid_no_patch(to);
     }
     try {
-        const auto source = ResolvePath_nid_no_patch(from);
+        const auto source = ResolveLinkPath_nid_no_patch(from, false, false);
         if (destinationError) {
             const int sourceError = SourceLookupError_nid_no_patch(source);
             errno = sourceError ? sourceError : destinationError;
             return -1;
         }
-        const auto destination = ResolvePath_nid_no_patch(to);
+        std::filesystem::path destination;
+        if (const int error = ResolvePathError_nid_no_patch(to, destination, false, false, false)) {
+            constexpr int GuestEnametoolong = 63;
+            const int sourceError = error == GuestEnametoolong ? 0 : SourceLookupError_nid_no_patch(source);
+            errno = sourceError ? sourceError : error;
+            return -1;
+        }
         int error = RenamePath_nid_no_patch(source, destination, !std::filesystem::path(to).has_root_name());
         if (error == 2) {
             std::error_code status;

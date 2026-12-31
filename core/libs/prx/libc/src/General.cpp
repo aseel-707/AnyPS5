@@ -1375,13 +1375,13 @@ extern "C" const char* SetResolutionBase_nid_no_patch(const char* base) noexcept
     return std::exchange(g_resolutionBase, base);
 }
 
-static std::filesystem::path ResolveLocked(const char* path, ModuleLookup module, bool archived) {
+static std::filesystem::path ResolveLocked(const char* path, ModuleLookup module, bool archived, FinalLink final = FinalLink::Follow) {
     if (!path) { APS5_INVALID_ARG_EX; }
     if (archived) AppArchiveReady_nid_no_patch();
     auto& state = Directories();
     std::lock_guard lock(state.mutex);
     const auto aliases = SnapshotAliases();
-    return Resolve(state, path, aliases, module, archived);
+    return Resolve(state, path, aliases, module, archived, false, 0, final);
 }
 
 static std::vector<std::filesystem::path> PhysicalRootsHolding(const std::filesystem::path& physical) {
@@ -1528,8 +1528,9 @@ extern "C" bool InsideApp0_nid_no_patch(const std::filesystem::path& directory) 
 }
 #endif
 
-extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& directory, const char* path, std::filesystem::path& resolved) {
+extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& directory, const char* path, std::filesystem::path& resolved, bool followFinal) {
     const RestoreErrno restore;
+    const auto final = followFinal ? FinalLink::Follow : FinalLink::Keep;
     try {
         if (path == nullptr) { APS5_INVALID_ARG_EX; }
         auto& state = Directories();
@@ -1537,7 +1538,7 @@ extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& 
         std::lock_guard lock(state.mutex);
         const auto aliases = SnapshotAliases();
         if (path[0] == '/') {
-            resolved = Resolve(state, path, aliases, ModuleLookup::None, true);
+            resolved = Resolve(state, path, aliases, ModuleLookup::None, true, false, 0, final);
             return 0;
         }
         if (path[0] == '\\') return 2;
@@ -1550,12 +1551,12 @@ extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& 
             return 0;
         }
         if (guestDirectory->anchoredRoot) {
-            resolved = ResolveAnchored(state, guestDirectory->path, path, true, FinalLink::Follow);
+            resolved = ResolveAnchored(state, guestDirectory->path, path, true, final);
             return 0;
         }
         const auto prefix = guestDirectory->path.empty() ? std::string("/") : "/" + guestDirectory->path + "/";
         const std::string guest = prefix + path;
-        resolved = Resolve(state, guest.c_str(), aliases, ModuleLookup::None, true, true, prefix.size());
+        resolved = Resolve(state, guest.c_str(), aliases, ModuleLookup::None, true, true, prefix.size(), final);
         return 0;
     } catch (const GuestPathAmbiguityError&) {
         return 2;
@@ -1835,6 +1836,13 @@ extern "C" std::filesystem::path ResolvePath_nid_no_patch(const char* path) {
     const RestoreErrno restore;
     auto resolved = ResolveLocked(path, ModuleLookup::None, true);
     AppArchiveRefuseOnly_nid_no_patch(resolved, path, "reading");
+    return resolved;
+}
+
+extern "C" std::filesystem::path ResolveLinkPath_nid_no_patch(const char* path, bool module, bool archived) {
+    const RestoreErrno restore;
+    auto resolved = ResolveLocked(path, module ? ModuleLookup::Fallback : ModuleLookup::None, true, FinalLink::Keep);
+    if (!archived) AppArchiveRefuseOnly_nid_no_patch(resolved, path, "reading");
     return resolved;
 }
 
