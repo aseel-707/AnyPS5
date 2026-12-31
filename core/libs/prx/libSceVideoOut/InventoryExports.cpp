@@ -84,8 +84,14 @@ int APS5_VABI sceVideoOutConfigureLayout() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceVideoOutConfigureOptionsInitialize_() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceVideoOutConfigureOptionsInitialize_(void* option, std::uint32_t size) {
+    if (option == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (size != 16u) return VIDEO_OUT_ERROR_INVALID_VALUE;
+    constexpr std::array<std::byte, 16> zero{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(option, zero.data(), zero.size());
+    errno = savedErrno;
+    return copied ? 0 : VIDEO_OUT_ERROR_INVALID_ADDRESS;
 }
 
 int APS5_VABI sceVideoOutConfigureOutputEx() {
@@ -123,11 +129,6 @@ int APS5_VABI sceVideoOutConfigureOutputMode_(int handle, std::uint32_t reserved
 int APS5_VABI sceVideoOutControlHdcpEncryption() {
     NotImplemented_nid_no_patch(__func__);
 }
-
-int APS5_VABI sceVideoOutCursorIsUpdatePending() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceVideoOutCursorSetPositionStereo() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -178,19 +179,9 @@ int APS5_VABI sceVideoOutDeleteDriver() {
 int APS5_VABI sceVideoOutDriverAddEvent() {
     NotImplemented_nid_no_patch(__func__);
 }
-
-int APS5_VABI sceVideoOutDriverDecrementBufferLabel() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceVideoOutDriverDeleteEvent() {
     NotImplemented_nid_no_patch(__func__);
 }
-
-int APS5_VABI sceVideoOutDriverGetBufferLabelAddress() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceVideoOutDriverGetEopHandle() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -202,15 +193,6 @@ int APS5_VABI sceVideoOutDriverGetFinishedEopHandle() {
 int APS5_VABI sceVideoOutDriverGetLatestEopHandle() {
     return VideoOutErrorDeviceFailure;
 }
-
-int APS5_VABI sceVideoOutDriverIncrementBufferLabel() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI sceVideoOutDriverResetBufferLabel() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceVideoOutDriverTriggerEvent() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -390,27 +372,9 @@ int APS5_VABI sceVideoOutSetToneMap_() {
 int APS5_VABI sceVideoOutSetVrrMaster() {
     NotImplemented_nid_no_patch(__func__);
 }
-
-int APS5_VABI sceVideoOutSysAddSetModeEvent() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI sceVideoOutSysAddVblankEvent2() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI sceVideoOutSysAddVblankEvent() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceVideoOutSysChangePipelineLayout() {
     NotImplemented_nid_no_patch(__func__);
 }
-
-int APS5_VABI sceVideoOutSysClose() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceVideoOutSysConfigureLayout() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -418,19 +382,6 @@ int APS5_VABI sceVideoOutSysConfigureLayout() {
 int APS5_VABI sceVideoOutSysConfigureOutputMode() {
     NotImplemented_nid_no_patch(__func__);
 }
-
-int APS5_VABI sceVideoOutSysConfigureOutput() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI sceVideoOutSysDeleteVblankEvent2() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI sceVideoOutSysDeleteVblankEvent() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceVideoOutSysFloatPort() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -453,11 +404,6 @@ int APS5_VABI sceVideoOutSysGetCurrentOutputMode() {
 int APS5_VABI sceVideoOutSysGetDeviceInfo() {
     NotImplemented_nid_no_patch(__func__);
 }
-
-int APS5_VABI sceVideoOutSysGetFlipStatus() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceVideoOutSysGetKsvList() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -465,31 +411,9 @@ int APS5_VABI sceVideoOutSysGetKsvList() {
 int APS5_VABI sceVideoOutSysGetMonitorInfo_() {
     return -1;
 }
-
-int APS5_VABI sceVideoOutSysGetOutputStatus() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceVideoOutSysGetPipelineStatus(std::uint32_t* out, std::uint64_t reserved) {
+    return sceVideoOutGetPipelineStatus(out, reserved);
 }
-
-int APS5_VABI sceVideoOutSysGetPipelineStatus() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI sceVideoOutSysGetResolutionStatus2() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI sceVideoOutSysGetResolutionStatus() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI sceVideoOutSysGetVblankStatus2() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI sceVideoOutSysGetVblankStatus() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceVideoOutSysGetVideoOutModeByBusSpecifier() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -513,11 +437,6 @@ int APS5_VABI sceVideoOutSysIsModeS3d(const void* mode) {
     if (mode == nullptr || !GuestBytes(static_cast<const std::uint8_t*>(mode) + 0x10).CopyIn(&value, sizeof(value))) return 0;
     return value - 0xA0u < 2u || value == 0xFFFFFFFF81FFFFFFull ? 1 : 0;
 }
-
-int APS5_VABI sceVideoOutSysIsOutputSupported() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceVideoOutSysIsSupportedByMonitorInfo_() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -880,32 +799,13 @@ extern "C" {
 int APS5_VABI sceVideoOutSysCursorObtain() {
     NotImplemented_nid_no_patch(__func__);
 }
-
-int APS5_VABI sceVideoOutSysCursorDisable() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceVideoOutSysCursorRelease() {
     NotImplemented_nid_no_patch(__func__);
 }
-
-int APS5_VABI sceVideoOutSysCursorIsUpdatePending() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI sceVideoOutSysCursorSetPosition() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI videoOutLegacyUnknown_spvjek0G4es_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("spvjek0G4es", videoOutLegacyUnknown_spvjek0G4es_nid_no_patch);
-
-int APS5_VABI sceVideoOutSysCursorEnable() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceVideoOutSetConfigurationMode() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -961,15 +861,6 @@ int APS5_VABI sceVideoOutLatencyMeasureSetStartPointAuto() {
 int APS5_VABI sceVideoOutSetDrrMonitorCapability() {
     NotImplemented_nid_no_patch(__func__);
 }
-
-int APS5_VABI sceVideoOutSysAddFlipEvent() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI sceVideoOutSysDeleteFlipEvent() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceVideoOutSysSetBusTransfer() {
     NotImplemented_nid_no_patch(__func__);
 }

@@ -16,8 +16,8 @@ int APS5_VABI libSceVideoOutUnknown_koLWa3yaO_minus_8_nid_no_patch();
 
 int APS5_VABI sceVideoOutLatencyMeasureSetStartPointAuto();
 int APS5_VABI sceVideoOutSetDrrMonitorCapability();
-int APS5_VABI sceVideoOutSysAddFlipEvent();
-int APS5_VABI sceVideoOutSysDeleteFlipEvent();
+int APS5_VABI sceVideoOutSysAddFlipEvent(KernelEqueue eq, int handle, void* udata);
+int APS5_VABI sceVideoOutSysDeleteFlipEvent(KernelEqueue eq, int handle);
 int APS5_VABI sceVideoOutSysSetBusTransfer();
 
 int APS5_VABI sceVideoOutDebugLatencyMeasureGetLatestLatency();
