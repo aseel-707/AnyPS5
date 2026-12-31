@@ -1,5 +1,7 @@
 # AGENTS.md
 
+On the `aseel-707/AnyPS5` fork, read [docs/dev/knowledge](docs/dev/knowledge/README.md) before you start: it records what was tried, measured, merged or rejected, and the owner's standing rules. Update the matching file in the same pull request whenever you fix, measure or reject something.
+
 AnyPS5 relinks PS5 executables into native Linux or Windows programs that run against reimplemented system libraries; it is not an emulator. The rules are [CONTRIBUTING.md](CONTRIBUTING.md) and [CONVENTIONS](docs/dev/CONVENTIONS.md); these are the ones agents break. Setup for each coding agent harness, and how agents behave on pull requests, is in [AGENT_HARNESSES](docs/dev/AGENT_HARNESSES.md).
 
 - No comments in code, except `#endif`, namespace ends, and the licence and copyright notice of code adapted from an upstream source (for example ICU or WebRTC). That notice stays verbatim at the top of the file, with a link to the pinned upstream commit. Attribution facts and known gaps still go in `docs/dev/debt/<library>.md`.
