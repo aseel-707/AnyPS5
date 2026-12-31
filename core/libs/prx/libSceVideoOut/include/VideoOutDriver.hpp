@@ -78,6 +78,7 @@ struct VideoOutOpenParam {
 static_assert(offsetof(VideoOutOpenParam, affinity) == 16);
 
 static constexpr int VIDEO_OUT_BUFFER_NUM_MAX = 16;
+static constexpr int VIDEO_OUT_CURSOR_NUM_MAX = 2;
 static constexpr int VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX = 4;
 static constexpr int VIDEO_OUT_NUM_MAX = 5;
 static constexpr int VIDEO_OUT_HMD_HANDLE = 4;
@@ -152,6 +153,16 @@ struct BufferAttributeGroup {
 
 AgcDriver::DisplayBuffer DescribeVideoOutBuffer(const VideoOutBuffer& buffer, const BufferAttributeGroup& group);
 
+struct VideoOutCursorState {
+    bool enabled = false;
+    bool magnify2x = false;
+    bool updatePending = false;
+    std::uint32_t posX = 0;
+    std::uint32_t posY = 0;
+    std::uint32_t hotSpotX = 0;
+    std::uint32_t hotSpotY = 0;
+};
+
 struct EventRegistration {
     KernelEqueue eq = 0;
     uint64_t generation = 0;
@@ -195,6 +206,7 @@ struct VideoOutConfig {
 
     std::array<VideoOutBuffer, VIDEO_OUT_BUFFER_NUM_MAX> buffers{};
     alignas(std::atomic_ref<std::uint64_t>::required_alignment) std::array<std::uint64_t, VIDEO_OUT_BUFFER_NUM_MAX> bufferLabels{};
+    std::array<VideoOutCursorState, VIDEO_OUT_CURSOR_NUM_MAX> cursors{};
     std::array<uint32_t, VIDEO_OUT_BUFFER_NUM_MAX> bufferPending{};
     std::array<BufferReuseTracker, VIDEO_OUT_BUFFER_NUM_MAX> bufferReuse;
     std::array<BufferAttributeGroup, VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX> groups{};
@@ -291,6 +303,7 @@ int CheckBufferSlots_nid_no_patch(const VideoOutConfig& cfg, int setIndex, int b
 class VideoOutDriver {
 public:
     static VideoOutDriver& Get();
+    static VideoOutDriver* TryGet() noexcept;
 
     VideoOutDriver();
     ~VideoOutDriver();
@@ -303,6 +316,7 @@ public:
     bool Close(int handle);
     std::shared_ptr<VideoOutConfig> GetConfig(int handle);
     std::shared_ptr<VideoOutConfig> FindConfig(int handle);
+    std::shared_ptr<VideoOutConfig> TryGetConfig(int handle);
     bool IsOpen(int handle);
     bool HasConfig(int handle);
     int GetBusType(int handle);

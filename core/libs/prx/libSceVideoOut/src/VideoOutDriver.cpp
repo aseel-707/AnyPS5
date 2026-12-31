@@ -536,6 +536,10 @@ VideoOutDriver& VideoOutDriver::Get() {
     return instance;
 }
 
+VideoOutDriver* VideoOutDriver::TryGet() noexcept {
+    return RunningDriver.load(std::memory_order_acquire);
+}
+
 bool VideoOutBufferRegistered_nid_postfix(int handle, int index) {
     auto* driver = RunningDriver.load(std::memory_order_acquire);
     if (!driver) return false;
@@ -738,6 +742,17 @@ bool VideoOutDriver::close(int handle) {
 }
 
 std::shared_ptr<VideoOutConfig> VideoOutDriver::FindConfig(int handle) {
+    std::lock_guard lock(mutex);
+    if (handle <= 0 || handle >= VIDEO_OUT_NUM_MAX) return nullptr;
+    return contexts[handle];
+}
+
+std::shared_ptr<VideoOutConfig> VideoOutDriver::TryGetConfig(int handle) {
+    {
+        std::lock_guard lock(flipQueue->mutex);
+        if (flipQueue->failure) std::rethrow_exception(flipQueue->failure);
+        if (flipQueue->stopping || LibcShutdownToken_nid_postfix().stop_requested()) throw ProcessShutdown{};
+    }
     std::lock_guard lock(mutex);
     if (handle <= 0 || handle >= VIDEO_OUT_NUM_MAX) return nullptr;
     return contexts[handle];

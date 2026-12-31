@@ -120,7 +120,7 @@ int APS5_VABI sceNpAsmClientExtGetPlayingTitleNpTitleToken();
 int APS5_VABI sceNpAsmClientExtInitialize();
 int APS5_VABI sceNpAsmClientExtTerminate();
 int APS5_VABI sceNpAsmClientGetNpComInfo2WithHmac();
-int APS5_VABI sceNpIntUnregisterCheckCallback();
+int APS5_VABI sceNpIntUnregisterCheckCallback(int callbackId);
 int APS5_VABI sceNpManagerIntBindSandbox();
 int APS5_VABI sceNpManagerIntClearAdultToChildConversionFlag();
 int APS5_VABI sceNpManagerIntClearBcAccessToken();
