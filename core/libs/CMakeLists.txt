@@ -431,7 +431,7 @@ if(BUILD_TESTING)
         target_compile_options(guest_kernel_sys_paths_tests PRIVATE -fasynchronous-unwind-tables)
         target_link_options(guest_kernel_sys_paths_tests PRIVATE -static -static-libgcc -static-libstdc++)
     endif()
-    set(kernelSysPathsCases statfs symlinkat symlinkat_errors futimesat readlink_limits readlinkat_limits dirfd_clamps dirfd_symlink_clamps)
+    set(kernelSysPathsCases statfs symlinkat symlinkat_errors futimesat readlink_limits readlinkat_limits dirfd_clamps dirfd_confinement dirfd_symlink_clamps)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # Mount namespaces exist only on Linux; elsewhere this case can only skip.
         list(APPEND kernelSysPathsCases readlink_remounts)

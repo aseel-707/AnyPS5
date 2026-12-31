@@ -463,6 +463,109 @@ int main(int argc, char** argv) {
             Require(!std::filesystem::exists(std::filesystem::symlink_status(parent / (tag + "-clamp-link"))));
             Require(std::filesystem::remove(localPath("clamp-link")));
         }
+    } else if (test == "dirfd_confinement") {
+        const auto openAt = LoadFunction<int (APS5_VABI*)(int, const char*, int, int)>(sys, "openat", patched);
+        const auto fstatAt = LoadFunction<int (APS5_VABI*)(int, const char*, FileStat*, int)>(sys, "fstatat", patched);
+        const auto fchownAt = LoadFunction<int (APS5_VABI*)(int, const char*, std::uint32_t, std::uint32_t, int)>(sys, "fchownat", patched);
+        const auto futimesAt = LoadFunction<int (APS5_VABI*)(int, const char*, const KernelTimeval*)>(sys, "futimesat", patched);
+        const auto addAlias = LoadFunction<void (*)(const char*, const char*)>(libc, "AddPathAlias_nid_no_patch", false, "AddPathAlias_nid_no_patch");
+        const auto removeAlias = LoadFunction<void (*)(const char*)>(libc, "RemovePathAlias_nid_no_patch", false, "RemovePathAlias_nid_no_patch");
+        const auto cwd = std::filesystem::current_path();
+        const auto tag = root.filename().string();
+        const auto outside = cwd.parent_path() / (tag + "-outside");
+        const auto name = [&](const std::string& suffix) { return tag + "-" + suffix; };
+        const auto write = [](const std::filesystem::path& target, const char* contents) {
+            std::ofstream stream(target);
+            stream << contents;
+            Require(stream.good());
+        };
+        const auto contents = [](const std::filesystem::path& source) {
+            std::ifstream stream(source);
+            std::string text;
+            stream >> text;
+            return text;
+        };
+        constexpr int readDirectory = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY;
+        constexpr int create = SCE_KERNEL_O_CREAT | SCE_KERNEL_O_WRONLY;
+        const KernelTimeval times[2]{{1000000000, 0}, {1000000001, 0}};
+        FileStat info{};
+        Require(std::filesystem::create_directories(outside / "save"));
+        Require(std::filesystem::create_directories(outside / "mounted"));
+        const auto secret = cwd.parent_path() / name("secret");
+        write(secret, "secret");
+        write(outside / name("save-secret"), "save-secret");
+        const auto secretTime = std::filesystem::last_write_time(secret);
+        const int guestRoot = open("/", readDirectory, 0);
+        Require(guestRoot >= 0);
+
+        for (const std::string& prefix : {std::string("../"), std::string("..\\..\\"), std::string("../../../")}) {
+            const int created = openAt(guestRoot, (prefix + name("created")).c_str(), create, 0644);
+            Require(created >= 0 && close(created) == 0);
+            Require(!std::filesystem::exists(cwd.parent_path() / name("created")));
+            Require(!std::filesystem::exists(cwd.parent_path().parent_path() / name("created")));
+            Require(std::filesystem::remove(cwd / name("created")));
+            const auto escape = prefix + name("secret");
+            Require(openAt(guestRoot, escape.c_str(), SCE_KERNEL_O_RDONLY, 0) == -1 && *error() == 2);
+            Require(openAt(guestRoot, escape.c_str(), SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_TRUNC, 0) == -1 && *error() == 2);
+            Require(fstatAt(guestRoot, escape.c_str(), &info, 0) == -1 && *error() == 2);
+            Require(fstatAt(guestRoot, escape.c_str(), &info, 0x0200) == -1 && *error() == 2);
+            Require(fchownAt(guestRoot, escape.c_str(), 0, 0, 0) == -1 && *error() == 2);
+            Require(futimesAt(guestRoot, escape.c_str(), times) == -1 && *error() == 2);
+        }
+        Require(contents(secret) == "secret" && std::filesystem::last_write_time(secret) == secretTime);
+
+        const auto app0 = root / "app0";
+        Require(std::filesystem::create_directory(app0));
+        write(root / "sibling", "sibling");
+        addAlias("/mnt/sandbox/TEST00000_000/app0", std::filesystem::absolute(app0).string().c_str());
+        const int app0Fd = open(("/" + app0.generic_string()).c_str(), readDirectory, 0);
+        Require(app0Fd >= 0);
+        Require(fstatAt(app0Fd, "../sibling", &info, 0) == 0);
+        const int sibling = openAt(app0Fd, "../sibling", SCE_KERNEL_O_RDONLY, 0);
+        Require(sibling >= 0 && close(sibling) == 0);
+        Require(openAt(app0Fd, ("../../../" + name("secret")).c_str(), SCE_KERNEL_O_RDONLY, 0) == -1 && *error() == 2);
+        Require(close(app0Fd) == 0);
+        removeAlias("/mnt/sandbox/TEST00000_000/app0");
+
+        const auto physical = root / "physical";
+        Require(std::filesystem::create_directories(physical / "sub"));
+        write(physical / "victim", "physical");
+        write(outside / "mounted" / "victim", "mounted");
+        const auto physicalGuest = "/" + physical.generic_string();
+        const int shadowed = open(physicalGuest.c_str(), readDirectory, 0);
+        Require(shadowed >= 0);
+        addAlias(physicalGuest.c_str(), (outside / "mounted").string().c_str());
+        const int truncated = openAt(shadowed, "victim", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_TRUNC, 0);
+        Require(truncated >= 0 && close(truncated) == 0);
+        Require(std::filesystem::file_size(physical / "victim") == 0);
+        Require(contents(outside / "mounted" / "victim") == "mounted");
+        const int kept = openAt(shadowed, "sub/../kept", create, 0644);
+        Require(kept >= 0 && close(kept) == 0);
+        Require(std::filesystem::exists(physical / "kept") && !std::filesystem::exists(outside / "mounted" / "kept"));
+        Require(close(shadowed) == 0);
+        removeAlias(physicalGuest.c_str());
+
+        const auto mount = "/" + name("savedata");
+        addAlias(mount.c_str(), (outside / "save").string().c_str());
+        const int saveDirectory = open(mount.c_str(), readDirectory, 0);
+        Require(saveDirectory >= 0);
+        const int save = openAt(saveDirectory, "save.bin", create, 0644);
+        Require(save >= 0 && close(save) == 0);
+        Require(std::filesystem::exists(outside / "save" / "save.bin"));
+        Require(openAt(saveDirectory, ("../" + name("save-secret")).c_str(), SCE_KERNEL_O_RDONLY, 0) == -1 && *error() == 2);
+        const int clamped = openAt(saveDirectory, ("../" + name("save-created")).c_str(), create, 0644);
+        Require(clamped >= 0 && close(clamped) == 0);
+        Require(!std::filesystem::exists(outside / name("save-created")));
+        Require(std::filesystem::remove(cwd / name("save-created")));
+        removeAlias(mount.c_str());
+        Require(fstatAt(saveDirectory, "save.bin", &info, 0) == 0);
+        Require(openAt(saveDirectory, ("../" + name("save-secret")).c_str(), SCE_KERNEL_O_RDONLY, 0) == -1 && *error() == 2);
+        Require(openAt(saveDirectory, ("../" + name("save-created")).c_str(), create, 0644) == -1 && *error() == 2);
+        Require(!std::filesystem::exists(outside / name("save-created")));
+        Require(close(saveDirectory) == 0 && close(guestRoot) == 0);
+
+        Require(std::filesystem::remove(secret));
+        std::filesystem::remove_all(outside);
     } else {
         Require(false);
     }
