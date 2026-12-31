@@ -49,18 +49,18 @@ struct Row {
 constexpr std::array<Row, 14> Rows{{
     {5u, 3u, {0x96u, 0u, 0u, 0u}},
     {18u, 2u, {0x8fu, 0x96u, 0u, 0u}},
-    {18u, 3u, {0u, 0u, 0u, 0u}},
+    {18u, 3u, {0x8fu, 0x96u, 0u, 0u}},
     {60u, 0u, {0x81u, 0x88u, 0x8fu, 0x96u}},
-    {60u, 1u, {0u, 0u, 0u, 0u}},
+    {60u, 1u, {0x81u, 0x88u, 0x8fu, 0x96u}},
     {11u, 2u, {0x968fu, 0u, 0u, 0u}},
-    {11u, 3u, {0u, 0u, 0u, 0u}},
+    {11u, 3u, {0x968fu, 0u, 0u, 0u}},
     {27u, 4u, {0xa49du, 0xb2abu, 0u, 0u}},
-    {27u, 6u, {0u, 0u, 0u, 0u}},
+    {27u, 6u, {0xa49du, 0xb2abu, 0u, 0u}},
     {69u, 0u, {0x8881u, 0x968fu, 0xa49du, 0xb2abu}},
     {69u, 4u, {0xa49du, 0xb2abu, 0xc1b8u, 0xcfc6u}},
-    {69u, 2u, {0u, 0u, 0u, 0u}},
+    {69u, 2u, {0x8881u, 0x968fu, 0xa49du, 0xb2abu}},
     {20u, 4u, {0xb2aba49du, 0u, 0u, 0u}},
-    {20u, 2u, {0u, 0u, 0u, 0u}},
+    {20u, 2u, {0x968f8881u, 0u, 0u, 0u}},
 }};
 
 constexpr std::array<Format, 7> Formats{{{5u, 1u, 1u}, {18u, 1u, 2u}, {60u, 1u, 4u}, {11u, 2u, 1u}, {27u, 2u, 2u}, {69u, 2u, 4u}, {20u, 4u, 1u}}};
@@ -97,11 +97,11 @@ std::uint32_t Component(const Case& test, std::uint32_t lane, std::uint32_t comp
     const auto offset = lane + test.immediate;
     const auto element = test.format.width * test.format.components;
     const auto alignment = std::min(element, 4u);
-    const bool aligned = (test.soffset + offset) % alignment == 0u;
+    const auto start = test.soffset + offset - (test.soffset + offset) % alignment;
     const bool inRange = test.structured ? offset + element <= Stride : test.soffset <= test.records && offset + element <= test.records - test.soffset;
-    if (!aligned || !inRange) return 0u;
+    if (!inRange) return 0u;
     std::uint32_t value = 0u;
-    for (std::uint32_t byte = 0u; byte < test.format.width; ++byte) value |= static_cast<std::uint32_t>(Source[test.soffset + offset + component * test.format.width + byte]) << (8u * byte);
+    for (std::uint32_t byte = 0u; byte < test.format.width; ++byte) value |= static_cast<std::uint32_t>(Source[start + component * test.format.width + byte]) << (8u * byte);
     return value;
 }
 
@@ -197,8 +197,8 @@ int main() {
         for (const auto wave : {32u, 64u}) {
             for (const auto& test : cases) Run(*device, test, wave);
         }
-        Require(Failures == 0u, "typed buffer loads differ from RDNA2");
-        std::puts("typed buffer loads return zero off their element alignment like RDNA2, wave32/wave64");
+        Require(Failures == 0u, "typed buffer loads differ from the console's DWORD alignment mode");
+        std::puts("typed buffer loads round down to their element alignment like the console's DWORD alignment mode, wave32/wave64");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
