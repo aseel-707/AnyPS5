@@ -193,20 +193,31 @@ static TransformSlots ProgramTransformSlots() {
 
 struct TransformExports {
     const char* cloneName;
-    decltype(&_ZNK7WebCore24MatrixTransformOperation5cloneEv) clone;
+    TransformOperation** (APS5_VABI* clone)(TransformOperation**, const TransformOperation*);
     const char* isEqualName;
-    decltype(&_ZNK7WebCore24MatrixTransformOperationeqERKNS_18TransformOperationE) isEqual;
+    bool (APS5_VABI* isEqual)(const TransformOperation*, const TransformOperation&);
     const char* applyName;
-    decltype(&_ZNK7WebCore24MatrixTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE) apply;
+    bool (APS5_VABI* apply)(const TransformOperation*, TransformationMatrix&, const FloatSize&);
     const char* dumpName;
-    decltype(&_ZNK7WebCore24MatrixTransformOperation4dumpERN3WTF10TextStreamE) dump;
+    void (APS5_VABI* dump)(const TransformOperation*, TextStream&);
 };
 
-#define ExportsOf(name)                                                                      \
-    TransformExports {                                                                       \
-        Named(_ZNK7WebCore##name##5cloneEv), Named(_ZNK7WebCore##name##eqERKNS_18TransformOperationE), \
-            Named(_ZNK7WebCore##name##5applyERNS_20TransformationMatrixERKNS_9FloatSizeE),   \
-            Named(_ZNK7WebCore##name##4dumpERN3WTF10TextStreamE)                             \
+#define OperationStringifyInner(symbol) #symbol
+#define OperationStringify(symbol) OperationStringifyInner(symbol)
+#define ExportsOf(name)                                                                                                  \
+    TransformExports {                                                                                                   \
+        OperationStringify(_ZNK7WebCore##name##5cloneEv),                                                                \
+            reinterpret_cast<TransformOperation** (APS5_VABI*)(TransformOperation**, const TransformOperation*)>(        \
+                &_ZNK7WebCore##name##5cloneEv),                                                                          \
+            OperationStringify(_ZNK7WebCore##name##eqERKNS_18TransformOperationE),                                       \
+            reinterpret_cast<bool (APS5_VABI*)(const TransformOperation*, const TransformOperation&)>(                   \
+                &_ZNK7WebCore##name##eqERKNS_18TransformOperationE),                                                     \
+            OperationStringify(_ZNK7WebCore##name##5applyERNS_20TransformationMatrixERKNS_9FloatSizeE),                  \
+            reinterpret_cast<bool (APS5_VABI*)(const TransformOperation*, TransformationMatrix&, const FloatSize&)>(     \
+                &_ZNK7WebCore##name##5applyERNS_20TransformationMatrixERKNS_9FloatSizeE),                                \
+            OperationStringify(_ZNK7WebCore##name##4dumpERN3WTF10TextStreamE),                                           \
+            reinterpret_cast<void (APS5_VABI*)(const TransformOperation*, TextStream&)>(                                 \
+                &_ZNK7WebCore##name##4dumpERN3WTF10TextStreamE)                                                          \
     }
 
 struct Transform {
@@ -218,14 +229,14 @@ struct Transform {
 static std::vector<Transform> MakeTransforms() {
     const TransformationMatrix matrix;
     std::vector<Transform> transforms{
-        {Make<TransformOperation>(_ZN7WebCore26IdentityTransformOperation6createEv), 16, ExportsOf(26IdentityTransformOperation)},
-        {Make<TransformOperation>(_ZN7WebCore24MatrixTransformOperation6createERKNS_20TransformationMatrixE, matrix), 64, ExportsOf(24MatrixTransformOperation)},
-        {Make<TransformOperation>(_ZN7WebCore26Matrix3DTransformOperation6createERKNS_20TransformationMatrixE, matrix), 144, ExportsOf(26Matrix3DTransformOperation)},
+        {Make<WebCore::IdentityTransformOperation>(_ZN7WebCore26IdentityTransformOperation6createEv), 16, ExportsOf(26IdentityTransformOperation)},
+        {Make<WebCore::MatrixTransformOperation>(_ZN7WebCore24MatrixTransformOperation6createERKNS_20TransformationMatrixE, matrix), 64, ExportsOf(24MatrixTransformOperation)},
+        {Make<WebCore::Matrix3DTransformOperation>(_ZN7WebCore26Matrix3DTransformOperation6createERKNS_20TransformationMatrixE, matrix), 144, ExportsOf(26Matrix3DTransformOperation)},
     };
     if (IsFrom9()) return transforms;
-    transforms.push_back({Make<TransformOperation>(_ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE, 90, 6), 48, ExportsOf(24RotateTransformOperation)});
-    transforms.push_back({Make<TransformOperation>(_ZN7WebCore23ScaleTransformOperation6createEddNS_18TransformOperation13OperationTypeE, 3, 5, 2), 40, ExportsOf(23ScaleTransformOperation)});
-    transforms.push_back({Make<TransformOperation>(_ZN7WebCore22SkewTransformOperation6createEddNS_18TransformOperation13OperationTypeE, 45, 0, 7), 32, ExportsOf(22SkewTransformOperation)});
+    transforms.push_back({Make<WebCore::RotateTransformOperation>(_ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE, 90, static_cast<TransformOperation::Type>(6)), 48, ExportsOf(24RotateTransformOperation)});
+    transforms.push_back({Make<WebCore::ScaleTransformOperation>(_ZN7WebCore23ScaleTransformOperation6createEddNS_18TransformOperation13OperationTypeE, 3, 5, static_cast<TransformOperation::Type>(2)), 40, ExportsOf(23ScaleTransformOperation)});
+    transforms.push_back({Make<WebCore::SkewTransformOperation>(_ZN7WebCore22SkewTransformOperation6createEddNS_18TransformOperation13OperationTypeE, 45, 0, 7u), 32, ExportsOf(22SkewTransformOperation)});
     return transforms;
 }
 
@@ -303,17 +314,17 @@ static void TestTransforms() {
     RefusesResults(Named(_ZN7WebCore26Matrix3DTransformOperationC1ERKNS_20TransformationMatrixE), matrix);
     RefusesResults(Named(_ZN7WebCore26Matrix3DTransformOperationC2ERKNS_20TransformationMatrixE), matrix);
     if (!IsFrom9()) {
-        RefusesResults(Named(_ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE), 90, 6);
-        RefusesResults(Named(_ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE), 0, 0, 1, 90, 6);
-        RefusesResults(Named(_ZN7WebCore24RotateTransformOperationC1EddddNS_18TransformOperation13OperationTypeE), 0, 0, 1, 90, 6);
-        RefusesResults(Named(_ZN7WebCore24RotateTransformOperationC2EddddNS_18TransformOperation13OperationTypeE), 0, 0, 1, 90, 6);
-        RefusesResults(Named(_ZN7WebCore23ScaleTransformOperation6createEddNS_18TransformOperation13OperationTypeE), 3, 5, 2);
-        RefusesResults(Named(_ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE), 3, 5, 1, 2);
-        RefusesResults(Named(_ZN7WebCore23ScaleTransformOperationC1EdddNS_18TransformOperation13OperationTypeE), 3, 5, 1, 2);
-        RefusesResults(Named(_ZN7WebCore23ScaleTransformOperationC2EdddNS_18TransformOperation13OperationTypeE), 3, 5, 1, 2);
-        RefusesResults(Named(_ZN7WebCore22SkewTransformOperation6createEddNS_18TransformOperation13OperationTypeE), 45, 0, 7);
-        RefusesResults(Named(_ZN7WebCore22SkewTransformOperationC1EddNS_18TransformOperation13OperationTypeE), 45, 0, 7);
-        RefusesResults(Named(_ZN7WebCore22SkewTransformOperationC2EddNS_18TransformOperation13OperationTypeE), 45, 0, 7);
+        RefusesResults(Named(_ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE), 90, static_cast<TransformOperation::Type>(6));
+        RefusesResults(Named(_ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE), 0, 0, 1, 90, static_cast<TransformOperation::Type>(6));
+        RefusesResults(Named(_ZN7WebCore24RotateTransformOperationC1EddddNS_18TransformOperation13OperationTypeE), 0, 0, 1, 90, static_cast<TransformOperation::Type>(6));
+        RefusesResults(Named(_ZN7WebCore24RotateTransformOperationC2EddddNS_18TransformOperation13OperationTypeE), 0, 0, 1, 90, static_cast<TransformOperation::Type>(6));
+        RefusesResults(Named(_ZN7WebCore23ScaleTransformOperation6createEddNS_18TransformOperation13OperationTypeE), 3, 5, static_cast<TransformOperation::Type>(2));
+        RefusesResults(Named(_ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE), 3, 5, 1, static_cast<TransformOperation::Type>(2));
+        RefusesResults(Named(_ZN7WebCore23ScaleTransformOperationC1EdddNS_18TransformOperation13OperationTypeE), 3, 5, 1, static_cast<TransformOperation::Type>(2));
+        RefusesResults(Named(_ZN7WebCore23ScaleTransformOperationC2EdddNS_18TransformOperation13OperationTypeE), 3, 5, 1, static_cast<TransformOperation::Type>(2));
+        RefusesResults(Named(_ZN7WebCore22SkewTransformOperation6createEddNS_18TransformOperation13OperationTypeE), 45, 0, 7u);
+        RefusesResults(Named(_ZN7WebCore22SkewTransformOperationC1EddNS_18TransformOperation13OperationTypeE), 45, 0, 7u);
+        RefusesResults(Named(_ZN7WebCore22SkewTransformOperationC2EddNS_18TransformOperation13OperationTypeE), 45, 0, 7u);
     }
 
     const auto transforms = MakeTransforms();
@@ -329,7 +340,7 @@ static void TestTransforms() {
         else if (transform.size == sizeof(Object)) RefusesResults(TransformBlend, object->Slot<Object** APS5_VABI(Object**, Object*, const Object*, double, bool)>(6), object, foreign, 0.5, false);
         RefusesTransformArguments(transform, foreign);
     }
-    RefusesResults(Named(_ZNK7WebCore26Matrix3DTransformOperation6matrixEv), transforms[2].object->As<TransformOperation>());
+    RefusesResults(Named(_ZNK7WebCore26Matrix3DTransformOperation6matrixEv), transforms[2].object->As<WebCore::Matrix3DTransformOperation>());
     for (const Transform& transform : transforms) transform.object->Free();
 
     TransformOperation* result = nullptr;
@@ -339,12 +350,12 @@ static void TestTransforms() {
     const auto refusesMatrix = [](const char* name, auto* function, auto* destination) {
         RefusesArguments(name, sizeof(TransformationMatrix) - 8, [&](Address broken) { WithPointers(function)(destination, broken); });
     };
-    refusesMatrix(Named(_ZN7WebCore24MatrixTransformOperation6createERKNS_20TransformationMatrixE), &result);
-    refusesMatrix(Named(_ZN7WebCore24MatrixTransformOperationC1ERKNS_20TransformationMatrixE), self);
-    refusesMatrix(Named(_ZN7WebCore24MatrixTransformOperationC2ERKNS_20TransformationMatrixE), self);
-    refusesMatrix(Named(_ZN7WebCore26Matrix3DTransformOperation6createERKNS_20TransformationMatrixE), &result);
-    refusesMatrix(Named(_ZN7WebCore26Matrix3DTransformOperationC1ERKNS_20TransformationMatrixE), self);
-    refusesMatrix(Named(_ZN7WebCore26Matrix3DTransformOperationC2ERKNS_20TransformationMatrixE), self);
+    refusesMatrix(Named(_ZN7WebCore24MatrixTransformOperation6createERKNS_20TransformationMatrixE), reinterpret_cast<WebCore::MatrixTransformOperation**>(&result));
+    refusesMatrix(Named(_ZN7WebCore24MatrixTransformOperationC1ERKNS_20TransformationMatrixE), reinterpret_cast<WebCore::MatrixTransformOperation*>(self));
+    refusesMatrix(Named(_ZN7WebCore24MatrixTransformOperationC2ERKNS_20TransformationMatrixE), reinterpret_cast<WebCore::MatrixTransformOperation*>(self));
+    refusesMatrix(Named(_ZN7WebCore26Matrix3DTransformOperation6createERKNS_20TransformationMatrixE), reinterpret_cast<WebCore::Matrix3DTransformOperation**>(&result));
+    refusesMatrix(Named(_ZN7WebCore26Matrix3DTransformOperationC1ERKNS_20TransformationMatrixE), reinterpret_cast<WebCore::Matrix3DTransformOperation*>(self));
+    refusesMatrix(Named(_ZN7WebCore26Matrix3DTransformOperationC2ERKNS_20TransformationMatrixE), reinterpret_cast<WebCore::Matrix3DTransformOperation*>(self));
     Require(!result && std::all_of(std::begin(storage), std::end(storage), [](unsigned char byte) { return byte == 0xAA; }));
 }
 
@@ -356,7 +367,7 @@ static void TestTranslate() {
     RefusesResults(Named(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE), ten, ten, ten, type);
     const Length calculated = CalculatedLength();
     Object* const object = Make<TransformOperation>(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE, calculated, ten, type);
-    Object* const foreign = Make<TransformOperation>(_ZN7WebCore26IdentityTransformOperation6createEv);
+    Object* const foreign = Make<WebCore::IdentityTransformOperation>(_ZN7WebCore26IdentityTransformOperation6createEv);
     auto* const self = object->As<TranslateTransformOperation>();
     RefusesResults(Named(_ZNK7WebCore27TranslateTransformOperation5cloneEv), self);
     for (const Object* const from : {static_cast<const Object*>(nullptr), static_cast<const Object*>(foreign), static_cast<const Object*>(object)})
