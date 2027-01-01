@@ -355,8 +355,8 @@ const std::array<FormCase, 76u> Gfx1013Forms{{
     {RdnaOpcode::SAtomicAddX2, 0xa2u, 2u, false},
     {RdnaOpcode::SAtomicAnd, 0x88u, 1u, false},
     {RdnaOpcode::SAtomicAndX2, 0xa8u, 2u, false},
-    {RdnaOpcode::SAtomicCmpswap, 0x81u, 2u, false},
-    {RdnaOpcode::SAtomicCmpswapX2, 0xa1u, 4u, false},
+    {RdnaOpcode::SAtomicCmpswap, 0x81u, 1u, false},
+    {RdnaOpcode::SAtomicCmpswapX2, 0xa1u, 2u, false},
     {RdnaOpcode::SAtomicDec, 0x8cu, 1u, false},
     {RdnaOpcode::SAtomicDecX2, 0xacu, 2u, false},
     {RdnaOpcode::SAtomicInc, 0x8bu, 1u, false},
@@ -381,8 +381,8 @@ const std::array<FormCase, 76u> Gfx1013Forms{{
     {RdnaOpcode::SBufferAtomicAddX2, 0x62u, 2u, false},
     {RdnaOpcode::SBufferAtomicAnd, 0x48u, 1u, false},
     {RdnaOpcode::SBufferAtomicAndX2, 0x68u, 2u, false},
-    {RdnaOpcode::SBufferAtomicCmpswap, 0x41u, 2u, false},
-    {RdnaOpcode::SBufferAtomicCmpswapX2, 0x61u, 4u, false},
+    {RdnaOpcode::SBufferAtomicCmpswap, 0x41u, 1u, false},
+    {RdnaOpcode::SBufferAtomicCmpswapX2, 0x61u, 2u, false},
     {RdnaOpcode::SBufferAtomicDec, 0x4cu, 1u, false},
     {RdnaOpcode::SBufferAtomicDecX2, 0x6cu, 2u, false},
     {RdnaOpcode::SBufferAtomicInc, 0x4bu, 1u, false},
@@ -431,6 +431,32 @@ void TestGfx1013OnlyFormsDecode() {
     const RdnaInstruction ds = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(dsWords), 0u);
     EXPECT_EQ(ds.secondaryOffset, 8u);
     EXPECT_EQ(IsScalarMemoryOpcode(RdnaOpcode::SMovB32), false);
+}
+
+void TestGfx1013ScalarFormsDecodeOperands() {
+    struct EncodedForm {
+        RdnaOpcode op;
+        std::uint32_t word0;
+        bool glc;
+    };
+    constexpr std::uint32_t OffsetAndSoffset = 0x3c012344u;
+    constexpr std::array<EncodedForm, 5> forms{{
+        {RdnaOpcode::SStoreDword, 0xf4400504u, false},
+        {RdnaOpcode::SBufferStoreDwordx4, 0xf4680504u, false},
+        {RdnaOpcode::SAtomicSwap, 0xf6010504u, true},
+        {RdnaOpcode::SAtomicDec, 0xf6310504u, true},
+        {RdnaOpcode::SBufferAtomicCmpswapX2, 0xf5850504u, true},
+    }};
+    for (const auto& form : forms) {
+        const std::array<std::uint32_t, 2> words{form.word0, OffsetAndSoffset};
+        const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(words), 0u);
+        EXPECT_EQ(inst.op, form.op);
+        EXPECT_EQ(inst.glc, form.glc);
+        EXPECT_EQ(inst.destination.reg, 20u);
+        EXPECT_EQ(inst.source0.reg, 8u);
+        EXPECT_EQ(inst.source1.reg, 30u);
+        EXPECT_EQ(inst.memoryOffset, 0x12344u);
+    }
 }
 
 
@@ -822,6 +848,7 @@ int main() {
     Test64BitScalarDescriptorVccLoAndRefusals();
     TestDsSrc2AddressOffsetDecodeAndTranslate();
     TestGfx1013OnlyFormsDecode();
+    TestGfx1013ScalarFormsDecodeOperands();
     TestGfx1013OnlyFormsTranslate();
     TestGfx1013FormsEmit();
     TestGfx1013FormsAllEmit();

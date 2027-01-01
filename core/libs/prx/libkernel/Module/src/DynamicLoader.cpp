@@ -41,6 +41,7 @@
 
 #ifdef _WIN32
 extern "C" void ForgetUnloadedUnwindImages_nid_no_patch();
+extern "C" void RefreshRaiseImages_nid_no_patch();
 #endif
 
 namespace {
@@ -59,14 +60,14 @@ struct ModulePaths {
 };
 
 ModulePaths ResolveModulePaths(const char* path) {
-    ModulePaths paths{ResolvePath_nid_no_patch(path)};
+    ModulePaths paths{ResolveModuleSourcePath_nid_no_patch(path)};
     paths.resolved = ResolvePreferredModulePath_nid_no_patch(path);
     if (paths.resolved == paths.source) paths.resolved = RelinkedModulePath_nid_no_patch(paths.source);
     std::error_code error;
     if (std::filesystem::is_regular_file(paths.resolved, error) || std::string_view(path).find_first_of("/\\") != std::string_view::npos) return paths;
     try {
         const auto appGuest = "/app0/" + std::string(path);
-        ModulePaths app{ResolvePath_nid_no_patch(appGuest.c_str())};
+        ModulePaths app{ResolveModuleSourcePath_nid_no_patch(appGuest.c_str())};
         app.resolved = ResolvePreferredModulePath_nid_no_patch(appGuest.c_str());
         if (app.resolved == app.source) app.resolved = RelinkedModulePath_nid_no_patch(app.source);
         return std::filesystem::is_regular_file(app.resolved, error) ? app : paths;
@@ -99,6 +100,7 @@ HMODULE LoadWithoutErrorDialog(const std::filesystem::path& path) {
     const auto loaded = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     const auto error = GetLastError();
     SetThreadErrorMode(mode, nullptr);
+    if (loaded != nullptr) RefreshRaiseImages_nid_no_patch();
     SetLastError(error);
     return loaded;
 }
@@ -125,6 +127,7 @@ struct Module {
 #ifdef _WIN32
             FreeLibrary(static_cast<HMODULE>(native));
             ForgetUnloadedUnwindImages_nid_no_patch();
+            RefreshRaiseImages_nid_no_patch();
 #else
             ::dlclose(native);
 #endif

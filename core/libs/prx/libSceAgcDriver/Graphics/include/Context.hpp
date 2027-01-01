@@ -54,8 +54,8 @@ class VertexBufferFormats;
 
 class PipelineCacheSynchronization {
 public:
-    using PipelineUseLock = std::shared_lock<std::shared_mutex>;
-    using SnapshotLock = std::unique_lock<std::shared_mutex>;
+    using PipelineUseLock = std::shared_lock<PrimedSharedMutex>;
+    using SnapshotLock = std::unique_lock<PrimedSharedMutex>;
 
     PipelineUseLock LockForPipelineUse() const { return PipelineUseLock(mutex); }
     SnapshotLock LockForSnapshot() const { return SnapshotLock(mutex); }
@@ -145,6 +145,11 @@ public:
 
 private:
     VkResult result;
+};
+
+class SamplerCreationError : public VulkanCallError {
+public:
+    using VulkanCallError::VulkanCallError;
 };
 
 inline void Check(VkResult result, const char* operation) {
@@ -301,6 +306,7 @@ struct Context {
     mutable std::shared_ptr<BufferPool> bufferPool;
     TextureCache* textureCache = nullptr;
     VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+    bool persistPipelineJournal = true;
     bool depthClamp = false;
     VkDeviceSize hostImportAlignment = 0;
     mutable std::vector<std::pair<std::pair<VkFormat, std::uint32_t>, bool>> stencilShadowCopyProbes;
@@ -312,8 +318,10 @@ struct Context {
     bool sparseResidencyBuffer = false;
     bool sparseResidencyAliased = false;
     bool sparseResidencyImage2D = false;
+    bool residencyNonResidentStrict = false;
     PFN_vkGetPhysicalDeviceSparseImageFormatProperties sparseImageFormatProperties = nullptr;
     std::uint32_t queueFamily = 0;
+    bool queueTimestamps = true;
     std::uint32_t sparseFamily = VK_QUEUE_FAMILY_IGNORED;
     VkQueue sparseQueue = VK_NULL_HANDLE;
     std::mutex* sparseQueueMutex = nullptr;
@@ -346,8 +354,10 @@ struct Context {
     bool depthClipEnable = false;
     bool dualSrcBlend = false;
     bool logicOp = false;
+    bool independentBlend = false;
     bool samplerFilterMinmax = false;
     bool samplerFilterMinmaxAcrossMips = false;
+    bool speculatesPointerLoads = false;
     bool samplerMirrorClampToEdge = false;
     bool nonSeamlessCubeMap = false;
     bool borderColorSwizzle = false;
@@ -414,6 +424,7 @@ struct Context {
     bool earlyFragmentSampleMaskTestBeforeSampleCounting = false;
     bool staticSampleMaskStopsShading = true;
     bool fmaFloat16 = false;
+    bool fmaFloat32 = false;
     bool primitiveListRestart = false;
     bool imageViewMinLod = false;
     bool imageViewMinLodExtension = false;
@@ -455,6 +466,7 @@ struct Context {
     PFN_vkGetPhysicalDeviceImageFormatProperties2 imageFormatProperties2 = nullptr;
     StorageImageFormatCache* storageImageFormats = nullptr;
     bool imageViewFormatReinterpretation = true;
+    VkDeviceSize maxMemoryAllocationSize = VK_WHOLE_SIZE;
 
     template<typename TFunction>
     TFunction Function(FunctionName name) const {
@@ -630,19 +642,14 @@ struct Context {
     }
 
     bool DeviceLocalHeadroom(std::uint32_t type, VkDeviceSize bytes) const {
-        std::optional<VkPhysicalDeviceMemoryBudgetPropertiesEXT> reported;
-        return DeviceLocalHeadroom(type, bytes, reported);
-    }
-
-    bool DeviceLocalHeadroom(std::uint32_t type, VkDeviceSize bytes, std::optional<VkPhysicalDeviceMemoryBudgetPropertiesEXT>& reported) const {
         if (memoryProperties2 == nullptr || physical == VK_NULL_HANDLE || type >= memory.memoryTypeCount) return true;
         const auto heap = memory.memoryTypes[type].heapIndex;
         if ((memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) return true;
-        if (!reported) reported = ReportedBudget();
-        const auto budget = reported->heapBudget[heap];
+        const auto reported = ReportedBudget();
+        const auto budget = reported.heapBudget[heap];
         if (budget == 0) return true;
         const auto limit = budget - budget / 8u;
-        const auto usage = reported->heapUsage[heap];
+        const auto usage = reported.heapUsage[heap];
         return usage < limit && bytes <= limit - usage;
     }
 

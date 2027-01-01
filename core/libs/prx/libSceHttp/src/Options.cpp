@@ -23,20 +23,13 @@ std::mutex g_optionsMutex;
 std::unordered_map<int, bool> g_contextAcceptEncodingGzip;
 std::unordered_map<int, HttpOptions> g_objectOptions;
 
-char asciiLower(char c) {
-    return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
-}
-
-bool equalsIgnoreCase(std::string_view left, std::string_view right) {
-    if (left.size() != right.size()) return false;
-    for (std::size_t i = 0; i < left.size(); ++i) {
-        if (asciiLower(left[i]) != asciiLower(right[i])) return false;
-    }
-    return true;
-}
-
-bool EraseHttpHeaders(HttpOptions& options, std::string_view name) {
-    return std::erase_if(options.requestHeaders, [&](const auto& entry) { return equalsIgnoreCase(entry.first, name); }) != 0;
+bool EraseHttpHeaders(HttpOptions& options, const std::string& name) {
+    return std::erase_if(options.headers, [&name](const auto& header) {
+        return std::equal(header.first.begin(), header.first.end(), name.begin(), name.end(), [](unsigned char left, unsigned char right) {
+            const auto lower = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
+            return lower(left) == lower(right);
+        });
+    }) != 0;
 }
 
 }
@@ -52,7 +45,6 @@ void RemoveHttpContext(int contextId) {
     if (g_contextAcceptEncodingGzip.empty()) g_objectOptions.clear();
     lock.unlock();
     RemoveHttpCookieJar(contextId);
-    RemoveHttpAuthCache(contextId);
 }
 
 bool HttpInitialised() {
@@ -68,56 +60,22 @@ bool IsHttpContext(int contextId) {
 void AddHttpTemplate(int templateId, int contextId, std::string userAgent) {
     std::lock_guard lock(g_optionsMutex);
     HttpOptions options;
-    options.kind = HttpObjectKind::Template;
     if (const auto context = g_contextAcceptEncodingGzip.find(contextId); context != g_contextAcceptEncodingGzip.end()) options.acceptEncodingGzip = context->second;
-    options.requestHeaders.emplace_back("User-Agent", std::move(userAgent));
+    options.headers.emplace_back("User-Agent", std::move(userAgent));
     g_objectOptions[templateId] = std::move(options);
 }
 
-void AddHttpConnection(int id, int parentId) {
+void AddHttpChild(int id, int parentId, HttpObjectKind kind) {
     std::lock_guard lock(g_optionsMutex);
     const auto parent = g_objectOptions.find(parentId);
     HttpOptions options = parent != g_objectOptions.end() ? parent->second : HttpOptions{};
-    options.kind = HttpObjectKind::Connection;
-    options.contentLength = 0;
-    options.exportedHeaders.reset();
-    g_objectOptions[id] = std::move(options);
-}
-
-void AddHttpRequest(int id, int parentId, std::uint64_t contentLength) {
-    std::lock_guard lock(g_optionsMutex);
-    const auto parent = g_objectOptions.find(parentId);
-    HttpOptions options = parent != g_objectOptions.end() ? parent->second : HttpOptions{};
-    options.kind = HttpObjectKind::Request;
-    options.contentLength = contentLength;
-    options.exportedHeaders.reset();
+    options.kind = kind;
     g_objectOptions[id] = std::move(options);
 }
 
 void RemoveHttpObject(int id) {
     std::lock_guard lock(g_optionsMutex);
     g_objectOptions.erase(id);
-}
-
-bool IsHttpConnection(int id) {
-    std::lock_guard lock(g_optionsMutex);
-    const auto found = g_objectOptions.find(id);
-    return found != g_objectOptions.end() && found->second.kind == HttpObjectKind::Connection;
-}
-
-bool IsHttpRequest(int id) {
-    std::lock_guard lock(g_optionsMutex);
-    const auto found = g_objectOptions.find(id);
-    return found != g_objectOptions.end() && found->second.kind == HttpObjectKind::Request;
-}
-
-std::size_t CountHttpObjects(HttpObjectKind kind) {
-    std::lock_guard lock(g_optionsMutex);
-    std::size_t count = 0;
-    for (const auto& entry : g_objectOptions) {
-        if (entry.second.kind == kind) ++count;
-    }
-    return count;
 }
 
 std::optional<HttpOptions> FindHttpOptions(int id) {
@@ -140,7 +98,7 @@ int AddHttpHeader(int id, std::string name, std::optional<std::string> value, bo
     if (found == g_objectOptions.end()) return ERROR_INVALID_ID;
     if (overwrite) EraseHttpHeaders(found->second, name);
     if (!value) return ERROR_INVALID_VALUE;
-    found->second.requestHeaders.emplace_back(std::move(name), std::move(*value));
+    found->second.headers.emplace_back(std::move(name), std::move(*value));
     return 0;
 }
 
@@ -200,54 +158,6 @@ bool SetHttpEpollBinding(int id, HttpEpollHandle epoll, void* argument) {
     if (found == g_objectOptions.end()) return false;
     found->second.epoll = epoll;
     found->second.epollArgument = argument;
-    return true;
-}
-
-bool AddHttpRequestHeaderEntry(int id, std::string name, std::string value, bool append) {
-    std::lock_guard lock(g_optionsMutex);
-    const auto found = g_objectOptions.find(id);
-    if (found == g_objectOptions.end()) return false;
-    auto& headers = found->second.requestHeaders;
-    if (!append) {
-        std::erase_if(headers, [&](const auto& entry) { return equalsIgnoreCase(entry.first, name); });
-    }
-    headers.emplace_back(std::move(name), std::move(value));
-    return true;
-}
-
-bool RemoveHttpRequestHeaderEntry(int id, std::string_view name) {
-    std::lock_guard lock(g_optionsMutex);
-    const auto found = g_objectOptions.find(id);
-    if (found == g_objectOptions.end()) return false;
-    std::erase_if(found->second.requestHeaders, [&](const auto& entry) { return equalsIgnoreCase(entry.first, name); });
-    return true;
-}
-
-bool SetHttpRequestContentLengthValue(int id, std::uint64_t contentLength) {
-    std::lock_guard lock(g_optionsMutex);
-    const auto found = g_objectOptions.find(id);
-    if (found == g_objectOptions.end()) return false;
-    found->second.contentLength = contentLength;
-    return true;
-}
-
-bool GetHttpRequestHeadersSnapshot(int requestId, bool includeHeaders, std::uint32_t headerCapacity, bool checkContentLength, std::size_t contentLengthCapacity, HttpRequestHeadersSnapshot& snapshot) {
-    std::lock_guard lock(g_optionsMutex);
-    const auto found = g_objectOptions.find(requestId);
-    if (found == g_objectOptions.end() || found->second.kind != HttpObjectKind::Request) return false;
-    snapshot.storage.reset();
-    snapshot.headers.clear();
-    snapshot.headerCount = static_cast<std::uint32_t>(found->second.requestHeaders.size());
-    snapshot.contentLength = found->second.contentLength;
-    if (!includeHeaders || headerCapacity < snapshot.headerCount || snapshot.headerCount == 0) return true;
-    if (checkContentLength && contentLengthCapacity < std::to_string(snapshot.contentLength).size() + 1) return true;
-    auto storage = std::make_shared<HttpRequestHeaderStorage>(found->second.requestHeaders.begin(), found->second.requestHeaders.end());
-    snapshot.headers.reserve(storage->size());
-    for (const auto& entry : *storage) {
-        snapshot.headers.push_back(HttpRequestHeader{entry.first.c_str(), entry.second.c_str()});
-    }
-    found->second.exportedHeaders = storage;
-    snapshot.storage = std::move(storage);
     return true;
 }
 

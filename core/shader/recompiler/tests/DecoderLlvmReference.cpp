@@ -658,7 +658,7 @@ std::uint32_t DataDwords(const Expectation& expected) {
     if (i.family == Family::DS) return (contains("128") ? 4u : contains("96") ? 3u : contains("64") && !contains("2st64_b32") && !contains("2st64_rtn_b32") ? 2u : 1u) * (contains("read2") || contains("write2") || contains("wrxchg2") ? 2u : 1u);
     const bool dataLast = i.family == Family::FLAT && (contains("store") || (contains("atomic") && !i.glc));
     const std::uint32_t registers = RegisterCount(operands.at(dataLast ? 1u : 0u)) - expected.statusRegisters;
-    const bool pair = contains("cmpswap") && i.family != Family::MIMG && i.family != Family::SMEM && (i.family != Family::FLAT || dataLast);
+    const bool pair = contains("cmpswap") && i.family != Family::MIMG && (i.family != Family::FLAT || dataLast);
     return pair ? registers / 2u : registers;
 }
 

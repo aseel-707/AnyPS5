@@ -50,8 +50,10 @@
  */
 
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
-#include "prx/libSceLibreSsl3/include/GuestCopy.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstring>
 #include <vector>
@@ -59,6 +61,42 @@
 namespace {
 
 constexpr unsigned char DefaultIv[8] = {0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6};
+
+bool CopyIn(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+
+bool CopyOut(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+
+bool CopyInChunks(std::vector<unsigned char>& host, const unsigned char* source, std::size_t bytes) {
+    constexpr std::size_t Chunk = 64 * 1024;
+    host.clear();
+    for (std::size_t done = 0; done < bytes;) {
+        const std::size_t size = std::min(Chunk, bytes - done);
+        host.resize(done + size);
+        if (!CopyIn(host.data() + done, source + done, size)) return false;
+        done += size;
+    }
+    return true;
+}
+
+bool CopyOutChunks(unsigned char* destination, const unsigned char* host, std::size_t bytes) {
+    constexpr std::size_t Chunk = 64 * 1024;
+    for (std::size_t done = 0; done < bytes;) {
+        const std::size_t size = std::min(Chunk, bytes - done);
+        if (!CopyOut(destination + done, host + done, size)) return false;
+        done += size;
+    }
+    return true;
+}
 
 }
 
@@ -73,7 +111,7 @@ int APS5_VABI AES_unwrap_key_nid_postfix(AesKey* key, const unsigned char* iv, u
     AesKey schedule;
     unsigned char block[16];
     std::vector<unsigned char> data;
-    if (!LibreSsl3::CopyIn(&schedule, key, sizeof(schedule)) || !LibreSsl3::CopyIn(block, in, 8) || !LibreSsl3::CopyInChunks(data, in + 8, length)) {
+    if (!CopyIn(&schedule, key, sizeof(schedule)) || !CopyIn(block, in, 8) || !CopyInChunks(data, in + 8, length)) {
         GuestFault_nid_no_patch("AES_unwrap_key");
     }
     unsigned int step = 6 * (length >> 3);
@@ -88,19 +126,19 @@ int APS5_VABI AES_unwrap_key_nid_postfix(AesKey* key, const unsigned char* iv, u
                 block[4] ^= static_cast<unsigned char>((step >> 24) & 0xff);
             }
             std::memcpy(block + 8, chunk, 8);
-            AES_decrypt_nid_postfix(block, block, &schedule);
+            AesDecryptBlock_nid_no_patch(block, block, &schedule);
             std::memcpy(chunk, block + 8, 8);
         }
     }
     unsigned char expected[8];
-    if (!LibreSsl3::CopyIn(expected, iv ? iv : DefaultIv, sizeof(expected))) GuestFault_nid_no_patch("AES_unwrap_key");
+    if (!CopyIn(expected, iv ? iv : DefaultIv, sizeof(expected))) GuestFault_nid_no_patch("AES_unwrap_key");
     if (CRYPTO_memcmp_nid_postfix(block, expected, 8)) {
         volatile unsigned char* cleared = data.data();
         for (unsigned int index = 0; index < length; ++index) cleared[index] = 0;
-        if (!LibreSsl3::CopyOutChunks(out, data.data(), length)) GuestFault_nid_no_patch("AES_unwrap_key");
+        if (!CopyOutChunks(out, data.data(), length)) GuestFault_nid_no_patch("AES_unwrap_key");
         return 0;
     }
-    if (!LibreSsl3::CopyOutChunks(out, data.data(), length)) GuestFault_nid_no_patch("AES_unwrap_key");
+    if (!CopyOutChunks(out, data.data(), length)) GuestFault_nid_no_patch("AES_unwrap_key");
     return static_cast<int>(length);
 }
 

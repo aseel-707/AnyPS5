@@ -26,7 +26,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <limits>
 #include <stdexcept>
 #include <source_location>
 #include <string>
@@ -50,6 +49,13 @@ static void CloseSocket(Socket socket) {
 extern "C" int CurlHostNonblock_nid_no_patch(curl_socket_t socket, int nonblocking);
 extern "C" int CurlSocketNonblock_nid_no_patch(curl_socket_t socket, int nonblocking) {
     return CurlHostNonblock_nid_no_patch(socket, nonblocking);
+}
+extern "C" CURLcode Curl_getformdata(CURL* easy, curl_mimepart* form, curl_httppost* post, curl_read_callback read);
+extern "C" CURLcode CurlFormData_nid_no_patch(CURL* easy, curl_mimepart* form, curl_httppost* post, curl_read_callback read) {
+    return Curl_getformdata(easy, form, post, read);
+}
+extern "C" CURLcode CurlFormFile_nid_no_patch(curl_mimepart* part, const char* filename) {
+    return ::curl_mime_filedata(part, filename);
 }
 #endif
 
@@ -408,6 +414,24 @@ static std::string RedirectedRequest(std::int64_t postRedirects) {
     curl_easy_cleanup_nid_postfix(easy);
     Require(redirector.Request().starts_with("POST / "));
     return target.Request();
+}
+
+static void TestFileTimePastInt32() {
+    Server server("HTTP/1.0 200 OK\r\nLast-Modified: Tue, 19 Jan 2038 03:14:08 GMT\r\nContent-Length: 0\r\n\r\n");
+    const std::string url = "http://127.0.0.1:" + std::to_string(server.port) + "/";
+    auto* easy = curl_easy_init_nid_postfix();
+    Require(easy != nullptr);
+    std::int64_t fileTime = 0;
+    Require(curl_easy_getinfo_nid_postfix(easy, CURLINFO_FILETIME, &fileTime) == CURLE_OK && fileTime == -1);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, url.c_str()) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NOPROXY, "*") == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTP_VERSION, std::int64_t{CURL_HTTP_VERSION_1_0}) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_FILETIME, std::int64_t{1}) == CURLE_OK);
+    Require(curl_easy_perform_nid_postfix(easy) == CURLE_OK);
+    curl_off_t wideTime = 0;
+    Require(curl_easy_getinfo_nid_postfix(easy, CURLINFO_FILETIME_T, &wideTime) == CURLE_OK && wideTime == 2147483648LL);
+    Require(curl_easy_getinfo_nid_postfix(easy, CURLINFO_FILETIME, &fileTime) == CURLE_OK && fileTime == wideTime);
+    curl_easy_cleanup_nid_postfix(easy);
 }
 
 static void TestMaskOptionsPastInt32(const std::string& url) {
@@ -892,191 +916,80 @@ static void TestHttpPostTransfer() {
     curl_formfree_nid_postfix(form);
 }
 
-static size_t APS5_VABI ReadUpper(char* buffer, size_t size, size_t count, void* opaque) {
-    const size_t n = Read(buffer, size, count, opaque);
-    for (size_t i = 0; i < n; ++i) {
-        buffer[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(buffer[i])));
-    }
-    return n;
+static size_t APS5_VABI AppendFormText(void* target, const char* buffer, size_t length) {
+    static_cast<std::string*>(target)->append(buffer, length);
+    return length;
 }
 
-static void TestHttpPostStreamTransfer() {
-    Input streamInput{std::string("s\0tream", 7)};
+static void TestHttpPostGuestFiles(const std::string& prefix) {
+    const std::string name = prefix + UniqueSuffix();
+    const std::string firstName = name + "-first.bin";
+    const std::string secondName = name + "-second.txt";
+    const std::string firstText("guest\0file", 10);
+    WriteGuestFile("/" + firstName, firstText);
+    WriteGuestFile("/" + secondName, "second file");
     guest_curl_httppost* form = nullptr;
     guest_curl_httppost* last = nullptr;
-    Require(curl_formadd_nid_postfix(&form, &last,
-        CURLFORM_COPYNAME, "stream",
-        CURLFORM_FILENAME, "stream.bin",
-        CURLFORM_CONTENTTYPE, "application/octet-stream",
-        CURLFORM_STREAM, &streamInput,
-        CURLFORM_CONTENTSLENGTH, static_cast<std::int64_t>(streamInput.bytes.size()),
-        CURLFORM_END) == CURL_FORMADD_OK);
+    Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "single", CURLFORM_FILE, ("/" + firstName).c_str(), CURLFORM_END) == CURL_FORMADD_OK);
+    Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "renamed", CURLFORM_FILE, ("/" + secondName).c_str(),
+        CURLFORM_FILENAME, "given.txt", CURLFORM_END) == CURL_FORMADD_OK);
+    Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "content", CURLFORM_FILECONTENT, ("/" + secondName).c_str(), CURLFORM_END) == CURL_FORMADD_OK);
+    auto* stream = fopen_nid_postfix(("/" + secondName).c_str(), "rb");
+    Require(stream != nullptr);
+    Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "stream", CURLFORM_STREAM, stream,
+        CURLFORM_CONTENTSLENGTH, std::int64_t{11}, CURLFORM_END) == CURL_FORMADD_OK);
+    const auto check = [&](const std::string& body, const std::string& boundary, bool streamed) {
+        const auto parts = SplitMultipartParts(body, boundary);
+        Require(parts.size() == 4);
+        Require(parts[0].find("Content-Disposition: form-data; name=\"single\"; filename=\"" + firstName + "\"\r\n") != std::string::npos);
+        Require(parts[0].ends_with("\r\n\r\n" + firstText));
+        Require(parts[1].find("Content-Disposition: form-data; name=\"renamed\"; filename=\"given.txt\"\r\n") != std::string::npos);
+        Require(parts[1].ends_with("\r\n\r\nsecond file"));
+        Require(parts[2].find("Content-Disposition: form-data; name=\"content\"\r\n") != std::string::npos);
+        Require(parts[2].ends_with("\r\n\r\nsecond file"));
+        Require(parts[3].find("Content-Disposition: form-data; name=\"stream\"") != std::string::npos);
+        Require(parts[3].ends_with(streamed ? "\r\n\r\nsecond file" : "\r\n\r\n"));
+    };
 
-    {
-        auto* easy = curl_easy_init_nid_postfix();
-        Require(easy != nullptr);
-        Server server;
-        const std::string url = "http://127.0.0.1:" + std::to_string(server.port) + "/";
-        std::string responseBody;
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, url.c_str()) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTPPOST, form) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_READFUNCTION, Read) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NOPROXY, "*") == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTP_VERSION, static_cast<std::int64_t>(CURL_HTTP_VERSION_1_0)) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_TIMEOUT, static_cast<std::int64_t>(10)) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEFUNCTION, Write) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEDATA, &responseBody) == CURLE_OK);
-        Require(curl_easy_perform_nid_postfix(easy) == CURLE_OK);
-        Require(streamInput.position == streamInput.bytes.size());
+    std::string serialized;
+    Require(curl_formget_nid_postfix(form, &serialized, AppendFormText) == CURLE_OK);
+    const std::size_t serializedHeaderEnd = serialized.find("\r\n\r\n");
+    Require(serializedHeaderEnd != std::string::npos);
+    check(serialized.substr(serializedHeaderEnd + 4), ExtractMultipartBoundary(serialized.substr(0, serializedHeaderEnd)), false);
 
-        const std::string& request = server.Request();
-        const std::size_t requestHeaderEnd = request.find("\r\n\r\n");
-        Require(requestHeaderEnd != std::string::npos);
-        Require(request.starts_with("POST / "));
-        const auto parts = SplitMultipartParts(request.substr(requestHeaderEnd + 4), ExtractMultipartBoundary(request.substr(0, requestHeaderEnd)));
-        Require(parts.size() == 1);
-        Require(parts[0].find("Content-Disposition: form-data; name=\"stream\"; filename=\"stream.bin\"") != std::string::npos);
-        Require(parts[0].find("Content-Type: application/octet-stream") != std::string::npos);
-        Require(parts[0].ends_with(std::string("\r\n\r\ns\0tream", 11)));
-        curl_easy_cleanup_nid_postfix(easy);
-    }
+    Server server;
+    const std::string url = "http://127.0.0.1:" + std::to_string(server.port) + "/";
+    auto* easy = curl_easy_init_nid_postfix();
+    Require(easy != nullptr);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, url.c_str()) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTPPOST, form) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NOPROXY, "*") == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTP_VERSION, static_cast<std::int64_t>(CURL_HTTP_VERSION_1_0)) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_TIMEOUT, static_cast<std::int64_t>(10)) == CURLE_OK);
+    Require(curl_easy_perform_nid_postfix(easy) == CURLE_OK);
+    const std::string& request = server.Request();
+    const std::size_t requestHeaderEnd = request.find("\r\n\r\n");
+    Require(requestHeaderEnd != std::string::npos);
+    check(request.substr(requestHeaderEnd + 4), ExtractMultipartBoundary(request.substr(0, requestHeaderEnd)), true);
+    Require(fclose_nid_postfix(stream) == 0);
 
-    {
-        streamInput.position = 0;
-        auto* easy = curl_easy_init_nid_postfix();
-        Require(easy != nullptr);
-        Server server;
-        const std::string url = "http://127.0.0.1:" + std::to_string(server.port) + "/";
-        std::string responseBody;
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, url.c_str()) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTPPOST, form) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_READFUNCTION, Read) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NOPROXY, "*") == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTP_VERSION, static_cast<std::int64_t>(CURL_HTTP_VERSION_1_0)) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_TIMEOUT, static_cast<std::int64_t>(10)) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEFUNCTION, Write) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEDATA, &responseBody) == CURLE_OK);
+    guest_curl_httppost* missing = nullptr;
+    last = nullptr;
+    Require(curl_formadd_nid_postfix(&missing, &last, CURLFORM_COPYNAME, "missing", CURLFORM_FILE, ("/" + name + "-missing").c_str(), CURLFORM_END) == CURL_FORMADD_OK);
+    Server unused("HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n");
+    const std::string unusedUrl = "http://127.0.0.1:" + std::to_string(unused.port) + "/";
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, unusedUrl.c_str()) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTPPOST, missing) == CURLE_OK);
+    Require(curl_easy_perform_nid_postfix(easy) == CURLE_READ_ERROR);
+    missing->next = missing;
+    Require(curl_easy_perform_nid_postfix(easy) == CURLE_BAD_FUNCTION_ARGUMENT);
+    missing->next = nullptr;
 
-        auto* duplicate = curl_easy_duphandle_nid_postfix(easy);
-        Require(duplicate != nullptr);
-        curl_easy_cleanup_nid_postfix(easy);
-        Require(curl_easy_setopt_nid_postfix(duplicate, CURLOPT_READFUNCTION, ReadUpper) == CURLE_OK);
-        Require(curl_easy_perform_nid_postfix(duplicate) == CURLE_OK);
-
-        const std::string& request = server.Request();
-        const std::size_t requestHeaderEnd = request.find("\r\n\r\n");
-        Require(requestHeaderEnd != std::string::npos);
-        Require(request.starts_with("POST / "));
-        const auto parts = SplitMultipartParts(request.substr(requestHeaderEnd + 4), ExtractMultipartBoundary(request.substr(0, requestHeaderEnd)));
-        Require(parts.size() == 1);
-        Require(parts[0].ends_with(std::string("\r\n\r\nS\0TREAM", 11)));
-        curl_easy_cleanup_nid_postfix(duplicate);
-    }
-
-    {
-        auto* easy = curl_easy_init_nid_postfix();
-        Require(easy != nullptr);
-        Server server;
-        const std::string url = "http://127.0.0.1:" + std::to_string(server.port) + "/";
-        std::string responseBody;
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, url.c_str()) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTPPOST, form) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTPGET, std::int64_t{1}) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NOPROXY, "*") == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTP_VERSION, static_cast<std::int64_t>(CURL_HTTP_VERSION_1_0)) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_TIMEOUT, static_cast<std::int64_t>(10)) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEFUNCTION, Write) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEDATA, &responseBody) == CURLE_OK);
-
-        auto* duplicate = curl_easy_duphandle_nid_postfix(easy);
-        Require(duplicate != nullptr);
-        curl_easy_cleanup_nid_postfix(easy);
-        Require(curl_easy_perform_nid_postfix(duplicate) == CURLE_OK);
-        Require(server.Request().starts_with("GET / "));
-        curl_easy_cleanup_nid_postfix(duplicate);
-    }
-
-    {
-        streamInput.position = 0;
-        auto* easy = curl_easy_init_nid_postfix();
-        Require(easy != nullptr);
-        Server server;
-        const std::string url = "http://127.0.0.1:" + std::to_string(server.port) + "/";
-        std::string responseBody;
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, url.c_str()) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTPPOST, form) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_READFUNCTION, Read) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_POSTFIELDSIZE_LARGE, std::numeric_limits<std::int64_t>::max()) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_COPYPOSTFIELDS, "x") == CURLE_OUT_OF_MEMORY);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NOPROXY, "*") == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTP_VERSION, static_cast<std::int64_t>(CURL_HTTP_VERSION_1_0)) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_TIMEOUT, static_cast<std::int64_t>(10)) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEFUNCTION, Write) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEDATA, &responseBody) == CURLE_OK);
-
-        auto* duplicate = curl_easy_duphandle_nid_postfix(easy);
-        Require(duplicate != nullptr);
-        curl_easy_cleanup_nid_postfix(easy);
-        Require(curl_easy_setopt_nid_postfix(duplicate, CURLOPT_POSTFIELDSIZE_LARGE, std::int64_t{0}) == CURLE_OK);
-        Require(curl_easy_perform_nid_postfix(duplicate) == CURLE_OK);
-        const std::string& request = server.Request();
-        const std::size_t requestHeaderEnd = request.find("\r\n\r\n");
-        Require(requestHeaderEnd != std::string::npos);
-        Require(request.starts_with("POST / "));
-        Require(request.substr(0, requestHeaderEnd).find("multipart/form-data") == std::string::npos);
-        Require(request.substr(requestHeaderEnd + 4).empty());
-        Require(streamInput.position == 0);
-        curl_easy_cleanup_nid_postfix(duplicate);
-    }
-
+    curl_easy_cleanup_nid_postfix(easy);
+    curl_formfree_nid_postfix(missing);
     curl_formfree_nid_postfix(form);
-
-    {
-        auto streamPath = std::filesystem::temp_directory_path() /
-            ("anyps5-curl-stream-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        auto* nativeFile = std::fopen(streamPath.string().c_str(), "w+b");
-        Require(nativeFile != nullptr);
-        const std::string payload = "default-fread-stream";
-        Require(std::fwrite(payload.data(), 1, payload.size(), nativeFile) == payload.size());
-        std::rewind(nativeFile);
-        FileStream guestFile(nativeFile);
-
-        guest_curl_httppost* fileForm = nullptr;
-        guest_curl_httppost* fileLast = nullptr;
-        Require(curl_formadd_nid_postfix(&fileForm, &fileLast,
-            CURLFORM_COPYNAME, "fileStream",
-            CURLFORM_STREAM, &guestFile,
-            CURLFORM_CONTENTSLENGTH, static_cast<std::int64_t>(payload.size()),
-            CURLFORM_END) == CURL_FORMADD_OK);
-
-        auto* easy = curl_easy_init_nid_postfix();
-        Require(easy != nullptr);
-        Server server;
-        const std::string url = "http://127.0.0.1:" + std::to_string(server.port) + "/";
-        std::string responseBody;
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, url.c_str()) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTPPOST, fileForm) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NOPROXY, "*") == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTP_VERSION, static_cast<std::int64_t>(CURL_HTTP_VERSION_1_0)) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_TIMEOUT, static_cast<std::int64_t>(10)) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEFUNCTION, Write) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEDATA, &responseBody) == CURLE_OK);
-        Require(curl_easy_perform_nid_postfix(easy) == CURLE_OK);
-
-        const std::string& request = server.Request();
-        const std::size_t requestHeaderEnd = request.find("\r\n\r\n");
-        Require(requestHeaderEnd != std::string::npos);
-        Require(request.starts_with("POST / "));
-        const auto parts = SplitMultipartParts(request.substr(requestHeaderEnd + 4), ExtractMultipartBoundary(request.substr(0, requestHeaderEnd)));
-        Require(parts.size() == 1);
-        Require(parts[0].find("Content-Disposition: form-data; name=\"fileStream\"") != std::string::npos);
-        Require(parts[0].ends_with("\r\n\r\n" + payload));
-
-        curl_easy_cleanup_nid_postfix(easy);
-        curl_formfree_nid_postfix(fileForm);
-        std::fclose(nativeFile);
-        std::filesystem::remove(streamPath);
-    }
+    Require(remove_nid_postfix(("/" + firstName).c_str()) == 0);
+    Require(remove_nid_postfix(("/" + secondName).c_str()) == 0);
 }
 
 #ifndef _WIN32
@@ -1261,6 +1174,7 @@ int main() {
     auto url = FileUrl(path);
     TestHstsThroughDuplicates(url);
     TestLongOptionsPastInt32(url, bytes);
+    TestFileTimePastInt32();
     TestMaskOptionsPastInt32(url);
     for (const std::string prefix : {"/anyps5-curl-files-", "/anyps5-curl-\u0444\u00e9\u65e5\U0001f36a-"}) {
         TestGuestFileOptions(prefix);
@@ -1429,9 +1343,11 @@ int main() {
     std::filesystem::remove(path);
     std::filesystem::remove(uploadPath);
     TestMimeBase64Transfer();
-    for (const std::string prefix : {"anyps5-curl-mime-", "anyps5-curl-\u0444\u00e9\u65e5-"}) TestMimeFileGuestPath(prefix);
+    for (const std::string prefix : {"anyps5-curl-mime-", "anyps5-curl-\u0444\u00e9\u65e5-"}) {
+        TestMimeFileGuestPath(prefix);
+        TestHttpPostGuestFiles(prefix);
+    }
     TestHttpPostTransfer();
-    TestHttpPostStreamTransfer();
     curl_global_cleanup_nid_postfix();
 #ifdef _WIN32
     WSACleanup();

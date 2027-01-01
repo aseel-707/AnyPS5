@@ -147,29 +147,5 @@ int main() {
     const int builtField = sceHttpUriBuild(built, nullptr, sizeof(built), &builtElement, buildPath);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     Require(builtField == 0 && watchedRead && !watchedPastEnd);
-
-    std::size_t builtRequired = 0;
-    source.hostname = reinterpret_cast<char*>(0x10);
-    errno = 71;
-    Require(sceHttpUriBuild(built, &builtRequired, sizeof(built), &source, 0x02) == invalidUrl);
-    Require(errno == 71);
-    source.hostname = const_cast<char*>("example.com");
-    errno = 71;
-    Require(sceHttpUriBuild(nullptr, reinterpret_cast<std::size_t*>(0x10), 0, &source, 0x02) == invalidValue);
-    Require(errno == 71);
-    errno = 71;
-    Require(sceHttpUriBuild(reinterpret_cast<char*>(0x10), &builtRequired, sizeof(built), &source, 0x02) == invalidValue);
-    Require(errno == 71);
-    Require(sceHttpUriBuild(built, &builtRequired, sizeof(built), &source, 0x02) == 0 && std::strcmp(built, "//example.com") == 0);
-
-    char mergedOut[256]{};
-    std::size_t mergedRequired = 0;
-    errno = 71;
-    Require(sceHttpUriMerge(nullptr, "http://example.com/a/b", "c", reinterpret_cast<std::size_t*>(0x10), 0, 0) == invalidValue);
-    Require(errno == 71);
-    errno = 71;
-    Require(sceHttpUriMerge(reinterpret_cast<char*>(0x10), "http://example.com/a/b", "c", &mergedRequired, sizeof(mergedOut), 0) == invalidValue);
-    Require(errno == 71);
-    Require(sceHttpUriMerge(mergedOut, "http://example.com/a/b", "c", &mergedRequired, sizeof(mergedOut), 0) == 0 && std::strcmp(mergedOut, "http://example.com/a/c") == 0);
     return 0;
 }

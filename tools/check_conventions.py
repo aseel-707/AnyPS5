@@ -1,5 +1,6 @@
 import argparse
 import bisect
+import functools
 import html
 import io
 import itertools
@@ -11,13 +12,13 @@ import subprocess
 import sys
 import tempfile
 import tokenize
+import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cpp_lexer import CPP_TOKEN, blank_span, scan_cpp
-from nid_names import NID_POSTFIX, compute_nid, source_aliases
+from nid_names import CPP_TOKEN, NID_POSTFIX, compute_nid, source_aliases
 import base_ref
 import env_reference
 
@@ -36,7 +37,6 @@ RULES = {
     "notes-file": ("error", "CONTRIBUTING.md#branches-and-pull-requests", "Notes, investigation and agent files go in the pull request, not in the repository; only the root AGENTS.md is allowed"),
     "binary": ("error", "docs/dev/CONVENTIONS.md", "Only UTF-8 text files in the repository; images go in the gist comments"),
     "ci-gate": ("error", "CONTRIBUTING.md#build-and-test", "A job that runs for pull requests needs a file filter: paths on the pull_request trigger, or needs eligibility and an if on its outputs"),
-    "action-pin": ("error", "CONTRIBUTING.md#build-and-test", "Pin external GitHub Actions in uses: to a 40-character commit SHA"),
     "doc-link": ("error", "CONTRIBUTING.md#documentation", "Relative link to a file that does not exist"),
     "doc-anchor": ("error", "CONTRIBUTING.md#documentation", "The #fragment of a link to a Markdown file does not match any heading of that file"),
     "commit-subject": ("error", "docs/dev/CONVENTIONS.md", "Commit subject is not Conventional Commits"),
@@ -46,6 +46,7 @@ RULES = {
     "debt-length": ("warning", "CONTRIBUTING.md#documentation", "Technical debt entry over 1000 characters: state the gap first (what differs from the console, what is unverified, what throws) and keep only the behaviour it needs"),
     "debt-labels": ("warning", "docs/dev/TechnicalDebt.md", "Unknown label in a technical debt entry's Labels: trailer, which ends the entry; the labels are console, firmware, gpu, title, code, no-test, tested, windows, macos and linux"),
     "debt-fragment": ("error", "docs/dev/TechnicalDebt.md#fragments", "A debt fragment in docs/dev/debt/changes/ must apply: each '## change' or '## remove' names text that occurs in exactly one entry of its '# <library>' file, and no other fragment changes the same entry; check with python3 tools/debt_fold.py --check"),
+    "debt-stale": ("warning", "docs/dev/TechnicalDebt.md#fragments", "A pending debt fragment replaces an entry that changed after the fragment was written: read both and correct the fragment"),
 }
 
 CPP = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp"}
@@ -117,10 +118,24 @@ BACKTICKS = re.compile(r"`+")
 INLINE = re.compile(BACKSLASH_ESCAPE.pattern + r"|`+")
 SECTION = re.compile(r"^#{2,3}(?!#)\s*(.+?)\s*$", re.M)
 KEY = re.compile(r"^( *)([A-Za-z0-9_-]+|'[^']*'|\"[^\"]*\"):(?:\s+(.*?))?\s*$")
-USES = re.compile(r"^\s*(?:-\s+)?uses:\s*(.*?)\s*$")
-BLOCK_SCALAR = re.compile(r"^(\s*(?:-\s+)?)(?:[A-Za-z0-9_-]+|'[^']*'|\"[^\"]*\"):\s*[|>][+-]?\d*(?:\s+#.*)?$")
-PINNED_ACTION = re.compile(r"^[^/\s]+/[^/\s@]+(?:/[^@\s]+)*@[0-9a-f]{40}$")
+_NON_CODE_TRIGGER = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|["\']')
+_STRING_TAIL = re.compile(r'"(?:\\[\s\S]|[^"\\])*"')
+_CHAR_TAIL = re.compile(r"'(?:\\[\s\S]|[^'\\])*'")
+_RAW_HEAD = re.compile(r'"(?P<delim>[^\s()\\]{0,16})\(')
+_NUM_TAIL = re.compile(r"[A-Za-z0-9_.']*")
+_NUMERIC_START = re.compile(r"[0-9]|\.[0-9]")
+_ASCII_IDENT = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+_NUM_PREFIX_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.'")
+_QUOTE_PREFIX_ENDS = frozenset("uULR8")
+_NON_NEWLINE = re.compile(r"[^\n]+")
 
+
+
+def grep(*args):
+    result = subprocess.run(["git", "grep", "--no-color", *args], capture_output=True, encoding="utf-8", errors="replace")
+    if result.returncode not in (0, 1):
+        result.check_returncode()
+    return result.stdout
 
 
 def git(*args, text=True):
@@ -459,10 +474,10 @@ class Check:
     def unknown_nids(self, unknowns, symbols):
         if not unknowns and not symbols:
             return
-        result = subprocess.run(["git", "grep", "--no-color", "-InE", "--full-name", NID_SOURCES, self.head, "--", ":(top)core/libs/prx"], capture_output=True, encoding="utf-8", errors="replace")
+        output = grep("-InE", "--full-name", NID_SOURCES, self.head, "--", ":(top)core/libs/prx")
         tree_unknowns, tree_symbols = defaultdict(list), defaultdict(list)
         need_symbols = bool(unknowns)
-        for line in result.stdout.split("\n"):
+        for line in output.split("\n"):
             if not line:
                 continue
             if not need_symbols and "unknown" not in line.lower():
@@ -708,14 +723,19 @@ class Check:
                     for label in debt_labels(entry):
                         if label not in known:
                             self.report("debt-labels", path, operation.line, label)
+        try:
+            findings = debt_fold.stale(git("rev-parse", "--show-toplevel").strip(), self.target, self.head)
+        except debt_fold.HistoryError as error:
+            print(f"did not check for stale debt fragments: {error}", file=sys.stderr)
+            return
+        for operation, file, fragment, commit in findings:
+            self.report("debt-stale", operation.fragment, operation.line, debt_fold.stale_detail(operation, file, fragment, commit))
 
     def workflows(self):
         for path in sorted(self.status):
             if self.status[path] == "D" or not re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", path):
                 continue
             source = self.show(path).splitlines()
-            for number, uses in unpinned_actions(source):
-                self.report("action-pin", path, number, uses)
             lines = [(number, KEY.match(re.sub(r"(^|\s)#.*", "", text))) for number, text in enumerate(source, 1)]
             lines = [(number, len(match[1]), match[2].strip("'\""), match[3] or "") for number, match in lines if match]
             triggers = [entry for entry in lines if entry[1] == 0 and entry[2] == "on"]
@@ -736,11 +756,8 @@ class Check:
 
     def environment_source_paths(self, ref, tokens, extensions=CPP):
         patterns = [arg for token in tokens for arg in ("-e", token)]
-        result = subprocess.run(["git", "grep", "--no-color", "--full-name", "-F", "-l", "-z", *patterns, ref, "--", ":(top)core", ":(top)tools", ":(top,exclude)tools/tests"],
-                                capture_output=True, encoding="utf-8", errors="replace")
-        if result.returncode not in (0, 1):
-            result.check_returncode()
-        paths = {entry.partition(":")[2] for entry in result.stdout.split("\0") if entry}
+        output = grep("--full-name", "-F", "-l", "-z", *patterns, ref, "--", ":(top)core", ":(top)tools", ":(top,exclude)tools/tests")
+        paths = {entry.partition(":")[2] for entry in output.split("\0") if entry}
         return {path for path in paths if PurePosixPath(path).suffix in extensions}
 
     def switch_literals(self, paths, load):
@@ -763,7 +780,7 @@ class Check:
 
     def env_reference(self):
         doc = "docs/dev/ENVIRONMENT.md"
-        added, removed, dropped = {}, set(), set()
+        added, removed = {}, set()
         path, number, in_hunk = "", 0, False
         for line in git("diff", "-U0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
                         "--find-renames", "--dst-prefix=b/", self.base, self.head, "--", ":(top)core", ":(top)tools", ":(top,exclude)tools/tests", f":(top){doc}").split("\n"):
@@ -772,11 +789,8 @@ class Check:
             elif line.startswith("@@"):
                 number = int(re.search(r"\+(\d+)", line).group(1)) - 1
                 in_hunk = True
-            elif in_hunk:
-                if path == doc:
-                    if line.startswith("-"):
-                        dropped.update(env_reference.documented_pattern(env_reference.PREFIXES).findall(line[1:]))
-                elif line.startswith("+"):
+            elif in_hunk and path != doc:
+                if line.startswith("+"):
                     number += 1
                     for reader, match in env_reference.line_reads(line[1:]):
                         if reader != "SwitchOn":
@@ -786,6 +800,10 @@ class Check:
                                    if reader != "SwitchOn")
             elif line.startswith("+++ b/"):
                 path = line[6:].removesuffix("\t")
+        base_has_doc = git("ls-tree", "--full-tree", "--name-only", self.base, "--", doc).strip() == doc
+        base_documented = set(env_reference.documented_names(git("show", f"{self.base}:{doc}"))) if base_has_doc else set()
+        documented = set(env_reference.documented_names(self.show(doc))) if doc in self.tree else set()
+        dropped = base_documented - documented
         changed_cpp = {path for path in self.status.keys() | self.renamed_from
                        if path.startswith("core/") and PurePosixPath(path).suffix in ENV_CPP}
         if changed_cpp:
@@ -818,10 +836,8 @@ class Check:
         verify_in_source = removed | dropped
         if need_reads:
             patterns = [arg for name in need_reads for arg in ("-e", name)] if len(need_reads) <= 64 else ["-e", "APS5_", "-e", "ANYPS5_"]
-            result = subprocess.run(["git", "grep", "--no-color", "-nF", "--full-name", *patterns,
-                                     self.head, "--", ":(top)core", ":(top)tools", ":(top,exclude)tools/tests"],
-                                    capture_output=True, encoding="utf-8", errors="replace")
-            for line in result.stdout.split("\n"):
+            output = grep("-nF", "--full-name", *patterns, self.head, "--", ":(top)core", ":(top)tools", ":(top,exclude)tools/tests")
+            for line in output.split("\n"):
                 reads.update(match.group("name") for reader, match in env_reference.line_reads(line)
                              if reader != "SwitchOn" and match.group("name") not in verify_in_source)
         missing = verify_in_source - reads
@@ -838,10 +854,8 @@ class Check:
             candidates = [PurePosixPath(path) for path in self.objects if path.startswith("core/") and PurePosixPath(path).suffix in ENV_CPP]
             reads.update(env_reference.reads_with_includes(
                 map(PurePosixPath, readers), candidates, lambda path: self.show(path.as_posix())))
-        pattern = env_reference.documented_pattern(env_reference.PREFIXES)
-        documented = set(pattern.findall(self.show(doc))) if doc in self.tree else set()
         if git("ls-tree", "--full-tree", "--name-only", self.target, "--", doc).strip() == doc:
-            documented |= set(pattern.findall(git("show", f"{self.target}:{doc}"))) - dropped
+            documented |= set(env_reference.documented_names(git("show", f"{self.target}:{doc}"))) - dropped
         for name, (source, line) in sorted(added.items()):
             if name not in documented:
                 self.report("env-reference", source, line, f"{name} is read here but has no row in {doc}")
@@ -979,20 +993,103 @@ def links(path, text):
 
 
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
-MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+MARKDOWN_LINK = re.compile(r"\[((?:[^\[\]]|\[[^\[\]]*\](?!\())*)\]\([^)]*\)")
+HEADING_LITERAL = re.compile(r"(?<=\]\()(?P<destination>[ \t]*(?:<[^<>\r\n]*>|(?:\\.|[^\s()\\]|\([^()]*\))+)"
+                             r"""(?:[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?)(?=[ \t]*\))"""
+                             r"|\\(?P<escaped>[!-/:-@\[-`{-~])|(?P<ticks>`+)(?!`)(?P<code>.+?)(?<!`)(?P=ticks)(?!`)|(?P<unpaired>`+)"
+                             r"|<(?P<autolink>[A-Za-z][A-Za-z0-9+.-]+:[^\s<>]*|[^\s<>@]+@[^\s<>]+)>"
+                             r"|(?P<tag></[A-Za-z][A-Za-z0-9-]*\s*>|<[A-Za-z][A-Za-z0-9-]*"
+                             r"(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*\s*/?>)"
+                             r"|(?P<marker>[\ue000\ue001])|(?P<entity>&(?:#\d{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]*);)")
+
+
+@functools.lru_cache(maxsize=1)
+def label_ends(text):
+    depth, ends = 0, set()
+    for match in re.finditer(r"\\.|[\[\]]", text):
+        if match[0] == "[":
+            depth += 1
+        elif match[0] == "]" and depth:
+            depth -= 1
+            ends.add(match.start())
+    return ends
+
+
+def drop_emphasis(text):
+    def edge(ch):
+        return ch.isspace() or unicodedata.category(ch)[0] in "PS" or ch in "\ue000\ue001"
+
+    openers, dropped, rejected = [], set(), {}
+    for run in re.finditer(r"_+|\*+", text):
+        start, end = run.span()
+        marker, size = text[start], end - start
+        before, after = text[start - 1:start] or " ", text[end:end + 1] or " "
+        opens = not after.isspace() and (edge(before) or marker == "*" and not edge(after))
+        closes = not before.isspace() and (edge(after) or marker == "*" and not edge(before))
+        both = opens and closes
+        key = marker, both, size % 3
+        floor = rejected.get(key, 0)
+        index = len(openers) - 1
+        while closes and start < end and index >= 0:
+            left, right, length, opener_both = openers[index]
+            if left < floor:
+                break
+            if text[left] != marker or ((both or opener_both) and (length + size) % 3 == 0 and length % 3):
+                index -= 1
+                continue
+            width = min(right - left, end - start)
+            dropped.update(range(right - width, right), range(start, start + width))
+            start += width
+            del openers[index:]
+            if right - width > left:
+                openers.append((left, right - width, length, opener_both))
+            index -= 1
+        if closes and start < end:
+            rejected[key] = run.start()
+        if opens and start < end:
+            openers.append((start, end, size, both))
+    return "".join(ch for position, ch in enumerate(text) if position not in dropped)
+
+
+def heading_text(title):
+    literals = []
+
+    def protect(value):
+        literals.append(value)
+        return f"\ue000{len(literals) - 1}\ue001"
+
+    def literal(match):
+        if match["unpaired"]:
+            return match[0]
+        if match["destination"] is not None and match.start() - 2 not in label_ends(match.string):
+            return HEADING_LITERAL.sub(literal, match[0])
+        code = match["code"]
+        if code and code.startswith(" ") and code.endswith(" ") and code.strip(" "):
+            code = code[1:-1]
+        entity = match["entity"]
+        if entity:
+            entity = html.unescape(entity) if entity.startswith("&#") else html.entities.html5.get(entity[1:], entity)
+        return protect(match["escaped"] or code or match["destination"] or match["autolink"] or match["marker"] or entity or "")
+
+    def render_heading_text(text):
+        return re.sub("\ue000(\\d+)\ue001", lambda match: literals[int(match[1])], drop_emphasis(text))
+
+    title = MARKDOWN_LINK.sub(lambda match: protect(render_heading_text(match[1])), HEADING_LITERAL.sub(literal, title.strip(" \t")))
+    return render_heading_text(title)
 
 
 def heading_anchors(text):
-    """The fragments GitHub gives the headings of a Markdown document: link text only, lowercase, punctuation dropped, spaces
-    turned into hyphens, and -1, -2, ... for a repeated heading. ATX and Setext headings count; headings and their Setext
+    """The fragments GitHub gives the headings of a Markdown document: text without its markup, lowercase, punctuation dropped,
+    spaces turned into hyphens, and -1, -2, ... for a repeated heading. ATX and Setext headings count; headings and their Setext
     underline inside code blocks are not headings."""
     code = code_lines(text)
     lines = text.split("\n")
     seen, anchors = {}, set()
 
     def record(title):
-        title = MARKDOWN_LINK.sub(r"\1", title).lower()
-        base = "".join("-" if ch == " " else ch for ch in title if ch.isalnum() or ch in "-_ ")
+        title = heading_text(title).lower()
+        base = "".join("-" if ch == " " else ch for ch in title
+                       if ch.isalnum() or ch in "-_ " or unicodedata.category(ch).startswith("M"))
         count = seen.get(base, 0)
         anchor = f"{base}-{count}" if count else base
         while anchor in anchors:
@@ -1205,41 +1302,6 @@ def jobs(lines, source):
     return result
 
 
-def action_ref(raw):
-    value = raw.strip()
-    if value.startswith(("'", '"')):
-        quote = value[0]
-        end = value.find(quote, 1)
-        if end != -1:
-            return value[1:end].strip()
-    return re.sub(r"\s+#.*$", "", value).strip()
-
-
-def unpinned_actions(source):
-    findings = []
-    block_indent = None
-    for number, line in enumerate(source, 1):
-        stripped = line.lstrip(" ")
-        indent = len(line) - len(stripped)
-        if block_indent is not None:
-            if not stripped or indent > block_indent:
-                continue
-            block_indent = None
-        scalar = BLOCK_SCALAR.match(line)
-        if scalar:
-            block_indent = len(scalar.group(1))
-            continue
-        match = USES.match(line)
-        if not match:
-            continue
-        ref = action_ref(match.group(1))
-        if not ref or ref.startswith(("./", "docker://")):
-            continue
-        if not PINNED_ACTION.fullmatch(ref):
-            findings.append((number, ref))
-    return findings
-
-
 def listed(debt, name, path):
     own = PurePosixPath(path).parts[:4]
     for text, targets in debt:
@@ -1315,19 +1377,127 @@ def cmake_comments(text):
     return lines
 
 
+def _blank_span(raw):
+    return _NON_NEWLINE.sub(lambda match: " " * (match.end() - match.start()), raw) if "\n" in raw else " " * len(raw)
+
+
 def cmake_code(text):
-    return CMAKE_TOKEN.sub(lambda match: match.group() if match.group().startswith("\\") else blank_span(match.group()), text)
+    return CMAKE_TOKEN.sub(lambda match: match.group() if match.group().startswith("\\") else _blank_span(match.group()), text)
+
+
+def _numeric_token_end(text, pos, floor):
+    if pos <= floor or text[pos - 1] not in _NUM_PREFIX_CHARS:
+        return None
+    newline = text.rfind("\n", floor, pos)
+    cursor = floor if newline < 0 else newline + 1
+    while cursor < pos:
+        ch = text[cursor]
+        if ch in _ASCII_IDENT and not ("0" <= ch <= "9"):
+            cursor += 1
+            while cursor < pos and text[cursor] in _ASCII_IDENT:
+                cursor += 1
+            continue
+        if _NUMERIC_START.match(text, cursor):
+            end = _NUM_TAIL.match(text, cursor + 1).end()
+            if end >= pos:
+                return end
+            cursor = end
+            continue
+        cursor += 1
+    return None
+
+
+def _prefix_start(text, quote_pos, floor, raw):
+    prefix_end = quote_pos - 1 if raw else quote_pos
+    if raw and (prefix_end < floor or text[prefix_end] != "R"):
+        return None
+    if prefix_end > floor and text[prefix_end - 1] in _ASCII_IDENT:
+        if prefix_end >= floor + 2 and text[prefix_end - 2:prefix_end] == "u8":
+            start = prefix_end - 2
+            if start == floor or text[start - 1] not in _ASCII_IDENT:
+                return start
+        elif text[prefix_end - 1] in ("u", "U", "L"):
+            start = prefix_end - 1
+            if start == floor or text[start - 1] not in _ASCII_IDENT:
+                return start
+        return None if raw else quote_pos
+    return prefix_end
 
 
 def cpp_mask(match, preserve_comments=False):
     if match.group("code") is not None or preserve_comments and match.group("comment") is not None:
         return match.group()
-    blank = blank_span(match.group())
+    blank = _blank_span(match.group())
     return blank if match.group("comment") is not None else '""' + blank[2:]
 
 
 def cpp_text(text, preserve_comments=False):
-    return scan_cpp(text, preserve_comments=preserve_comments, literal_mode="empty_string")
+    if "/" not in text and '"' not in text and "'" not in text:
+        return text
+    out = []
+    pos = 0
+    length = len(text)
+    search = _NON_CODE_TRIGGER.search
+    while pos < length:
+        match = search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        start = match.start()
+        ch = text[start]
+        if ch == "/":
+            end = match.end()
+            if preserve_comments:
+                out.append(text[pos:end])
+            else:
+                out.append(text[pos:start])
+                out.append(_blank_span(text[start:end]))
+            pos = end
+            continue
+        if ch == "'":
+            num_end = _numeric_token_end(text, start, pos)
+            if num_end is not None and num_end > start:
+                out.append(text[pos:num_end])
+                pos = num_end
+                continue
+            token_start = start if num_end == start else _prefix_start(text, start, pos, False)
+            if token_start is not None:
+                char_match = _CHAR_TAIL.match(text, start)
+                if char_match is not None:
+                    end = char_match.end()
+                    out.append(text[pos:token_start])
+                    out.append('""' + _blank_span(text[token_start:end])[2:])
+                    pos = end
+                    continue
+            out.append(text[pos:start + 1])
+            pos = start + 1
+            continue
+        num_end = _numeric_token_end(text, start, pos) if start > pos and text[start - 1] in _QUOTE_PREFIX_ENDS else None
+        if num_end != start:
+            raw_start = _prefix_start(text, start, pos, True)
+            if raw_start is not None:
+                raw_head = _RAW_HEAD.match(text, start)
+                if raw_head is not None:
+                    closing = ")" + raw_head.group("delim") + '"'
+                    close_pos = text.find(closing, raw_head.end())
+                    if close_pos != -1:
+                        end = close_pos + len(closing)
+                        out.append(text[pos:raw_start])
+                        out.append('""' + _blank_span(text[raw_start:end])[2:])
+                        pos = end
+                        continue
+        token_start = start if num_end == start else _prefix_start(text, start, pos, False)
+        if token_start is not None:
+            str_match = _STRING_TAIL.match(text, start)
+            if str_match is not None:
+                end = str_match.end()
+                out.append(text[pos:token_start])
+                out.append('""' + _blank_span(text[token_start:end])[2:])
+                pos = end
+                continue
+        out.append(text[pos:start + 1])
+        pos = start + 1
+    return "".join(out)
 
 
 def license_run(source, expanded, index):

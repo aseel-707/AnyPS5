@@ -31,8 +31,9 @@
 #ifdef __linux__
 #include <sys/uio.h>
 #elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <netinet/tcp_fsm.h>
-#include <sys/un.h>
 #include <cstddef>
 #endif
 #endif
@@ -64,11 +65,9 @@
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/Socket/include/SocketBorrow.hpp"
 #include "prx/libkernel/Socket/include/SocketConnect.hpp"
-#include "prx/libkernel/Socket/include/SocketIdentity.hpp"
 #include "prx/libkernel/Socket/include/SubmittedRecords.hpp"
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <bitset>
 #include <chrono>
 #include <climits>
@@ -158,83 +157,6 @@ struct Passage {
 };
 constexpr int DrainIdleMilliseconds = 1000;
 #endif
-#ifndef _WIN32
-struct Socket;
-using GuestSockets::NativeSocketIdentity;
-using GuestSockets::NativeSocketKey;
-std::shared_ptr<std::atomic<bool>> SharedUnixConnectWait(int native) {
-    const auto key = NativeSocketIdentity(native);
-    if (!key) return nullptr;
-    static std::mutex connectWaitMapMutex;
-    static std::map<NativeSocketKey, std::weak_ptr<std::atomic<bool>>> connectWaitByIdentity;
-    std::lock_guard lock(connectWaitMapMutex);
-    for (auto it = connectWaitByIdentity.begin(); it != connectWaitByIdentity.end();) {
-        if (it->second.expired()) it = connectWaitByIdentity.erase(it);
-        else ++it;
-    }
-    if (auto existing = connectWaitByIdentity[*key].lock()) return existing;
-    auto created = std::make_shared<std::atomic<bool>>(false);
-    connectWaitByIdentity[*key] = created;
-    return created;
-}
-struct PassedSocketState {
-    std::shared_ptr<std::atomic<bool>> connectWait;
-    std::optional<GuestSockets::LocalCredentials> peerCredentials;
-};
-struct PassedSocketEntry {
-    PassedSocketState state;
-    std::map<const Socket*, std::size_t> senders;
-};
-std::mutex passedStatesMutex;
-std::map<NativeSocketKey, PassedSocketEntry> passedStatesByIdentity;
-void RegisterPassedStates(const Socket& sender, const std::vector<std::pair<NativeSocketKey, PassedSocketState>>& entries) {
-    if (entries.empty()) return;
-    std::lock_guard lock(passedStatesMutex);
-    for (const auto& [key, state] : entries) {
-        auto& entry = passedStatesByIdentity[key];
-        entry.state = state;
-        ++entry.senders[&sender];
-    }
-}
-void RollbackPassedStates(const Socket& sender, const std::vector<std::pair<NativeSocketKey, PassedSocketState>>& entries) {
-    if (entries.empty()) return;
-    std::lock_guard lock(passedStatesMutex);
-    for (const auto& [key, state] : entries) {
-        static_cast<void>(state);
-        const auto found = passedStatesByIdentity.find(key);
-        if (found == passedStatesByIdentity.end()) continue;
-        const auto senderFound = found->second.senders.find(&sender);
-        if (senderFound == found->second.senders.end()) continue;
-        if (senderFound->second > 1) --senderFound->second;
-        else found->second.senders.erase(senderFound);
-        if (found->second.senders.empty()) passedStatesByIdentity.erase(found);
-    }
-}
-void DropPassedStatesForSender(const Socket& sender) {
-    std::lock_guard lock(passedStatesMutex);
-    for (auto it = passedStatesByIdentity.begin(); it != passedStatesByIdentity.end();) {
-        it->second.senders.erase(&sender);
-        if (it->second.senders.empty()) it = passedStatesByIdentity.erase(it);
-        else ++it;
-    }
-}
-PassedSocketState TakePassedState(int native, const Socket* preferredSender, bool peek) {
-    const auto key = NativeSocketIdentity(native);
-    if (!key) return {};
-    std::lock_guard lock(passedStatesMutex);
-    const auto found = passedStatesByIdentity.find(*key);
-    if (found == passedStatesByIdentity.end()) return {};
-    PassedSocketState state = found->second.state;
-    if (!peek && !found->second.senders.empty()) {
-        auto senderIt = preferredSender ? found->second.senders.find(preferredSender) : found->second.senders.end();
-        if (senderIt == found->second.senders.end()) senderIt = found->second.senders.begin();
-        if (senderIt->second > 1) --senderIt->second;
-        else found->second.senders.erase(senderIt);
-        if (found->second.senders.empty()) passedStatesByIdentity.erase(found);
-    }
-    return state;
-}
-#endif
 struct Socket : KernelSocketPoll::NativeOwner {
     NativeSocket value;
     int family;
@@ -244,13 +166,16 @@ struct Socket : KernelSocketPoll::NativeOwner {
     int statusFlags = 0;
     bool receiveShut = false;
     bool sendShut = false;
+    bool listenerShut = false;
     bool localAddressCleared = false;
     bool connectStarted = false;
+#if defined(_WIN32) || defined(__APPLE__)
+    std::mutex acceptMutex;
+#endif
 #ifdef _WIN32
     bool connecting = false;
     int connectFailure = 0;
     std::mutex sendOrder;
-    std::mutex acceptMutex;
     std::atomic<bool> peerClosing{false};
     std::mutex passageMutex;
     std::deque<Passage> passages;
@@ -271,15 +196,9 @@ struct Socket : KernelSocketPoll::NativeOwner {
     bool externalPeer = false;
     bool pairCreated = false;
     std::optional<GuestSockets::LocalCredentials> peerCredentials;
-    std::shared_ptr<std::atomic<bool>> connectWait = std::make_shared<std::atomic<bool>>(false);
-#ifndef _WIN32
-    std::atomic<bool> sentPassedState{false};
-#endif
+    bool connectWait = false;
     Socket(NativeSocket value, int family, int type) : value(value), family(family), type(type) {}
     ~Socket() {
-#ifndef _WIN32
-        if (sentPassedState.load(std::memory_order_acquire)) DropPassedStatesForSender(*this);
-#endif
         if (value == Invalid) return;
 #ifdef _WIN32
         if (pairCreated && type == 1) DiscardUnread();
@@ -427,9 +346,6 @@ std::map<int, std::shared_ptr<Socket>> sockets;
 std::set<int> closeOnExecDescriptors;
 std::mutex releasingMutex;
 std::bitset<GuestSocketDescriptorLimit> releasingNumbers;
-#ifdef APS5_KQUEUE_TESTING
-std::atomic<bool> g_socketDuplicateToFailNextAllocForTesting{false};
-#endif
 #ifdef _WIN32
 int ReserveNumber(NativeSocket) {
     const HANDLE placeholder = ::CreateFileW(L"NUL", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -467,20 +383,9 @@ int CopyNumber(int number, int minimum = 0) {
     }
     return copy;
 }
-int CopyNumberTo(int number, int target, KqueueDescriptorReplacementCleanup& kqueueCleanup) {
+int CopyNumberTo(int number, int target) {
     if (target >= GuestSocketDescriptorLimit) return Fail(24);
-    int duplicated = -1;
-    int dupErrno = 0;
-    {
-        auto reservationLock = LockKqueueDescriptorMutation();
-        PrepareKqueueDescriptorReplacementLocked(kqueueCleanup);
-        duplicated = ::_dup2(number, target);
-        dupErrno = errno;
-        if (duplicated == 0) {
-            DetachKqueueDescriptorLocked(target, kqueueCleanup);
-        }
-    }
-    return duplicated != 0 ? Fail(dupErrno == EMFILE ? 24 : 9) : 0;
+    return ::_dup2(number, target) != 0 ? Fail(errno == EMFILE ? 24 : 9) : 0;
 }
 void ReleaseNumber(int number) {
     ::_close(number);
@@ -505,24 +410,9 @@ int CopyNumber(int number, int minimum = 0) {
     }
     return copy;
 }
-int CopyNumberTo(int number, int target, KqueueDescriptorReplacementCleanup& kqueueCleanup) {
+int CopyNumberTo(int number, int target) {
     if (target >= GuestSocketDescriptorLimit) return Fail(24);
-    int duplicated = -1;
-    int dupErrno = 0;
-    {
-        auto reservationLock = LockKqueueDescriptorMutation();
-        PrepareKqueueDescriptorReplacementLocked(kqueueCleanup);
-        duplicated = ::dup2(number, target);
-        dupErrno = errno;
-        if (duplicated >= 0) {
-            DetachKqueueDescriptorLocked(target, kqueueCleanup);
-        }
-    }
-    if (duplicated < 0) {
-        errno = dupErrno;
-        return Fail(NativeError());
-    }
-    return 0;
+    return ::dup2(number, target) < 0 ? Fail(NativeError()) : 0;
 }
 void ReleaseNumber(int number) {
     ::close(number);
@@ -1278,64 +1168,31 @@ int GuestSockets::Duplicate(int descriptor) {
     return DuplicateSocket_nid_no_patch(descriptor, 0);
 }
 
-#ifdef APS5_KQUEUE_TESTING
-extern "C" void SetSocketDuplicateToFailNextAllocForTesting(bool fail) {
-    g_socketDuplicateToFailNextAllocForTesting.store(fail, std::memory_order_release);
-}
-#endif
-
-struct ReleasingNumberGuard {
-    int number = -1;
-    ~ReleasingNumberGuard() {
-        Release();
-    }
-    void Release() {
-        if (number >= 0) {
-            const int target = number;
-            number = -1;
-            ReleaseMarkedNumber(target);
-        }
-    }
-};
-
 int GuestSockets::DuplicateTo(int descriptor, int target) {
     std::shared_ptr<Socket> replaced;
-    ReleasingNumberGuard releasingTarget;
-    KqueueDescriptorReplacementGuard kqueueCleanup(true);
-    bool outOfMemory = false;
     {
         std::lock_guard lock(socketsMutex);
         const auto found = sockets.find(descriptor);
         if (found == sockets.end()) return Fail(9);
         if (target == descriptor) return target;
-        if (CopyNumberTo(descriptor, target, kqueueCleanup.cleanup) != 0) return -1;
+        if (CopyNumberTo(descriptor, target) != 0) return -1;
         const auto previous = sockets.find(target);
         if (previous != sockets.end()) {
             replaced = std::move(previous->second);
             previous->second = found->second;
         } else {
             try {
-#ifdef APS5_KQUEUE_TESTING
-                if (g_socketDuplicateToFailNextAllocForTesting.exchange(false, std::memory_order_acq_rel)) {
-                    throw std::bad_alloc();
-                }
-#endif
                 sockets.emplace(target, found->second);
             } catch (const std::bad_alloc&) {
-                MarkReleasing(target);
-                releasingTarget.number = target;
-                outOfMemory = true;
+                ReleaseNumber(target);
+                return Fail(12);
             }
         }
     }
 #ifdef _WIN32
     EdgeWatch::RunRaceHook();
 #endif
-    kqueueCleanup.Finish();
-    if (outOfMemory) {
-        releasingTarget.Release();
-        return Fail(12);
-    }
+    EqueueDescriptorClosed(target);
     {
         std::lock_guard lock(socketsMutex);
         closeOnExecDescriptors.erase(target);
@@ -1570,8 +1427,17 @@ int SocketSendFlags(Socket& socket, int flags) {
 #endif
 }
 #ifdef _WIN32
+bool InternetDatagram(const Socket& socket) {
+    return socket.type == 2 && (socket.family == 2 || socket.family == 28);
+}
+bool WithoutLocalAddress(const Socket& socket) {
+    sockaddr_storage name{};
+    socklen_t size = sizeof(name);
+    return ::getsockname(socket.value, reinterpret_cast<sockaddr*>(&name), &size) != 0 && WSAGetLastError() == WSAEINVAL;
+}
 bool ReceiveWouldBlock(const Socket& socket) {
     if (socket.type == 1) return PeerConnected(socket);
+    if (InternetDatagram(socket)) return true;
     sockaddr_storage name{};
     socklen_t size = sizeof(name);
     return ::getsockname(socket.value, reinterpret_cast<sockaddr*>(&name), &size) == 0;
@@ -1602,6 +1468,8 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1, boo
     }
 #ifdef _WIN32
     const bool watched = receiver >= 0 && ReceiveWouldBlock(socket);
+#elif defined(__APPLE__)
+    const bool watched = receiver >= 0 && socket.type == 2 && !PeerConnected(socket) && !ReadableNow(socket);
 #else
     static_cast<void>(receiver);
     constexpr bool watched = false;
@@ -1633,9 +1501,14 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1, boo
         if (TimedWait::ReapDeliveryDrain() && remainder) return 4;
 #else
         entries[0].events = static_cast<short>(send ? POLLOUT : POLLIN);
-        const int ready = ::poll(entries, 1, milliseconds);
+        if (watched) {
+            entries[1].fd = ThreadWaker().value;
+            entries[1].events = POLLIN;
+        }
+        const int ready = ::poll(entries, watched ? 2 : 1, milliseconds);
         if (remainder && ready < 0) return NativeError();
-        if (ready > 0 || (ready < 0 && errno != EINTR)) return 0;
+        if (entries[0].revents != 0 || (ready < 0 && errno != EINTR)) return 0;
+        if (entries[1].revents != 0) DrainWaker(entries[1].fd);
 #endif
     }
 }
@@ -1999,7 +1872,17 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
 #ifndef _WIN32
     if (FailsWithKeptError(socket, flags)) return -1;
 #endif
-    std::int64_t received = CountReceive(socket, flags, receive);
+    const auto attempt = [&] {
+        std::int64_t result = CountReceive(socket, flags, receive);
+#ifdef _WIN32
+        if (result < 0 && WSAGetLastError() == WSAEINVAL && InternetDatagram(socket)) {
+            if (WithoutLocalAddress(socket)) WSASetLastError(WSAEWOULDBLOCK);
+            else result = CountReceive(socket, flags, receive);
+        }
+#endif
+        return result;
+    };
+    std::int64_t received = attempt();
     while (received < 0 && LastWouldBlock() && WaitsAgain(socket, flags)) {
         if (WaitForTransfer(socket, false, flags, receiver)) {
 #ifdef _WIN32
@@ -2009,7 +1892,7 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
 #endif
             break;
         }
-        received = ReceiveEnded(socket) ? 0 : CountReceive(socket, flags, receive);
+        received = ReceiveEnded(socket) ? 0 : attempt();
     }
     return received;
 }
@@ -2210,6 +2093,10 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
         bool writable = false;
         return PipeWriteState(descriptor, data, eof, &writable) && (writable || *eof);
     }
+    const bool sendShut = write && [&] {
+        std::lock_guard lock(socket->modeMutex);
+        return socket->sendShut;
+    }();
     if (!write && ReceiveEnded(*socket) && !Listening(*socket)) {
         *data = 0;
         *eof = true;
@@ -2217,20 +2104,21 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
     }
 #ifdef _WIN32
     WSAPOLLFD entry{socket->value, static_cast<SHORT>(write ? POLLWRNORM : POLLRDNORM), 0};
-    if (WSAPoll(&entry, 1, 0) <= 0) return false;
+    if (WSAPoll(&entry, 1, 0) <= 0 && !sendShut) return false;
+    if (write && socket->type == 1 && socket->family != GuestUnix && (entry.revents & POLLERR) == 0) entry.revents = static_cast<SHORT>(entry.revents & ~POLLHUP);
 #elif defined(__APPLE__)
     pollfd entry{socket->value, static_cast<short>(write ? POLLOUT : POLLIN), 0};
-    if (::poll(&entry, 1, 0) <= 0) return false;
+    if (::poll(&entry, 1, 0) <= 0 && !sendShut) return false;
     if (!write && socket->type == 1 && (entry.revents & POLLIN)) {
         char byte;
         if (::recv(socket->value, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0) entry.revents |= POLLHUP;
     }
 #else
     pollfd entry{socket->value, static_cast<short>(write ? POLLOUT : (POLLIN | POLLRDHUP)), 0};
-    if (::poll(&entry, 1, 0) <= 0) return false;
+    if (::poll(&entry, 1, 0) <= 0 && !sendShut) return false;
     if (!write && (entry.revents & POLLRDHUP)) entry.revents |= POLLHUP;
 #endif
-    *eof = (entry.revents & (POLLHUP | POLLERR)) != 0;
+    *eof = sendShut || (entry.revents & (POLLHUP | POLLERR)) != 0;
     *data = 0;
     if (write) {
         int size = 0;
@@ -2680,11 +2568,12 @@ int APS5_VABI setsockopt_nid_postfix(int descriptor, int level, int option,
     }
     const auto socket = Lookup(descriptor);
     if (!socket) return -1;
-    if (socket->family == GuestUnix && level == 0 && option == GuestLocalConnectWait) {
+    if (socket->family == GuestUnix && socket->pairCreated && level == 0 && option == GuestLocalConnectWait) {
         if (length < sizeof(int)) return Fail(22);
         int enable = 0;
         if (!GuestCopyIn_nid_no_patch(&enable, value, sizeof(enable))) return Fail(14);
-        socket->connectWait->store(enable != 0, std::memory_order_release);
+        std::lock_guard lock(socket->modeMutex);
+        socket->connectWait = enable != 0;
         return 0;
     }
     if (level != 0xffff && (level != 0 || socket->family == GuestUnix) && level != 6 && level != 41) return Fail(UnsupportedLevelError(*socket, level, option, true));
@@ -2714,8 +2603,12 @@ int APS5_VABI getsockopt_nid_postfix(int descriptor, int level, int option,
     }
     const auto socket = Lookup(descriptor);
     if (!socket) return -1;
-    if (socket->family == GuestUnix && level == 0 && (option == GuestLocalPeerCredentials || option == GuestLocalCredentials || option == GuestLocalConnectWait)) {
-        const bool connectWait = socket->connectWait->load(std::memory_order_acquire);
+    if (socket->family == GuestUnix && socket->pairCreated && level == 0 && (option == GuestLocalPeerCredentials || option == GuestLocalCredentials || option == GuestLocalConnectWait)) {
+        bool connectWait = false;
+        {
+            std::lock_guard lock(socket->modeMutex);
+            connectWait = socket->connectWait;
+        }
         const int error = GuestSockets::GetLocalLevelOption(socket->peerCredentials ? &*socket->peerCredentials : nullptr, socket->type == 1, connectWait, option, value, &declared);
         if (error != 0) return Fail(error);
         return GuestCopyOut_nid_no_patch(length, &declared, sizeof(declared)) ? 0 : Fail(14);
@@ -2760,11 +2653,6 @@ int APS5_VABI socket_nid_postfix(int family, int type, int protocol) {
         auto socket = std::make_shared<Socket>(native, family, plainType);
         guard.value = Invalid;
         if (family == 28) socket->options.tcpMaximumSegment = 1220;
-#ifndef _WIN32
-        if (family == GuestUnix) {
-            if (auto shared = SharedUnixConnectWait(socket->value)) socket->connectWait = std::move(shared);
-        }
-#endif
         if (nonblocking && SetNonBlocking(*socket)) return -1;
         const int number = Install(std::move(socket));
         if (number >= 0 && (type & GuestCloseOnExec) != 0) {
@@ -2806,10 +2694,6 @@ int APS5_VABI socketpair_nid_postfix(int family, int type, int protocol, int* de
         second->connectStarted = true;
         first->pairCreated = true;
         second->pairCreated = true;
-#ifndef _WIN32
-        if (auto sharedFirst = SharedUnixConnectWait(first->value)) first->connectWait = std::move(sharedFirst);
-        if (auto sharedSecond = SharedUnixConnectWait(second->value)) second->connectWait = std::move(sharedSecond);
-#endif
         if (plainType != 2) {
             const auto credentials = CurrentCredentials();
             first->peerCredentials = credentials;
@@ -2852,6 +2736,10 @@ int APS5_VABI socketpair_nid_postfix(int family, int type, int protocol, int* de
     } catch (const std::bad_alloc&) {
         return Fail(12);
     }
+}
+static bool ListenerShut(Socket& socket) {
+    std::lock_guard lock(socket.modeMutex);
+    return socket.listenerShut;
 }
 #ifdef _WIN32
 static int ConnectFailure(Socket& socket) {
@@ -2927,11 +2815,34 @@ static SOCKET AcceptStream(Socket& listener, sockaddr* peer, socklen_t* size) {
     entry.fd = listener.value;
     entry.events = POLLRDNORM;
     for (;;) {
-        if (::WSAPoll(&entry, 1, SocketCloseCheckMilliseconds) != 0) {
+        const bool shut = ListenerShut(listener);
+        if (::WSAPoll(&entry, 1, shut ? 0 : SocketCloseCheckMilliseconds) != 0) {
             std::lock_guard taking(listener.acceptMutex);
             if (::WSAPoll(&entry, 1, 0) != 0) return AcceptCounted(listener, peer, size);
         }
+        if (shut) {
+            ::WSASetLastError(WSAECONNABORTED);
+            return Invalid;
+        }
         TimedWait::ReapDeliveryDrain();
+    }
+}
+#elif defined(__APPLE__)
+static NativeSocket AcceptStream(Socket& listener, sockaddr* peer, socklen_t* size) {
+    if (NeverWaits(listener, 0) || !Listening(listener)) return ::accept(listener.value, peer, size);
+    pollfd entry{listener.value, POLLIN, 0};
+    for (;;) {
+        const bool shut = ListenerShut(listener);
+        const int ready = ::poll(&entry, 1, shut ? 0 : SocketCloseCheckMilliseconds);
+        if (ready < 0 && errno != EINTR) return Invalid;
+        if (ready > 0) {
+            std::lock_guard taking(listener.acceptMutex);
+            if (::poll(&entry, 1, 0) > 0) return ::accept(listener.value, peer, size);
+        }
+        if (shut && ready == 0) {
+            errno = ECONNABORTED;
+            return Invalid;
+        }
     }
 }
 #endif
@@ -3069,6 +2980,7 @@ int APS5_VABI listen_nid_postfix(int descriptor, int backlog) {
     return Fail(error == 56 ? 22 : error);
 }
 int APS5_VABI accept_nid_postfix(int descriptor, void* address, std::uint32_t* length) {
+    QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(descriptor));
     std::uint32_t capacity = 0;
     if (address && !GuestCopyIn_nid_no_patch(&capacity, length, sizeof(capacity))) return Fail(14);
     if (const auto* forwards = ForwardsFor(descriptor).forwards; forwards != nullptr) {
@@ -3089,13 +3001,22 @@ int APS5_VABI accept_nid_postfix(int descriptor, void* address, std::uint32_t* l
     if (listener->type != 1) return Fail(22);
     sockaddr_storage peer{};
     socklen_t size = sizeof(peer);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     const auto native = AcceptStream(*listener, address ? reinterpret_cast<sockaddr*>(&peer) : nullptr, address ? &size : nullptr);
 #else
     const auto native = ::accept(listener->value, address ? reinterpret_cast<sockaddr*>(&peer) : nullptr,
         address ? &size : nullptr);
 #endif
-    if (native == Invalid) return Fail(NativeError());
+    if (native == Invalid) {
+        const int error = NativeError();
+#ifndef _WIN32
+        if ((error == 22 || error == 53) && ListenerShut(*listener)) {
+            std::lock_guard lock(listener->modeMutex);
+            return Fail(listener->options.nonblocking ? 35 : 53);
+        }
+#endif
+        return Fail(error);
+    }
     Socket guard(native, listener->family, listener->type);
     try {
         auto accepted = std::make_shared<Socket>(native, listener->family, listener->type);
@@ -3166,6 +3087,7 @@ static std::int64_t SendWithoutSignal(int descriptor, const void* buffer, std::u
     return result < 0 ? Fail(SendError(*socket)) : result;
 }
 std::int64_t APS5_VABI recv_nid_postfix(int descriptor, void* buffer, std::uint64_t length, int flags) {
+    QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(descriptor));
     if (const auto* forwards = ForwardsFor(descriptor).forwards; forwards != nullptr) {
         if ((flags & ~GuestReceiveFlags) != 0) return Fail(45);
         if (length > INT_MAX) return Fail(40);
@@ -3281,12 +3203,15 @@ int APS5_VABI shutdown_nid_postfix(int descriptor, int how) {
     if (how < 0 || how > 2) return Fail(22);
     sockaddr_storage peer{};
     socklen_t size = sizeof(peer);
-    const bool unconnected = socket->type == 2 && ::getpeername(socket->value, reinterpret_cast<sockaddr*>(&peer), &size) != 0;
+    const bool listener = how != 1 && socket->type == 1 && (ListenerShut(*socket) || Listening(*socket));
+    const bool unconnected = listener || (socket->type == 2 && ::getpeername(socket->value, reinterpret_cast<sockaddr*>(&peer), &size) != 0);
     {
         std::lock_guard lock(socket->modeMutex);
+        if (listener) socket->listenerShut = true;
         if (::shutdown(socket->value, how) && !unconnected && !AlreadyShut(socket->value, how)) return Fail(NativeError());
         if (how != 1) socket->receiveShut = true;
         if (how != 0) socket->sendShut = true;
+        socket->shutdownFlags.fetch_or((how != 1 ? KernelSocketPoll::ReceiveShut : 0) | (how != 0 ? KernelSocketPoll::SendShut : 0));
     }
     if (how != 1) {
         for (const int alias : DescriptorsOf(socket)) {
@@ -3499,6 +3424,7 @@ static std::int64_t SendToWithoutSignal(int descriptor, const void* buffer, std:
 }
 std::int64_t APS5_VABI recvfrom_nid_postfix(int descriptor, void* buffer, std::uint64_t length,
     int flags, void* address, std::uint32_t* addressLength) {
+    QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(descriptor));
     std::uint32_t capacity = 0;
     if (addressLength && !GuestCopyIn_nid_no_patch(&capacity, addressLength, sizeof(capacity))) return Fail(14);
     if (const auto* forwards = ForwardsFor(descriptor).forwards; forwards != nullptr) {
@@ -3684,7 +3610,6 @@ std::int64_t SendPassing(Socket& socket, const GuestMsghdr& message, std::vector
     host.msg_iov = &vector;
     host.msg_iovlen = 1;
     std::vector<char> control(CMSG_SPACE(descriptors.size() * sizeof(int)));
-    std::vector<std::pair<NativeSocketKey, PassedSocketState>> registeredStates;
     if (!descriptors.empty()) {
         host.msg_control = control.data();
         host.msg_controllen = control.size();
@@ -3693,35 +3618,9 @@ std::int64_t SendPassing(Socket& socket, const GuestMsghdr& message, std::vector
         header->cmsg_type = SCM_RIGHTS;
         header->cmsg_len = CMSG_LEN(descriptors.size() * sizeof(int));
         std::memcpy(CMSG_DATA(header), descriptors.data(), descriptors.size() * sizeof(int));
-        std::vector<std::shared_ptr<Socket>> passedUnixSockets;
-        passedUnixSockets.reserve(descriptors.size());
-        {
-            std::lock_guard registry(socketsMutex);
-            for (const int passed : descriptors) {
-                const auto found = sockets.find(passed);
-                if (found != sockets.end() && found->second->family == GuestUnix) {
-                    passedUnixSockets.push_back(found->second);
-                }
-            }
-        }
-        registeredStates.reserve(passedUnixSockets.size());
-        for (const auto& passedSocket : passedUnixSockets) {
-            if (const auto key = NativeSocketIdentity(passedSocket->value)) {
-                registeredStates.emplace_back(*key, PassedSocketState{passedSocket->connectWait, passedSocket->peerCredentials});
-            }
-        }
-        if (!registeredStates.empty()) {
-            socket.sentPassedState.store(true, std::memory_order_release);
-            RegisterPassedStates(socket, registeredStates);
-        }
     }
     const auto result = ::sendmsg(socket.value, &host, SocketSendFlags(socket, flags));
-    if (result < 0) {
-        const int error = SendError(socket);
-        RollbackPassedStates(socket, registeredStates);
-        return Fail(error);
-    }
-    return result;
+    return result < 0 ? Fail(SendError(socket)) : result;
 #endif
 }
 #ifndef _WIN32
@@ -3731,7 +3630,7 @@ int GuestFromHostSocket(int domain) {
 int GuestFromHostSocketType(int type) {
     return type == SOCK_STREAM ? 1 : type == SOCK_DGRAM ? 2 : type == SOCK_SEQPACKET ? 5 : -1;
 }
-std::shared_ptr<Socket> PassedSocket(int native, const Socket& receiver, bool peek) {
+std::shared_ptr<Socket> PassedSocket(int native) {
     struct stat status{};
     if (::fstat(native, &status) != 0) throw std::runtime_error("recvmsg: a received descriptor cannot be queried, errno " + std::to_string(errno));
     if (!S_ISSOCK(status.st_mode)) return nullptr;
@@ -3745,58 +3644,10 @@ std::shared_ptr<Socket> PassedSocket(int native, const Socket& receiver, bool pe
     const int family = GuestFromHostSocket(domain);
     const int guestType = GuestFromHostSocketType(type);
     if (family < 0 || guestType < 0) throw std::runtime_error("recvmsg: a received socket of host domain " + std::to_string(domain) + " and type " + std::to_string(type) + " is not supported");
-    PassedSocketState passedState;
-    if (family == GuestUnix) {
-        const auto peer = receiver.peer.lock();
-        passedState = TakePassedState(native, peer.get(), peek);
-    }
+    auto socket = std::make_shared<Socket>(native, family, guestType);
     sockaddr_storage peer{};
     socklen_t peerLength = sizeof(peer);
-    const bool connected = ::getpeername(native, reinterpret_cast<sockaddr*>(&peer), &peerLength) == 0;
-    std::optional<GuestSockets::LocalCredentials> peerCredentials = std::move(passedState.peerCredentials);
-    if (!peerCredentials && family == GuestUnix && guestType != 2 && connected) {
-#ifdef __linux__
-        ucred credentials{};
-        socklen_t credentialsLength = sizeof(credentials);
-        if (::getsockopt(native, SOL_SOCKET, SO_PEERCRED, &credentials, &credentialsLength) == 0) {
-            if (credentials.pid == ::getpid()) {
-                peerCredentials = CurrentCredentials();
-            } else {
-                GuestSockets::LocalCredentials resolved{};
-                resolved.user = static_cast<std::uint32_t>(credentials.uid);
-                resolved.groupCount = 1;
-                resolved.groups[0] = static_cast<std::uint32_t>(credentials.gid);
-                peerCredentials = resolved;
-            }
-        }
-#elif defined(__APPLE__)
-        uid_t euid = 0;
-        gid_t egid = 0;
-        if (::getpeereid(native, &euid, &egid) == 0) {
-            bool sameProcess = false;
-#ifdef LOCAL_PEERPID
-            pid_t peerPid = 0;
-            socklen_t peerPidLength = sizeof(peerPid);
-            sameProcess = ::getsockopt(native, SOL_LOCAL, LOCAL_PEERPID, &peerPid, &peerPidLength) == 0 && peerPid == ::getpid();
-#endif
-            if (sameProcess) {
-                peerCredentials = CurrentCredentials();
-            } else {
-                GuestSockets::LocalCredentials resolved{};
-                resolved.user = static_cast<std::uint32_t>(euid);
-                resolved.groupCount = 1;
-                resolved.groups[0] = static_cast<std::uint32_t>(egid);
-                peerCredentials = resolved;
-            }
-        }
-#endif
-    }
-    auto sharedConnectWait = std::move(passedState.connectWait);
-    if (family == GuestUnix && !sharedConnectWait) sharedConnectWait = SharedUnixConnectWait(native);
-    auto socket = std::make_shared<Socket>(native, family, guestType);
-    socket->connectStarted = guestType != 1 || connected;
-    socket->peerCredentials = std::move(peerCredentials);
-    if (sharedConnectWait) socket->connectWait = std::move(sharedConnectWait);
+    socket->connectStarted = guestType != 1 || ::getpeername(native, reinterpret_cast<sockaddr*>(&peer), &peerLength) == 0;
     return socket;
 }
 class ReceivedRights {
@@ -3806,10 +3657,10 @@ public:
     ReceivedRights& operator=(const ReceivedRights&) = delete;
     ~ReceivedRights() { Close(); }
     void Hold(int native) { natives.push_back(native); }
-    int Install(bool closeOnExec, Socket& receiver, bool peek) {
+    int Install(bool closeOnExec) {
         while (!natives.empty()) {
+            auto socket = PassedSocket(natives.front());
             const int native = natives.front();
-            auto socket = PassedSocket(native, receiver, peek);
             natives.erase(natives.begin());
             if (!socket) {
                 numbers.push_back(native);
@@ -3945,9 +3796,14 @@ std::int64_t APS5_VABI sendmsg_nid_postfix(int descriptor, const GuestMsghdr* me
 static bool GuestPagesAllow(std::uintptr_t start, std::size_t bytes, DWORD allowed) {
     return GuestPrefix(reinterpret_cast<const void*>(start), bytes, allowed) == bytes;
 }
-static bool GuestRange(const void* pointer, std::size_t bytes) {
-    const auto start = reinterpret_cast<std::uintptr_t>(pointer);
-    return start != 0 && bytes <= UINTPTR_MAX - start;
+#elif defined(__linux__)
+static bool Transferred(ssize_t copied, std::size_t bytes, const char* call, int saved) {
+    if (copied >= 0) return static_cast<std::size_t>(copied) == bytes;
+    if (errno == EFAULT) {
+        errno = saved;
+        return false;
+    }
+    throw std::runtime_error(std::string("recvmsg: ") + call + " failed with errno " + std::to_string(errno));
 }
 #endif
 static bool FirstOutputWritable(const std::vector<KernelIovec>& vectors) {
@@ -3961,31 +3817,54 @@ static bool FirstOutputWritable(const std::vector<KernelIovec>& vectors) {
     }
     return true;
 }
+static bool GuestRange(const void* pointer, std::size_t bytes) {
+    const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+    return start != 0 && bytes <= UINTPTR_MAX - start;
+}
 static bool ReadGuest(void* destination, const void* source, std::size_t bytes) {
-#ifdef _WIN32
     if (bytes == 0) return true;
     if (!GuestRange(source, bytes)) return false;
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+#ifdef _WIN32
     if (!GuestPagesAllow(reinterpret_cast<std::uintptr_t>(source), bytes,
             PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) return false;
     std::memcpy(destination, source, bytes);
     return true;
+#elif defined(__linux__)
+    iovec local{destination, bytes};
+    iovec remote{const_cast<void*>(source), bytes};
+    const int saved = errno;
+    return Transferred(::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0), bytes, "process_vm_readv", saved);
+#elif defined(__APPLE__)
+    mach_vm_size_t copied = 0;
+    return ::mach_vm_read_overwrite(::mach_task_self(), reinterpret_cast<mach_vm_address_t>(source), bytes,
+        reinterpret_cast<mach_vm_address_t>(destination), &copied) == KERN_SUCCESS && copied == bytes;
 #else
-    return GuestCopyIn_nid_no_patch(destination, source, bytes);
+    std::memcpy(destination, source, bytes);
+    return true;
 #endif
 }
 static bool WriteGuest(void* destination, const void* source, std::size_t bytes) {
-#ifdef _WIN32
     if (bytes == 0) return true;
     if (!GuestRange(destination, bytes)) return false;
     const GuestArena::HostWrite guard(destination, bytes);
     if (!guard.Open()) return false;
+#ifdef _WIN32
     if (!GuestPagesAllow(reinterpret_cast<std::uintptr_t>(destination), bytes,
             PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) return false;
     std::memcpy(destination, source, bytes);
     return true;
+#elif defined(__linux__)
+    iovec local{const_cast<void*>(source), bytes};
+    iovec remote{destination, bytes};
+    const int saved = errno;
+    return Transferred(::process_vm_writev(::getpid(), &local, 1, &remote, 1, 0), bytes, "process_vm_writev", saved);
+#elif defined(__APPLE__)
+    return ::mach_vm_write(::mach_task_self(), reinterpret_cast<mach_vm_address_t>(destination),
+        reinterpret_cast<vm_offset_t>(source), static_cast<mach_msg_type_number_t>(bytes)) == KERN_SUCCESS;
 #else
-    return GuestCopyOut_nid_no_patch(destination, source, bytes);
+    std::memcpy(destination, source, bytes);
+    return true;
 #endif
 }
 static std::vector<unsigned char> ArrivalTimestamps(const Socket& socket, int keptFlags) {
@@ -4014,6 +3893,7 @@ static std::vector<unsigned char> ArrivalTimestamps(const Socket& socket, int ke
     return records;
 }
 std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message, int flags) {
+    QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(descriptor));
     GuestMsghdr header{};
     if (!message || !ReadGuest(&header, message, sizeof(header))) return Fail(14);
     if (header.iovLength < 0 || header.iovLength > 1024) return Fail(40);
@@ -4089,7 +3969,7 @@ std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message,
                     rights.Hold(handed);
                 }
             }
-            if (const int error = rights.Install((flags & GuestControlCloseOnExec) != 0, *socket, (flags & GuestPeek) != 0)) return Fail(error);
+            if (const int error = rights.Install((flags & GuestControlCloseOnExec) != 0)) return Fail(error);
         } else
 #endif
 #ifdef _WIN32

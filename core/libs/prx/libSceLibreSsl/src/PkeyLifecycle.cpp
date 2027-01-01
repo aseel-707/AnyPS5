@@ -1,6 +1,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -9,10 +10,10 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
-#include "prx/libSceLibreSsl/include/X509Internal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "PkeyEc.hpp"
 
 namespace {
 struct Pkey {
@@ -47,7 +48,6 @@ constexpr int ReasonExpectingAnRsaKey = 127;
 constexpr int ReasonExpectingAnEcKey = 142;
 
 const int RsaMethod = PkeyRsa;
-const int EcMethod = PkeyEc;
 
 bool IsLocalEcKey(const Pkey& pkey) {
     return pkey.type == PkeyEc && !pkey.ameth;
@@ -84,20 +84,45 @@ Asn1Method ReadAsn1Method(const void* method, const char* function) {
     return copy;
 }
 
-void FreeKey(Pkey& pkey) {
+void FreeKey(Pkey& pkey, Pkey* guestPkey = nullptr) {
     if (pkey.engine) NotImplemented_nid_no_patch("EVP_PKEY_free_it of a key with an ENGINE");
     if (pkey.ameth == &RsaMethod || (pkey.type == PkeyRsa && !pkey.ameth)) {
         auto* rsa = static_cast<LibreSslRsa*>(pkey.key);
         pkey.key = nullptr;
+        if (guestPkey && !GuestCopyOut_nid_no_patch(reinterpret_cast<std::byte*>(guestPkey) + offsetof(Pkey, key), &pkey.key, sizeof(pkey.key)))
+            GuestFault_nid_no_patch("EVP_PKEY_set1_RSA_nid_postfix");
         if (rsa) RSA_free_nid_postfix(rsa);
-    } else if (pkey.ameth == &EcMethod || IsLocalEcKey(pkey)) {
+    } else if (IsLocalEcKey(pkey)) {
         auto* ec = static_cast<EcKey*>(pkey.key);
         pkey.key = nullptr;
+        if (guestPkey && !GuestCopyOut_nid_no_patch(reinterpret_cast<std::byte*>(guestPkey) + offsetof(Pkey, key), &pkey.key, sizeof(pkey.key)))
+            GuestFault_nid_no_patch("EVP_PKEY_set1_RSA_nid_postfix");
         if (ec) EC_KEY_free_nid_postfix(ec);
     } else if (pkey.ameth) {
         NotImplemented_nid_no_patch("EVP_PKEY_free_it of a key with an unknown algorithm method");
     }
 }
+
+}
+
+namespace LibreSsl {
+
+bool PkeyAssignEcKey_nid_no_patch(void* value, EcKey* key) {
+    if (!value) throw std::invalid_argument(std::string(__func__) + ": null key");
+    auto& pkey = *static_cast<Pkey*>(value);
+    if (key && pkey.key == key && std::atomic_ref<std::int32_t>(key->references).load() == 1)
+        throw std::invalid_argument(std::string(__func__) + ": the key holds the only reference to this EC_KEY object");
+    if (pkey.key) FreeKey(pkey);
+    if (pkey.engine) NotImplemented_nid_no_patch("EVP_PKEY_assign_EC_KEY of a key with an ENGINE");
+    if (pkey.ameth && pkey.ameth != &RsaMethod)
+        NotImplemented_nid_no_patch("EVP_PKEY_assign_EC_KEY of a key with an unknown algorithm method");
+    pkey.ameth = nullptr;
+    pkey.type = PkeyEc;
+    pkey.saveType = PkeyEc;
+    pkey.key = key;
+    return key != nullptr;
+}
+
 }
 
 extern "C" {
@@ -123,7 +148,7 @@ void APS5_VABI EVP_PKEY_free_nid_postfix(void* value) {
     auto* pkey = static_cast<Pkey*>(value);
     auto references = std::atomic_ref<int>(pkey->references);
     if (references.fetch_sub(1, std::memory_order_acq_rel) - 1 > 0) return;
-    const bool knownMethod = pkey->ameth == &RsaMethod || pkey->ameth == &EcMethod || IsLocalEcKey(*pkey) ||
+    const bool knownMethod = pkey->ameth == &RsaMethod || IsLocalEcKey(*pkey) ||
         (pkey->ameth == nullptr && ((pkey->type == 0 && !pkey->key) || pkey->type == PkeyRsa));
     if (!knownMethod || pkey->engine || pkey->attributes) {
         references.fetch_add(1, std::memory_order_relaxed);
@@ -135,17 +160,29 @@ void APS5_VABI EVP_PKEY_free_nid_postfix(void* value) {
 
 int APS5_VABI EVP_PKEY_set1_RSA_nid_postfix(void* value, LibreSslRsa* key) {
     if (!value) throw std::invalid_argument(std::string(__func__) + ": null key");
-    auto& pkey = *static_cast<Pkey*>(value);
-    if (key && pkey.key == key && std::atomic_ref<int>(key->references).load() == 1)
-        throw std::invalid_argument(std::string(__func__) + ": the key holds the only reference to this RSA object");
-    if (pkey.key) FreeKey(pkey);
+    Pkey pkey{};
+    if (!GuestCopyIn_nid_no_patch(&pkey, value, sizeof(pkey))) GuestFault_nid_no_patch(__func__);
+    if (key && pkey.key == key) {
+        int keyReferences = 0;
+        if (!GuestCopyIn_nid_no_patch(&keyReferences, reinterpret_cast<const std::byte*>(key) + offsetof(LibreSslRsa, references), sizeof(keyReferences))) GuestFault_nid_no_patch(__func__);
+        if (keyReferences == 1)
+            throw std::invalid_argument(std::string(__func__) + ": the key holds the only reference to this RSA object");
+    }
+    if (!GuestWritable_nid_no_patch(value, sizeof(pkey))) GuestFault_nid_no_patch(__func__);
+    if (pkey.key) FreeKey(pkey, static_cast<Pkey*>(value));
+    auto* const base = static_cast<std::byte*>(value);
     if (pkey.saveType != PkeyRsa || !pkey.ameth) {
         if (pkey.engine) NotImplemented_nid_no_patch("EVP_PKEY_set1_RSA of a key with an ENGINE");
         pkey.ameth = &RsaMethod;
         pkey.type = PkeyRsa;
         pkey.saveType = PkeyRsa;
+        if (!GuestCopyOut_nid_no_patch(base + offsetof(Pkey, ameth), &pkey.ameth, sizeof(pkey.ameth))
+            || !GuestCopyOut_nid_no_patch(base + offsetof(Pkey, type), &pkey.type, sizeof(pkey.type))
+            || !GuestCopyOut_nid_no_patch(base + offsetof(Pkey, saveType), &pkey.saveType, sizeof(pkey.saveType)))
+            GuestFault_nid_no_patch(__func__);
     }
     pkey.key = key;
+    if (!GuestCopyOut_nid_no_patch(base + offsetof(Pkey, key), &pkey.key, sizeof(pkey.key))) GuestFault_nid_no_patch(__func__);
     if (!key) return 0;
     std::atomic_ref<int>(key->references).fetch_add(1);
     return 1;
@@ -153,7 +190,8 @@ int APS5_VABI EVP_PKEY_set1_RSA_nid_postfix(void* value, LibreSslRsa* key) {
 
 LibreSslRsa* APS5_VABI EVP_PKEY_get1_RSA_nid_postfix(void* value) {
     if (!value) throw std::invalid_argument(std::string(__func__) + ": null key");
-    const auto& pkey = *static_cast<const Pkey*>(value);
+    Pkey pkey{};
+    if (!GuestCopyIn_nid_no_patch(&pkey, value, sizeof(pkey))) GuestFault_nid_no_patch(__func__);
     if (pkey.type != PkeyRsa) {
         LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonExpectingAnRsaKey);
         return nullptr;
@@ -166,74 +204,30 @@ LibreSslRsa* APS5_VABI EVP_PKEY_get1_RSA_nid_postfix(void* value) {
 
 EcKey* APS5_VABI EVP_PKEY_get1_EC_KEY_nid_postfix(void* value) {
     if (!value) throw std::invalid_argument(std::string(__func__) + ": null key");
-    int type = 0;
-    const int savedErrno = errno;
-    const bool typeOk = GuestCopyIn_nid_no_patch(&type, value, sizeof(type));
-    errno = savedErrno;
-    if (!typeOk) throw std::invalid_argument(std::string(__func__) + ": unreadable key");
-    if (type != PkeyEc) {
+    Pkey pkey{};
+    if (!GuestCopyIn_nid_no_patch(&pkey, value, sizeof(pkey))) GuestFault_nid_no_patch(__func__);
+    if (pkey.type != PkeyEc) {
         LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonExpectingAnEcKey);
         return nullptr;
     }
-    Pkey pkey{};
-    const int savedErrno2 = errno;
-    const bool pkeyOk = GuestCopyIn_nid_no_patch(&pkey, value, sizeof(pkey));
-    errno = savedErrno2;
-    if (!pkeyOk) throw std::invalid_argument(std::string(__func__) + ": unreadable key");
     auto* ec = static_cast<EcKey*>(pkey.key);
     if (!ec) throw std::invalid_argument(std::string(__func__) + ": EC key without an EC_KEY object");
     std::atomic_ref<std::int32_t>(ec->references).fetch_add(1);
     return ec;
 }
 
-int LibreSslPkeySet1EcKey_nid_no_patch(void* value, EcKey* key) {
-    if (!value) throw std::invalid_argument(std::string(__func__) + ": null key");
-    auto& pkey = *static_cast<Pkey*>(value);
-    if (key && pkey.key == key && std::atomic_ref<std::int32_t>(key->references).load() == 1)
-        throw std::invalid_argument(std::string(__func__) + ": the key holds the only reference to this EC_KEY object");
-    if (pkey.key) FreeKey(pkey);
-    if (pkey.saveType != PkeyEc || !pkey.ameth) {
-        if (pkey.engine) NotImplemented_nid_no_patch("EVP_PKEY_set1_EC_KEY of a key with an ENGINE");
-        pkey.ameth = &EcMethod;
-        pkey.type = PkeyEc;
-        pkey.saveType = PkeyEc;
-    }
-    pkey.key = key;
-    if (!key) return 0;
-    std::atomic_ref<std::int32_t>(key->references).fetch_add(1);
-    return 1;
-}
-
-void LibreSslPkeyUpRef_nid_no_patch(void* value) {
-    if (!value) return;
-    auto* pkey = static_cast<Pkey*>(value);
-    std::atomic_ref<int>(pkey->references).fetch_add(1, std::memory_order_relaxed);
-}
-
 int APS5_VABI EVP_PKEY_copy_parameters_nid_postfix(void* to, const void* from) {
     if (!to || !from) throw std::invalid_argument(std::string(__func__) + ": null key");
-    const auto& target = *static_cast<const Pkey*>(to);
-    const auto& source = *static_cast<const Pkey*>(from);
+    Pkey target{};
+    Pkey source{};
+    if (!GuestCopyIn_nid_no_patch(&target, to, sizeof(target))) GuestFault_nid_no_patch(__func__);
+    if (!GuestCopyIn_nid_no_patch(&source, from, sizeof(source))) GuestFault_nid_no_patch(__func__);
     if (target.type != source.type) {
         LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonDifferentKeyTypes);
         return 0;
     }
+    if (IsLocalEcKey(source)) NotImplemented_nid_no_patch("EVP_PKEY_copy_parameters of an EC key");
     if (!source.ameth || source.ameth == &RsaMethod) return 0;
-    if (source.ameth == &EcMethod) {
-        const auto* srcEc = static_cast<const EcKey*>(source.key);
-        const EcGroup* group = srcEc ? EC_KEY_get0_group_nid_postfix(srcEc) : nullptr;
-        if (!group) {
-            LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonMissingParameters);
-            return 0;
-        }
-        auto& mutableTarget = *static_cast<Pkey*>(to);
-        if (!mutableTarget.key) {
-            EcKey* created = EC_KEY_new_nid_postfix();
-            if (!created) return 0;
-            mutableTarget.key = created;
-        }
-        return EC_KEY_set_group_nid_postfix(static_cast<EcKey*>(mutableTarget.key), group) ? 1 : 0;
-    }
     const Asn1Method method = ReadAsn1Method(source.ameth, __func__);
     if (method.parameterMissing && method.parameterMissing(from)) {
         LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonMissingParameters);

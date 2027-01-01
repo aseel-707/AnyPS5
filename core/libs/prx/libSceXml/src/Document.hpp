@@ -4,7 +4,6 @@
 #include "prx/libSceXml/src/DomParser.hpp"
 #include "prx/libSceXml/src/WritableTree.hpp"
 
-#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -12,7 +11,6 @@
 namespace XmlDom {
 
 struct Generation : std::enable_shared_from_this<Generation> {
-    std::uintptr_t id = 0;
     Buffers buffers;
     std::vector<Buffers> lentBuffers;
     bool lent = false;
@@ -22,17 +20,10 @@ struct Generation : std::enable_shared_from_this<Generation> {
     std::unique_ptr<WritableTree> tree;
     XmlMemAllocator* allocator = nullptr;
     void* userData = nullptr;
-
-    ~Generation();
-
-    void* Token() const noexcept {
-        return reinterpret_cast<void*>(id);
-    }
+    Generation* retiredNext = nullptr;
 };
 
-std::shared_ptr<Generation> CreateGeneration();
-std::shared_ptr<Generation> RequireLiveGeneration(const void* token, const char* message);
-
+std::shared_ptr<Generation> NewGeneration();
 int DocumentInitialize(XmlHandle* document, const XmlHandle* initializer);
 void DocumentCreate(XmlHandle* document, XmlMemAllocator* allocator, void* userData, std::shared_ptr<Generation> generation);
 void DocumentCopy(XmlHandle* document, const XmlHandle* other);
@@ -45,9 +36,6 @@ void DocumentResetStatus(const XmlHandle* document);
 bool DocumentIsReadOnly(const XmlHandle* document);
 
 XmlNodeId* DocumentSetWritable(XmlNodeId* result, XmlHandle* document);
-XmlNodeId* DocumentImportNode(XmlNodeId* result, XmlHandle* document, XmlNodeId parent, XmlNodeId refChild, const XmlHandle* srcDoc, XmlNodeId srcNode);
-XmlNodeId* DocumentImportParent(XmlNodeId* result, XmlHandle* document, const XmlHandle* srcDoc, XmlNodeId srcNode);
-XmlNodeId* DocumentGetXmlMeta(XmlNodeId* result, const XmlHandle* document);
 XmlNodeId* DocumentCreateElement(XmlNodeId* result, XmlHandle* document, const XmlString* name, const XmlHandle* attrs, const XmlString* text);
 XmlNodeId* DocumentCreateTextNode(XmlNodeId* result, XmlHandle* document, const XmlString* text);
 XmlNodeId* DocumentAddElementChild(XmlNodeId* result, XmlHandle* document, XmlNodeId parent, const XmlString* name, const XmlHandle* attrs, const XmlString* text);
@@ -72,8 +60,6 @@ XmlString* GenerationString(XmlString* result, Generation& generation, StringQue
 XmlString* DocumentString(XmlString* result, const XmlHandle* document, StringQuery query, XmlNodeId node, const char* function);
 XmlString* DocumentAttribute(XmlString* result, const XmlHandle* document, XmlNodeId node, const XmlString* name, const char* function);
 std::uint32_t DocumentNumber(const XmlHandle* document, NumberQuery query, XmlNodeId node);
-std::vector<XmlNodeId> CollectGenerationChildren(Generation& generation, XmlNodeId node);
-std::vector<XmlNodeId> CollectGenerationAttributes(Generation& generation, XmlNodeId node);
 int GenerationChildren(Generation& generation, XmlNodeId node, XmlHandle* list);
 int GenerationAttributes(Generation& generation, XmlNodeId node, XmlHandle* list);
 int DocumentChildNodes(const XmlHandle* document, XmlNodeId node, XmlHandle* list);

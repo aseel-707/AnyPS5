@@ -41,9 +41,7 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
-#include "prx/libc/include/General.hpp"
 
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -129,10 +127,6 @@ void APS5_VABI _ZN6webrtc12AudioEncoder28OnReceivedTargetAudioBitrateEi_nid_post
 
 void APS5_VABI _ZN6webrtc12AudioEncoder26OnReceivedUplinkAllocationENS_23BitrateAllocationUpdateE_nid_postfix(WebRtcAudioEncoder* encoder, WebRtcBitrateAllocationUpdate update) {
     CallUplinkBandwidth(encoder, static_cast<int>(update.targetBitrateBps), WebRtcOptionalInt64{DivideRoundToNearest(update.bwePeriodUs, 1000), true}, "OnReceivedUplinkAllocation");
-}
-
-WebRtcAudioEncoderPointerView APS5_VABI _ZN6webrtc12AudioEncoder24ReclaimContainedEncodersB8__sce_v2Ev_nid_postfix(WebRtcAudioEncoder*) {
-    return {nullptr, 0};
 }
 
 }

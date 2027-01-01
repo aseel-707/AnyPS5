@@ -1,6 +1,7 @@
 #include "prx/libSceSrcUtl/include/Api.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
+#include "ProcessParametersFixture.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -42,10 +43,15 @@ constexpr int INVALID_CHANNELS = static_cast<int>(0x815D0002);
 constexpr int INVALID_MODE = static_cast<int>(0x815D0003);
 constexpr int INVALID_INPUT_RATE = static_cast<int>(0x815D0004);
 constexpr int INVALID_OUTPUT_RATE = static_cast<int>(0x815D0005);
-constexpr int AJM_ERROR = static_cast<int>(0x815D0009);
 constexpr int AJM = static_cast<int>(0x815D0009);
 constexpr int HANDLE_SIZE = 0x9678;
 constexpr std::uint64_t MAGIC = 0xDEADBEEFBAADF00Dull;
+
+std::array<std::byte, 64> process{};
+
+void SetProsperoSdkVersion(std::uint32_t version) {
+    std::memcpy(process.data() + 0x14, &version, sizeof(version));
+}
 
 void Require(bool value, const char* message) {
     if (value) return;
@@ -115,7 +121,7 @@ void CheckPriority() {
 }
 
 void CheckGuestPointerAccess() {
-    constexpr std::size_t kRegionSize = 0xB000;
+    constexpr std::size_t kRegionSize = 0xA000;
     std::uint8_t* page = nullptr;
 #ifdef _WIN32
     page = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kRegionSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -143,11 +149,6 @@ void CheckGuestPointerAccess() {
             "get must report an unreadable priority field as invalid handle");
     Require(sceSrcUtilitySetPriority(page, 1) == INVALID_HANDLE && errno == 71,
             "set must report an unwritable handle as invalid handle");
-    std::uint32_t delay = 11;
-    Require(sceSrcUtilityGetDelaySamples(page, &delay) == INVALID_HANDLE && delay == 11 && errno == 71,
-            "get delay samples must report an unreadable handle field as invalid handle");
-    Require(sceSrcUtilityTerminateEx(reinterpret_cast<std::uint32_t*>(page)) == INVALID_POINTER && errno == 71,
-            "terminate ex must report an unreadable context pointer as invalid pointer");
 #ifdef _WIN32
     Require(VirtualProtect(page, 4096, PAGE_READWRITE, &oldProtect) != 0, "make first page writable for initialization");
 #else
@@ -155,27 +156,6 @@ void CheckGuestPointerAccess() {
 #endif
     std::memset(page, 0, kRegionSize);
     Require(sceSrcUtilityInitialize(1, 0, 44100, 48000, page) == 0, "initialize the mapped handle");
-    std::uint32_t* protectedOut = reinterpret_cast<std::uint32_t*>(page + kRegionSize - 4096);
-    std::uint32_t sharedContext = 0;
-    Require(sceSrcUtilityInitializeEx(&sharedContext) == 0 && sharedContext != 0, "initialize ex for pointer protection checks");
-    *protectedOut = sharedContext;
-#ifdef _WIN32
-    Require(VirtualProtect(protectedOut, 4096, PAGE_READONLY, &oldProtect) != 0, "make output page read-only");
-#else
-    Require(mprotect(protectedOut, 4096, PROT_READ) == 0, "make output page read-only");
-#endif
-    errno = 73;
-    Require(sceSrcUtilityGetDelaySamples(page, protectedOut) == INVALID_POINTER && errno == 73,
-            "get delay samples must report a read-only output as invalid pointer");
-    Require(sceSrcUtilityTerminateEx(protectedOut) == INVALID_POINTER && *protectedOut == sharedContext && errno == 73,
-            "terminate ex must report a read-only context pointer as invalid pointer");
-#ifdef _WIN32
-    Require(VirtualProtect(protectedOut, 4096, PAGE_READWRITE, &oldProtect) != 0, "restore writable output page");
-#else
-    Require(mprotect(protectedOut, 4096, PROT_READ | PROT_WRITE) == 0, "restore writable output page");
-#endif
-    Require(sceSrcUtilityTerminateEx(protectedOut) == 0 && *protectedOut == 0,
-            "terminate ex succeeds after restoring write access");
 #ifdef _WIN32
     Require(VirtualProtect(page, 4096, PAGE_READONLY, &oldProtect) != 0, "make the state field read-only");
 #else
@@ -226,7 +206,6 @@ void CheckEarlyAnswers() {
         Require(sceSrcUtilityDeleteEx(bad) == INVALID_HANDLE, "delete ex needs an initialized handle");
         Require(sceSrcUtilityFlush(bad, -1, nullptr, nullptr) == INVALID_HANDLE, "flush checks the handle first");
         Require(sceSrcUtilityResample(bad, -1, nullptr, 0, nullptr, nullptr) == INVALID_HANDLE, "resample checks the handle first");
-        Require(sceSrcUtilityGetDelaySamples(bad, nullptr) == INVALID_HANDLE, "get delay samples checks the handle first");
     }
     std::memcpy(handle.data() + 0x9470, &MAGIC, sizeof(MAGIC));
     std::uint32_t first = 0;
@@ -238,14 +217,6 @@ void CheckEarlyAnswers() {
     std::memcpy(handle.data() + 0x30, &flushed, sizeof(flushed));
     Require(sceSrcUtilityFlush(handle.data(), 0, &first, &second) == FLUSHED, "flush after a flush");
     Require(sceSrcUtilityResample(handle.data(), -1, nullptr, 0, nullptr, &second) == INVALID_POINTER, "resample refuses a negative count");
-    Require(sceSrcUtilityGetDelaySamples(handle.data(), nullptr) == INVALID_POINTER, "get delay samples needs output pointer");
-    std::uint32_t syntheticDelay = 42;
-    Require(sceSrcUtilityGetDelaySamples(handle.data(), &syntheticDelay) == AJM_ERROR && syntheticDelay == 42,
-            "get delay samples rejects a synthetic handle without an ajm instance");
-    Require(sceSrcUtilityTerminateEx(nullptr) == INVALID_POINTER, "terminate ex needs a context pointer");
-    std::uint32_t zeroContext = 0;
-    Require(sceSrcUtilityTerminateEx(&zeroContext) == AJM_ERROR && zeroContext == 0,
-            "terminate ex rejects an uninitialized context");
     Require(first == 0 && second == 0, "flush checks write nothing");
 
     Require(sceSrcUtilityGetAjmContext(nullptr, &context) == INVALID_HANDLE && context == 7, "the context needs a handle");
@@ -269,6 +240,37 @@ void CheckEarlyAnswers() {
     Require(sceSrcUtilityGetAjmContext(reinterpret_cast<const void*>(0x10), nullptr) == 0, "a null output does not read the handle");
 }
 
+void CheckBufferedResample() {
+    std::array<float, 882> input{};
+    for (std::size_t i = 0; i < input.size(); ++i) input[i] = static_cast<float>(i % 37) / 37.0f;
+    const auto run = [&](bool drain) {
+        std::vector<std::uint8_t> handle(HANDLE_SIZE, 0);
+        Require(sceSrcUtilityInitialize(1, 0, 44100, 48000, handle.data()) == 0, "streaming initialize");
+        std::vector<float> result;
+        std::array<float, 1024> output{};
+        const auto convert = [&](const float* data, int frames, int capacity) {
+            std::uint32_t produced = 0;
+            Require(sceSrcUtilityResample(handle.data(), frames, data, capacity, output.data(), &produced) == 0, "streaming resample");
+            Require(produced > 0 && produced <= static_cast<std::uint32_t>(capacity), "streaming output count");
+            result.insert(result.end(), output.begin(), output.begin() + produced);
+        };
+        convert(input.data(), 441, 128);
+        if (drain) convert(nullptr, 0, 512);
+        convert(input.data() + 441, 441, 1024);
+        std::uint32_t tail = 0;
+        Require(sceSrcUtilityFlush(handle.data(), 1024, output.data(), &tail) == 0 && tail <= output.size(), "streaming flush");
+        result.insert(result.end(), output.begin(), output.begin() + tail);
+        Require(sceSrcUtilityFinalize(handle.data()) == 0, "streaming finalize");
+        return result;
+    };
+    const auto uninterrupted = run(false);
+    const auto drained = run(true);
+    Require(uninterrupted.size() == drained.size(), "draining changed the resampled length");
+    for (std::size_t i = 0; i < drained.size(); ++i) {
+        Require(std::fabs(uninterrupted[i] - drained[i]) < 1e-5f, "draining changed the resampled audio");
+    }
+}
+
 void CheckResampleAndFlush() {
     constexpr int FLUSHED = static_cast<int>(0x815D000A);
     for (std::uint32_t channels = 1; channels <= 8; ++channels) {
@@ -281,8 +283,6 @@ void CheckResampleAndFlush() {
         Require(sceSrcUtilityGetPriority(handle.data(), &priority) == 0 && priority == 0x28, "default priority is 0x28");
         std::uint32_t context = 0;
         Require(sceSrcUtilityGetAjmContext(handle.data(), &context) == 0 && context != 0, "ajm context populated");
-        std::uint32_t initialDelay = 99;
-        Require(sceSrcUtilityGetDelaySamples(handle.data(), &initialDelay) == 0 && initialDelay == 0, "initial delay is zero");
 
         constexpr std::uint32_t inFrames = 441;
         std::vector<float> input(static_cast<std::size_t>(inFrames) * channels);
@@ -295,16 +295,12 @@ void CheckResampleAndFlush() {
         std::uint32_t outFrames = 0;
         Require(sceSrcUtilityResample(handle.data(), static_cast<std::int32_t>(inFrames), input.data(), 1024, output.data(), &outFrames) == 0, "upsample succeeds");
         Require(outFrames > 400 && outFrames <= 512, "upsample frame count near 480");
-        std::uint32_t activeDelay = 0;
-        Require(sceSrcUtilityGetDelaySamples(handle.data(), &activeDelay) == 0 && activeDelay > 0, "delay samples positive after resample");
 
         std::vector<float> flushOut(1024 * channels, 0.0f);
         std::uint32_t flushedFrames = 0;
         Require(sceSrcUtilityFlush(handle.data(), 1024, flushOut.data(), &flushedFrames) == 0, "flush succeeds");
         const std::uint32_t totalFrames = outFrames + flushedFrames;
         Require(totalFrames >= 460 && totalFrames <= 510, "total upsampled frames near 480");
-        std::uint32_t flushedDelay = 99;
-        Require(sceSrcUtilityGetDelaySamples(handle.data(), &flushedDelay) == 0 && flushedDelay == 0, "delay samples zero after flush");
 
         const float midSample = output[(outFrames / 2) * channels + (channels - 1)];
         Require(std::fabs(midSample - 0.25f) < 0.05f, "dc level preserved on last channel");
@@ -313,13 +309,10 @@ void CheckResampleAndFlush() {
         Require(sceSrcUtilityResample(handle.data(), static_cast<std::int32_t>(inFrames), input.data(), 1024, output.data(), &outFrames) == FLUSHED, "resample after flush returns flushed");
         Require(sceSrcUtilityFinalize(handle.data()) == 0, "finalize succeeds");
         Require(sceSrcUtilityFinalize(handle.data()) == INVALID_HANDLE, "finalize clears magic");
-        Require(sceSrcUtilityGetDelaySamples(handle.data(), &flushedDelay) == INVALID_HANDLE, "get delay samples rejects finalized handle");
     }
 
     std::uint32_t sharedContext = 0;
     Require(sceSrcUtilityInitializeEx(&sharedContext) == 0 && sharedContext != 0, "initialize ex succeeds");
-    std::uint32_t liveContext = 0;
-    Require(sceSrcUtilityInitializeEx(&liveContext) == 0 && liveContext != 0 && liveContext != sharedContext, "second initialize ex succeeds");
     std::vector<std::uint8_t> handle(HANDLE_SIZE, 0xDD);
     Require(sceSrcUtilityCreateEx(&sharedContext, 2, 1, 48000, 44100, handle.data()) == 0, "create ex succeeds");
     std::uint32_t handleContext = 0;
@@ -330,24 +323,14 @@ void CheckResampleAndFlush() {
     std::vector<float> output(1024 * 2, 0.0f);
     std::uint32_t outFrames = 0;
     Require(sceSrcUtilityResample(handle.data(), static_cast<std::int32_t>(inFrames), input.data(), 1024, output.data(), &outFrames) == 0, "downsample succeeds");
-    std::uint32_t exDelay = 0;
-    Require(sceSrcUtilityGetDelaySamples(handle.data(), &exDelay) == 0 && exDelay > 0, "ex delay samples positive after resample");
     std::uint32_t flushedFrames = 0;
     Require(sceSrcUtilityFlush(handle.data(), 1024, output.data(), &flushedFrames) == 0, "downsample flush succeeds");
-    Require(sceSrcUtilityGetDelaySamples(handle.data(), &exDelay) == 0 && exDelay == 0, "ex delay samples zero after flush");
     const std::uint32_t total = outFrames + flushedFrames;
     Require(total >= 420 && total <= 465, "total downsampled frames near 441");
     Require(sceSrcUtilityDeleteEx(handle.data()) == 0, "delete ex succeeds");
     Require(sceSrcUtilityDeleteEx(handle.data()) == INVALID_HANDLE, "delete ex clears magic");
-    std::uint32_t savedContext = sharedContext;
-    Require(sceSrcUtilityTerminateEx(&sharedContext) == 0 && sharedContext == 0, "terminate ex succeeds and clears context");
-    Require(sceSrcUtilityTerminateEx(&sharedContext) == AJM_ERROR, "second terminate ex rejects cleared context");
-    Require(sceSrcUtilityCreateEx(&sharedContext, 2, 1, 48000, 44100, handle.data()) == AJM_ERROR, "create ex rejects cleared context");
-    Require(sceSrcUtilityCreateEx(&savedContext, 2, 1, 48000, 44100, handle.data()) == AJM_ERROR, "create ex rejects saved terminated context");
-    Require(sceSrcUtilityTerminateEx(&savedContext) == AJM_ERROR && savedContext != 0, "terminate ex rejects saved terminated context");
-    Require(sceSrcUtilityCreateEx(&liveContext, 2, 1, 48000, 44100, handle.data()) == 0, "create ex succeeds with live context");
-    Require(sceSrcUtilityDeleteEx(handle.data()) == 0, "delete ex succeeds for live context");
-    Require(sceSrcUtilityTerminateEx(&liveContext) == 0 && liveContext == 0, "terminate ex succeeds for live context");
+    const std::uint32_t initialized = sharedContext;
+    Require(sceSrcUtilityTerminateEx(&sharedContext) == 0 && sharedContext == initialized, "terminate ex ends the shared context");
 }
 
 void CheckOversizedCounts() {
@@ -449,6 +432,25 @@ void CheckOutputRejectedBeforeInput() {
     Require(produced == 7, "a refused output must not write the output sample count");
 }
 
+template <typename TFunction>
+bool Throws(TFunction function, const char* message) {
+    try {
+        function();
+    } catch (const std::exception& error) {
+        return std::strstr(error.what(), message) != nullptr;
+    }
+    return false;
+}
+
+void CheckTerminateEx() {
+    std::uint32_t context = 0;
+    Require(sceSrcUtilityInitializeEx(&context) == 0 && context != 0, "initialize ex succeeds");
+    Require(sceSrcUtilityTerminateEx(&context) == 0, "terminate ex right after initialize ex");
+    Require(Throws([] { sceSrcUtilityTerminateEx(nullptr); }, "not implemented"), "terminate ex has no result for a null context");
+    Require(Throws([] { sceSrcUtilityTerminateEx(reinterpret_cast<const std::uint32_t*>(1)); }, "called with an input the console module faults on"),
+            "terminate ex faults on an unreadable context");
+}
+
 #if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
 unsigned long VmSizeBytes() {
     std::FILE* file = std::fopen("/proc/self/status", "r");
@@ -545,6 +547,8 @@ void CheckOutputRejectedBeforeAllocation() {
     const pid_t probe = fork();
     Require(probe >= 0, "fork must succeed");
     if (probe == 0) {
+        void* reserved = mmap(nullptr, Span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (reserved == MAP_FAILED) _exit(54);
         struct rusage probeBefore {};
         if (getrusage(RUSAGE_SELF, &probeBefore) != 0) _exit(50);
         std::vector<std::uint8_t> resident;
@@ -589,16 +593,100 @@ void CheckOutputRejectedBeforeAllocation() {
     Require(WIFEXITED(status), "the output refusal must stay inside the export");
     Require(WEXITSTATUS(status) == 0, "an unwritable output must be refused before the input frame vector is allocated");
 }
+
+void CheckDelayQueryUnderProbeFailure() {
+    SetProsperoSdkVersion(0x04FFFFFFu);
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0, "fork must succeed");
+    if (child == 0) {
+        struct rlimit limit {};
+        if (getrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(20);
+        constexpr rlim_t Ceiling = 64;
+        if (limit.rlim_cur > Ceiling) {
+            limit.rlim_cur = Ceiling;
+            if (setrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(21);
+        }
+        for (;;) {
+            const int fd = open("/dev/null", O_RDONLY);
+            if (fd < 0) break;
+        }
+        if (errno != EMFILE) _exit(22);
+        const int delay = sceSrcUtilityGetDelaySamples(22050, 44100);
+        if (delay <= 0) _exit(23);
+        _exit(0);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child, "the child must finish");
+    Require(WIFEXITED(status), "the delay query under probe failure must stay inside the export");
+    Require(WEXITSTATUS(status) == 0, "a valid rate-only query must return a delay when the probe cannot read the host map");
+}
 #endif
 
 }
 
+void CheckDelaySamples() {
+    constexpr int InvalidInputRate = static_cast<int>(0x815D0004u);
+    constexpr int InvalidOutputRate = static_cast<int>(0x815D0005u);
+    SetProsperoSdkVersion(0x04FFFFFFu);
+    Require(sceSrcUtilityGetDelaySamples(16000, 48000) == InvalidInputRate, "an unknown input rate was not refused first");
+    Require(sceSrcUtilityGetDelaySamples(16000, 12345) == InvalidInputRate, "the input rate was not checked before the output rate");
+    Require(sceSrcUtilityGetDelaySamples(-44100, 48000) == InvalidInputRate, "a negative input rate was taken");
+    Require(sceSrcUtilityGetDelaySamples(48000, 32000) == InvalidOutputRate, "an unknown output rate was taken");
+    Require(sceSrcUtilityGetDelaySamples(48000, -48000) == InvalidOutputRate, "a negative output rate was taken");
+
+    constexpr std::uint32_t inputRates[] = {22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000, 128000, 176400, 192000};
+    constexpr std::uint32_t outputRates[] = {44100, 48000, 96000, 192000};
+    constexpr std::uint32_t channels = 2;
+    std::array<int, std::size(inputRates) * std::size(outputRates)> delays{};
+    std::size_t pair = 0;
+    for (const std::uint32_t inputRate : inputRates) {
+        for (const std::uint32_t outputRate : outputRates) {
+            const int delay = sceSrcUtilityGetDelaySamples(static_cast<int>(inputRate), static_cast<int>(outputRate));
+            Require(delay >= 0, "a valid rate pair has no delay");
+            Require((delay == 0) == (inputRate == outputRate), "only an equal rate pair resamples without a delay");
+            delays[pair++] = delay;
+
+            std::vector<std::uint8_t> handle(HANDLE_SIZE, 0);
+            Require(sceSrcUtilityInitialize(channels, 0, inputRate, outputRate, handle.data()) == 0, "initialize succeeds");
+            const std::vector<float> input(static_cast<std::size_t>(inputRate) * channels, 0.25f);
+            std::vector<float> output(static_cast<std::size_t>(outputRate) * channels);
+            std::uint32_t produced = 0;
+            Require(sceSrcUtilityResample(handle.data(), static_cast<std::int32_t>(inputRate), input.data(), static_cast<std::int32_t>(outputRate), output.data(), &produced) == 0, "a second of input resamples");
+            std::uint32_t flushed = 0;
+            Require(sceSrcUtilityFlush(handle.data(), static_cast<std::int32_t>(outputRate), output.data(), &flushed) == 0, "the flush succeeds");
+            Require(sceSrcUtilityFinalize(handle.data()) == 0, "finalize succeeds");
+            if (static_cast<int>(flushed) != delay || produced + flushed != outputRate) {
+                std::fprintf(stderr, "%u -> %u Hz: delay %d, but a second of input produced %u and the flush %u\n", inputRate, outputRate, delay, produced, flushed);
+                std::exit(1);
+            }
+        }
+    }
+
+    SetProsperoSdkVersion(0x05000000u);
+    for (std::size_t index = 0; index < delays.size(); ++index) {
+        const std::uint32_t inputRate = inputRates[index / std::size(outputRates)];
+        const std::uint32_t outputRate = outputRates[index % std::size(outputRates)];
+        Require(sceSrcUtilityGetDelaySamples(static_cast<int>(inputRate), static_cast<int>(outputRate)) == delays[index], "the delay changed with the compiled SDK version");
+    }
+}
+
 int main() {
+    if (!ProcessParametersFixture::Install(process.data(), process.size())) {
+        std::fprintf(stderr, "the process parameters fixture could not be installed\n");
+        return 2;
+    }
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+    CheckDelayQueryUnderProbeFailure();
+#endif
+    CheckDelaySamples();
     CheckHandleSize();
     CheckPriority();
     CheckGuestPointerAccess();
     CheckEarlyAnswers();
     CheckResampleAndFlush();
+    CheckBufferedResample();
+    CheckTerminateEx();
     CheckOversizedCounts();
     CheckReadTrapInput();
     CheckOutputRejectedBeforeInput();

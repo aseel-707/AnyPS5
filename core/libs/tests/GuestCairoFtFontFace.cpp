@@ -4,7 +4,6 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -20,16 +19,6 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "cairo ft font face: %s\n", message);
     std::abort();
-}
-
-template <class Callback>
-bool Faults(Callback&& callback) {
-    try {
-        callback();
-    } catch (const std::runtime_error& error) {
-        return std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
-    }
-    return false;
 }
 
 bool IsNil(CairoFontFace* face, int status) {
@@ -184,7 +173,10 @@ int main() {
     const auto name = "anyps5-cairo-ft-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const std::string file = name + ".ttf";
     { std::ofstream output(std::filesystem::current_path() / file, std::ios::binary); output << "font"; }
-    Require(Faults([] { cairo_ft_font_face_create_for_pattern(nullptr); }), "null pattern faults");
+    CairoFontFace* nullPattern = cairo_ft_font_face_create_for_pattern(nullptr);
+    Require(IsNil(nullPattern, 1), "null pattern gives the no-memory nil face");
+    cairo_font_face_destroy(nullPattern);
+    Require(cairo_ft_font_face_create_for_pattern(nullptr) == nullPattern && IsNil(nullPattern, 1), "null pattern keeps the shared nil face");
     CheckUnresolvedPattern();
     CheckMissingFile(name + "-missing.ttf");
     CheckReadableFile(file);

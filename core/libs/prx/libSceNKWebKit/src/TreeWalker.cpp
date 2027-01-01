@@ -52,20 +52,20 @@
  *
  */
 
-#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/NodeTraversalExports.hpp"
 #include "prx/libSceNKWebKit/include/TreeWalkerExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
-#include "prx/libSceNKWebKit/src/NodeRefCount.hpp"
+#include "prx/libSceNKWebKit/src/DomTree.hpp"
 
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace {
+
+namespace Dom = NKWebKit::Dom;
 
 using NKWebKit::WebCoreAbi::ContainerNode;
 using NKWebKit::WebCoreAbi::ExceptionOrNode;
@@ -73,6 +73,7 @@ using NKWebKit::WebCoreAbi::LastChild;
 using NKWebKit::WebCoreAbi::Node;
 using NKWebKit::WebCoreAbi::NodeFilterAcceptResult;
 using NKWebKit::WebCoreAbi::NodeFlagIsContainerNode;
+using NKWebKit::WebCoreAbi::NodeRefCountIncrement;
 using NKWebKit::WebCoreAbi::NodeVtable;
 using NKWebKit::WebCoreAbi::TreeWalker;
 using NKWebKit::WtfAbi::StringImpl;
@@ -84,45 +85,25 @@ constexpr std::int32_t InvalidStateError = 8;
 constexpr std::int32_t ExistingExceptionError = 36;
 constexpr std::int32_t CallbackExceptionThrown = 1;
 
-void RefNode(Node* node) {
-    NKWebKit::WebCoreAbi::AddNodeRefCount(node, 1, __func__);
-}
-
-void DerefNode(Node* node) {
-    NKWebKit::WebCoreAbi::SubNodeRefCount(node, 1, false, __func__);
-}
-
 class NodePtr {
     Node* node;
-    int uncaughtOnEntry{std::uncaught_exceptions()};
 
 public:
     explicit NodePtr(Node* value) : node(value) {
-        if (node) {
-            NKWebKit::WebCoreAbi::EnsurePendingNodeReleaseCapacity(1);
-            RefNode(node);
-        }
+        if (node) Dom::Retain(*node);
     }
 
     NodePtr(const NodePtr&) = delete;
     NodePtr& operator=(const NodePtr&) = delete;
 
     ~NodePtr() noexcept(false) {
-        if (!node) return;
-        if (std::uncaught_exceptions() > uncaughtOnEntry) {
-            NKWebKit::WebCoreAbi::ReleaseNodeRefDuringUnwind(node, __func__);
-            return;
-        }
-        DerefNode(node);
+        if (node) Dom::Release(*node);
     }
 
     void Assign(Node* value) {
-        if (value) {
-            NKWebKit::WebCoreAbi::EnsurePendingNodeReleaseCapacity(1);
-            RefNode(value);
-        }
+        if (value) Dom::Retain(*value);
         Node* old = std::exchange(node, value);
-        if (old) DerefNode(old);
+        if (old) Dom::Release(*old);
     }
 
     Node* Get() const { return node; }
@@ -212,21 +193,20 @@ void SetException(ExceptionOrNode& result, const FilterResult& filterResult) {
     result.hasValue = false;
 }
 
+void RequireReleasable(const Node* old, const Node* replacement) {
+    if (old != replacement && old->refCountAndParentBit == NodeRefCountIncrement) Dom::RequireDestructible(*old);
+}
+
 void ReplaceCurrent(TreeWalker& walker, NodePtr& node) {
     Node* old = walker.current;
-    if (old == node.Get()) {
-        DerefNode(node.Get());
-        node.Release();
-        return;
-    }
-    DerefNode(old);
+    RequireReleasable(old, node.Get());
     walker.current = node.Release();
+    Dom::Release(*old);
 }
 
 TreeWalker& Walker(TreeWalker* self, ExceptionOrNode* result, const char* function) {
     if (!self) throw std::invalid_argument(std::string(function) + ": null TreeWalker");
     if (!result) throw std::invalid_argument(std::string(function) + ": null result");
-    NKWebKit::WebCoreAbi::FlushPendingNodeReleases(function);
     return *self;
 }
 
@@ -396,10 +376,11 @@ extern "C" {
 void APS5_VABI _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(TreeWalker* self, Node* node) {
     if (!self) throw std::invalid_argument("TreeWalker::setCurrentNode: null TreeWalker");
     if (!node) throw std::invalid_argument("TreeWalker::setCurrentNode: null node");
-    NKWebKit::WebCoreAbi::FlushPendingNodeReleases(__func__);
     Node* old = self->current;
-    if (old == node) return;
-    NKWebKit::WebCoreAbi::SwapNodeRefCount(node, old, [&] { self->current = node; }, __func__);
+    RequireReleasable(old, node);
+    Dom::Retain(*node);
+    self->current = node;
+    Dom::Release(*old);
 }
 
 ExceptionOrNode* APS5_VABI _ZN7WebCore10TreeWalker10parentNodeEv(ExceptionOrNode* result, TreeWalker* self) {

@@ -685,6 +685,15 @@ void Dictionary() {
     const StringMemory dictionary(u"axb");
     Expect(Missing([object, &dictionary] { Text(object, dictionary); }), "dictionary characters need the console dictionaries");
     _ZN6icu_6822RuleBasedBreakIteratorD1Ev_nid_postfix(object);
+
+    Memory named;
+    error = Success;
+    Build(named.get(), u"[\\N{LATIN SMALL LETTER A}]+ {200};\n", error, parseError);
+    ExpectInt(error, Success, "rules with a character name");
+    const StringMemory letters(u"aab");
+    Text(named.get(), letters);
+    ExpectInt(SlotAt<Move>(named.get(), 13)(named.get()), 2, "rules with a character name match that character");
+    _ZN6icu_6822RuleBasedBreakIteratorD1Ev_nid_postfix(named.get());
 }
 
 void Base() {

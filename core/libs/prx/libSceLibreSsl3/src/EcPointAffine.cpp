@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <cstring>
 #include <new>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -44,20 +43,6 @@ void PutError(int reason) {
     LibreSslPutError_nid_no_patch(EcLibrary, AnyFunction, reason);
 }
 
-void RequireReadable(const void* address, std::size_t size, const char* caller) {
-    const int savedErrno = errno;
-    const bool readable = GuestReadable_nid_no_patch(address, size);
-    errno = savedErrno;
-    if (!readable) GuestFault_nid_no_patch(caller);
-}
-
-void RequireWritable(void* address, std::size_t size, const char* caller) {
-    const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(address, size);
-    errno = savedErrno;
-    if (!writable) GuestFault_nid_no_patch(caller);
-}
-
 std::size_t FieldSize(const EcGroup& group) {
     return mbedtls_mpi_size(&group.group.P);
 }
@@ -66,13 +51,12 @@ bool SameCurve(const EcGroup& group, const EcPoint& point) {
     return group.curve == point.curve;
 }
 
-bool MpiOk(int status) {
+void Check(int status) {
     if (status == MBEDTLS_ERR_MPI_ALLOC_FAILED) throw std::bad_alloc();
-    return status == 0;
+    if (status != 0) throw std::runtime_error("EC_POINT_set_affine_coordinates_GFp: mbedtls status " + std::to_string(status));
 }
 
-std::optional<std::vector<unsigned char>> Coordinate(const LibreSsl3Bignum* number, const EcGroup& group,
-    const char* caller) {
+std::vector<unsigned char> Coordinate(const LibreSsl3Bignum* number, const EcGroup& group, const char* caller) {
     constexpr std::size_t ChunkLimbs = 512;
     LibreSsl3Bignum record{};
     const int savedErrno = errno;
@@ -99,17 +83,16 @@ std::optional<std::vector<unsigned char>> Coordinate(const LibreSsl3Bignum* numb
                 bytes[i * sizeof(std::uint64_t) + b] = static_cast<unsigned char>(limb >> (56 - 8 * b));
         }
         Mpi part;
-        if (!MpiOk(mbedtls_mpi_read_binary(&part.value, bytes.data(), count * sizeof(std::uint64_t)))) return std::nullopt;
-        if (!MpiOk(mbedtls_mpi_shift_l(&value.value, count * 64))) return std::nullopt;
-        if (!MpiOk(mbedtls_mpi_add_mpi(&value.value, &value.value, &part.value))) return std::nullopt;
-        if (!MpiOk(mbedtls_mpi_mod_mpi(&value.value, &value.value, &group.group.P))) return std::nullopt;
+        Check(mbedtls_mpi_read_binary(&part.value, bytes.data(), count * sizeof(std::uint64_t)));
+        Check(mbedtls_mpi_shift_l(&value.value, count * 64));
+        Check(mbedtls_mpi_add_mpi(&value.value, &value.value, &part.value));
+        Check(mbedtls_mpi_mod_mpi(&value.value, &value.value, &group.group.P));
     }
-    if (record.negative && mbedtls_mpi_cmp_int(&value.value, 0) != 0 &&
-        !MpiOk(mbedtls_mpi_sub_mpi(&value.value, &group.group.P, &value.value)))
-        return std::nullopt;
+    if (record.negative && mbedtls_mpi_cmp_int(&value.value, 0) != 0)
+        Check(mbedtls_mpi_sub_mpi(&value.value, &group.group.P, &value.value));
     const std::size_t size = FieldSize(group);
     std::vector<unsigned char> encoded(size);
-    if (size != 0 && !MpiOk(mbedtls_mpi_write_binary(&value.value, encoded.data(), size))) return std::nullopt;
+    if (size != 0) Check(mbedtls_mpi_write_binary(&value.value, encoded.data(), size));
     return encoded;
 }
 
@@ -122,10 +105,7 @@ bool WritableBignum(const LibreSsl3Bignum* record) {
     if (!readable) return false;
     if (!local.data) return true;
     const std::size_t limbs = local.capacity > 0 ? static_cast<std::size_t>(local.capacity) : 0u;
-    const int savedErrnoLimbs = errno;
-    const bool limbsWritable = limbs == 0u || GuestWritable_nid_no_patch(local.data, limbs * sizeof(std::uint64_t));
-    errno = savedErrnoLimbs;
-    return limbsWritable;
+    return limbs == 0u || GuestWritable_nid_no_patch(local.data, limbs * sizeof(std::uint64_t));
 }
 
 }
@@ -135,8 +115,6 @@ extern "C" {
 int APS5_VABI EC_POINT_get_affine_coordinates_GFp_nid_postfix(const EcGroup* group, const EcPoint* point,
     LibreSsl3Bignum* x, LibreSsl3Bignum* y, void*) {
     if (!group || !point) throw std::invalid_argument("EC_POINT_get_affine_coordinates_GFp requires a group and a point");
-    RequireReadable(group, sizeof(*group), __func__);
-    RequireReadable(point, sizeof(*point), __func__);
     if (!SameCurve(*group, *point)) {
         PutError(EcRIncompatibleObjects);
         return 0;
@@ -154,10 +132,10 @@ int APS5_VABI EC_POINT_get_affine_coordinates_GFp_nid_postfix(const EcGroup* gro
         return 0;
     if (x && !WritableBignum(x)) GuestFault_nid_no_patch(__func__);
     if (y && !WritableBignum(y)) GuestFault_nid_no_patch(__func__);
-    if (x && !BN_bin2bn_nid_postfix(encoded.data() + 1, static_cast<int>(size),
+    if (x && !LibreSslBinToBignum_nid_no_patch(encoded.data() + 1, static_cast<int>(size),
                  reinterpret_cast<Bignum*>(x)))
         return 0;
-    if (y && !BN_bin2bn_nid_postfix(encoded.data() + 1 + size, static_cast<int>(size),
+    if (y && !LibreSslBinToBignum_nid_no_patch(encoded.data() + 1 + size, static_cast<int>(size),
                  reinterpret_cast<Bignum*>(y)))
         return 0;
     return 1;
@@ -166,9 +144,6 @@ int APS5_VABI EC_POINT_get_affine_coordinates_GFp_nid_postfix(const EcGroup* gro
 int APS5_VABI EC_POINT_set_affine_coordinates_GFp_nid_postfix(const EcGroup* group, EcPoint* point,
     const LibreSsl3Bignum* x, const LibreSsl3Bignum* y, void*) {
     if (!group || !point) throw std::invalid_argument("EC_POINT_set_affine_coordinates_GFp requires a group and a point");
-    RequireReadable(group, sizeof(*group), __func__);
-    RequireReadable(point, sizeof(*point), __func__);
-    RequireWritable(point, sizeof(*point), __func__);
     if (!SameCurve(*group, *point)) {
         PutError(EcRIncompatibleObjects);
         return 0;
@@ -178,14 +153,12 @@ int APS5_VABI EC_POINT_set_affine_coordinates_GFp_nid_postfix(const EcGroup* gro
         return 0;
     }
     const std::size_t size = FieldSize(*group);
-    const auto xb = Coordinate(x, *group, __func__);
-    if (!xb) return 0;
-    const auto yb = Coordinate(y, *group, __func__);
-    if (!yb) return 0;
+    const std::vector<unsigned char> xb = Coordinate(x, *group, __func__);
+    const std::vector<unsigned char> yb = Coordinate(y, *group, __func__);
     std::vector<unsigned char> encoded(1 + 2 * size, 0);
     encoded[0] = UncompressedPoint;
-    std::memcpy(encoded.data() + 1, xb->data(), size);
-    std::memcpy(encoded.data() + 1 + size, yb->data(), size);
+    std::memcpy(encoded.data() + 1, xb.data(), size);
+    std::memcpy(encoded.data() + 1 + size, yb.data(), size);
     if (mbedtls_ecp_point_read_binary(&group->group, &point->point, encoded.data(), encoded.size()) != 0) {
         PutError(EcRPointIsNotOnCurve);
         return 0;

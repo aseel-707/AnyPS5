@@ -15,7 +15,8 @@ import zlib
 from io import BufferedReader, StringIO, TextIOWrapper
 from pathlib import Path
 
-from performance_compare import CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unique_json_object
+from performance_compare import (CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unbound_counts,
+                                 unique_json_object, validate_trace_drops)
 
 DESCRIPTION = """Digest of an APS5_TRACE_FRAMES / APS5_TRACE_SECONDS capture (aps5-trace-*.json.gz) for an issue or a
 pull request: the summary line, the slowest frames with their largest slices, the busy and wait time of each
@@ -88,7 +89,7 @@ def allocation_text(record):
     return "Allocations / frees: " + ", ".join(f"{markdown_text(name)} {allocation_cell(pools[name])}" for name in allocation_pools([pools]))
 
 
-SUBMIT_CAUSES = ("label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "label_read", "other")
+SUBMIT_CAUSES = ("label_deadline", "batch_cap", "gpu_idle", "guest_wait", "end_of_submission", "open_work", "label_read", "other")
 
 
 def per_present_counts(record, field, required):
@@ -236,7 +237,7 @@ class Trace:
         self.window_end = None
         self.folded = collections.defaultdict(list)
         self.batched = []
-        self.first_batches = []
+        self.batch_marks = []
         self.losses = []
         if not isinstance(document, (list, dict)):
             raise ValueError("trace must be an event array or object")
@@ -274,12 +275,13 @@ class Trace:
                         self.batched.append((tid, ts, dur, name, batch))
             elif phase == "i" and event.get("name") == "present":
                 args = _event_args(event, index)
-                self.presents.append((_event_number(event, "ts", index), args.get("present")))
+                ts = _event_number(event, "ts", index)
+                self.presents.append((ts, args.get("present")))
                 if "first_batch" in args:
                     first = args["first_batch"]
                     if isinstance(first, bool) or not isinstance(first, int) or first < 1:
                         raise ValueError(f"trace event {index}: args.first_batch must be a positive integer")
-                    self.first_batches.append(first)
+                    self.batch_marks.append((ts, first))
             elif phase == "i" and event.get("name") == "trace buffer full":
                 tid = _event_tid(event, index)
                 ts = _event_number(event, "ts", index)
@@ -527,7 +529,8 @@ def recorded_span(trace, tid, frames, full_at):
 
 
 def slowest_frames(trace, frames, worst):
-    ranked = sorted(frames, key=lambda frame: frame[1] - frame[2])[:worst]
+    limit = slice(worst).indices(len(frames))[1]
+    ranked = heapq.nsmallest(limit, frames, key=lambda frame: frame[1] - frame[2])
     if not ranked:
         return []
     chronological = sorted(ranked)
@@ -639,18 +642,20 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
                                           "recorded_by": [{"name": name, "thread": thread, "ms": us / 1000.0} for (name, thread), us in recorded[batch].most_common(4)]}
                                          for _, ts, dur, _, batch in sorted(batches, key=lambda entry: -entry[2])[:worst]]
         spans = [(batch, dur) for _, ts, dur, _, batch in batches if not frames or frames[0][1] <= ts < frames[-1][2]]
-        timed = {batch for batch, _ in spans if ranges[batch]}
+        in_window = {batch for batch, _ in spans}
+        timed = set()
+        classes = collections.defaultdict(lambda: [0, 0.0])
+        for tid, ts, dur, name, batch in trace.batched:
+            if tid in gpu and batch in in_window and name != "batch" and not name.startswith("program "):
+                timed.add(batch)
+                classes[name][0] += 1
+                classes[name][1] += dur
         if timed:
             timed_us = [dur for batch, dur in spans if batch in timed]
             untimed_us = [dur for batch, dur in spans if batch not in timed]
-            marks = sorted(trace.first_batches)
-            estimated = not marks or not all(isinstance(batch, int) for batch in timed)
+            marks = sorted(first for ts, first in trace.batch_marks if frames and ts < frames[-1][2])
+            estimated = len(marks) != count or not all(isinstance(batch, int) for batch in timed)
             presents = count * len(timed_us) / len(spans) if estimated else len({bisect.bisect_right(marks, batch) for batch in timed})
-            classes = collections.defaultdict(lambda: [0, 0.0])
-            for tid, ts, dur, name, batch in trace.batched:
-                if tid in gpu and name != "batch" and batch in timed:
-                    classes[name][0] += 1
-                    classes[name][1] += dur
             mean = lambda values: sum(values) / len(values) / 1000.0 if values else None
             result["gpu_classes"] = {"timed_batches": len(timed_us), "untimed_batches": len(untimed_us),
                                      "timed_batch_ms": mean(timed_us), "untimed_batch_ms": mean(untimed_us), "timed_presents": presents, "timed_presents_estimated": estimated,
@@ -782,7 +787,7 @@ def markdown(result):
         classes = result["gpu_classes"]
         mean = lambda value: f"{value:.2f} ms" if value is not None else "none"
         lines.append("")
-        basis = (f"about {classes['timed_presents']:.1f} presents' worth of batches, estimated from the share of batches with class ranges because the trace's presents carry no first_batch"
+        basis = (f"about {classes['timed_presents']:.1f} presents' worth of batches, estimated from the share of batches with class ranges"
                  if classes["timed_presents_estimated"] else f"the {classes['timed_presents']} presents whose batches hold class ranges")
         lines.append(f"**GPU time by class** (ms per present over {basis}: class ranges in {classes['timed_batches']} of "
                      f"{classes['timed_batches'] + classes['untimed_batches']} batches; mean batch {mean(classes['timed_batch_ms'])} with class ranges, {mean(classes['untimed_batch_ms'])} without)")
@@ -855,8 +860,10 @@ def validate_interval(record):
     gpu_write_waits_per_present(record)
     validate_cpu(record)
     validate_transfer_bytes(record)
-    if "trace_dropped" in record and type(record["trace_dropped"]) is not bool:
-        raise ValueError("trace_dropped must be a boolean")
+    if "trace_dropped" in record:
+        validate_trace_drops(record)
+        if not record["trace_dropped"] and unbound_counts(record):
+            raise ValueError("unbound counts disagree with trace_dropped")
     for field in INTERVAL_IDENTITY_STRINGS:
         if field in record and not isinstance(record[field], str):
             raise ValueError(f"{field} must be a string")
@@ -919,7 +926,8 @@ def markdown_intervals(result):
               "|---|---|---|---|---|---|---|---|" + ("---|" if cpu else "") + "---|---|"]
     for index, row in enumerate(rows, 1):
         frame = row["frame_ms"]
-        worker = f"{row['busiest_worker']['pct']:.0f} %" if row["busiest_worker"] else "-"
+        worker = (f"{table_cell(row['busiest_worker']['thread'])} {row['busiest_worker']['pct']:.0f} %"
+                  if row["busiest_worker"] else "-")
         phase = f"{row['top_phase']['name']} {row['top_phase']['ms_per_frame']:.1f}" if row["top_phase"] else "-"
         process = "" if not cpu else " - |" if "process_cpu_ms_per_present" not in row else f" {row['process_cpu_ms_per_present']:.1f} |"
         lines.append(f"| {index} | {row['start_s']:.3f}-{row['end_s']:.3f}{' (dropped)' if row['trace_dropped'] else ''} | {row['presents']} | {frame['p50']:.1f} | {frame['p90']:.1f} "
@@ -1000,6 +1008,7 @@ def frame_duration_ms(start, end):
 def hitch_runs(frames, budget, top):
     runs = []
     slow = 0
+    total_excess = 0
     current = None
     for _, begin, end, present in frames:
         duration = frame_duration_ms(begin, end)
@@ -1013,12 +1022,14 @@ def hitch_runs(frames, budget, top):
         current["last"] = present
         current["frames"] += 1
         current["peak_ms"] = max(current["peak_ms"], duration)
-        current["excess_ms"] += duration - budget
-    return {"over_budget": slow, "runs": len(runs),
+        excess = duration - budget
+        current["excess_ms"] += excess
+        total_excess += excess
+    return {"over_budget": slow, "runs": len(runs), "total_excess_ms": total_excess,
             "hitches": heapq.nlargest(top, runs, key=lambda run: run["excess_ms"])}
 
 
-def exclusive_segments(tid, slices, begin, end, *, include_stack=False):
+def exclusive_segments(tid, slices, begin, end):
     active = {}
     finishes = []
     waiting = 0
@@ -1042,15 +1053,9 @@ def exclusive_segments(tid, slices, begin, end, *, include_stack=False):
             upcoming = next(source, None)
         if now >= begin or active:
             name = active[next(reversed(active))] if active else None
-            if include_stack:
-                yield max(begin, now), tid, name, bool(waiting), tuple(active.values())
-            else:
-                yield max(begin, now), tid, name, bool(waiting)
+            yield max(begin, now), tid, name, bool(waiting)
     if active:
-        if include_stack:
-            yield end, tid, None, False, ()
-        else:
-            yield end, tid, None, False
+        yield end, tid, None, False
 
 
 def phase_deltas(trace, costs, counts, top):
@@ -1174,7 +1179,8 @@ def frame_diagnostics(trace, end, budget, top):
 def diagnostic_markdown(report):
     batches = report["batches"]
     lines = ["", f"## Frame budget of {report['budget_ms']:g} ms",
-             f"{report['over_budget']} of {report['frames']} frames over budget in {report['runs']} runs.",
+             f"{report['over_budget']} of {report['frames']} frames over budget in {report['runs']} runs, "
+             f"{report['total_excess_ms']:.3f} ms total excess.",
              "Only retained slices are measured. Gaps do not establish idle time.", ""]
     for run in report["hitches"]:
         lines.append(f"- Presents {markdown_text(run['first'])} to {markdown_text(run['last'])} at {run['at_ms']:.3f} ms "
@@ -1214,423 +1220,6 @@ def diagnostic_markdown(report):
     return "\n".join(lines) + "\n"
 
 
-GPU_IDLE_NOTICE = "Suspects only. Prove with an A/B run."
-GPU_IDLE_GROUPS = (
-    ("strongest_suspect", "strongest suspect", "one CPU thread working, all others waiting or without a slice"),
-    ("shared", "shared", "several CPU threads working"),
-    ("only_waits", "only waits", "nobody was working"),
-    ("unexplained", "unexplained", "no slice at all"),
-)
-WAIT_REASON_PREFIXES = (
-    "GpuMutex.wait",
-    "Driver.MemoryWait",
-    "Driver.LandingWait",
-    "Recorder.SyncThrough.wait",
-    "Recorder.Batch.wait",
-)
-GPU_IDLE_EXTRA_WAITS = (
-    ("Driver.FinisherDrain", False, "finisher drain"),
-    ("DrawPipeline.Drain", True, None),
-    ("Driver.Packet.pipeline_drain", False, "pipeline drain"),
-    ("Recorder.FinishUpTo", False, "wait or finish work"),
-    ("Recorder.Sync", False, "wait or finish work"),
-    ("Recorder.SyncThrough", False, "wait or finish work"),
-    ("VideoOut.Flip.frame_limit", False, "frame limit sleep"),
-)
-
-
-def match_gpu_idle_extra_wait(name):
-    for prefix, allow_prefix, reason in GPU_IDLE_EXTRA_WAITS:
-        if name == prefix:
-            return prefix, reason if reason is not None else ""
-        if allow_prefix and name.startswith(prefix + "."):
-            return prefix, name[len(prefix) + 1:]
-    return None
-
-
-def is_gpu_idle_wait(name):
-    return is_wait(name) or match_gpu_idle_extra_wait(name) is not None
-
-
-def is_gpu_mutex_wait(name):
-    return name == "GpuMutex.wait" or name.startswith("GpuMutex.wait.")
-
-
-def is_idle_worker_wait(name):
-    return name == "Driver.WorkerWait" or name.startswith("Driver.WorkerWait.")
-
-
-def wait_name_and_reason(name):
-    extra = match_gpu_idle_extra_wait(name)
-    if extra is not None:
-        return extra
-    if name == "Driver.WorkerWait":
-        return name, "idle worker"
-    if name.startswith("Driver.WorkerWait."):
-        return "Driver.WorkerWait", name[len("Driver.WorkerWait."):]
-    for prefix in WAIT_REASON_PREFIXES:
-        if name == prefix:
-            return prefix, ""
-        if name.startswith(prefix + "."):
-            return prefix, name[len(prefix) + 1:]
-    if "." in name:
-        return name, name.rsplit(".", 1)[1]
-    return name, ""
-
-
-def deepest_matching_index(stack, predicate):
-    for index in range(len(stack) - 1, -1, -1):
-        if predicate(stack[index]):
-            return index
-    return None
-
-
-def gpu_idle_breakdown(trace, end, top=10, summary=None):
-    if trace.losses or (summary and summary.get("trace_dropped")):
-        return {"available": False, "reason": "recorded trace data was lost", "notice": GPU_IDLE_NOTICE}
-    frames = [frame for frame in trace.frames(end) if frame[2] > frame[1]]
-    if not frames:
-        return {"available": False, "reason": "trace has no positive frame intervals", "notice": GPU_IDLE_NOTICE}
-    begin, finish = frames[0][1], frames[-1][2]
-    frame_count = len(frames)
-    gpu_tids = {tid for tid, name in trace.threads.items() if name == "gpu"}
-    raw_batches = []
-    has_any_batch = False
-    for tid in gpu_tids:
-        for ts, dur, name, _, _ in trace.slices.get(tid, ()):
-            if name != "batch":
-                continue
-            has_any_batch = True
-            clipped_start = max(ts, begin)
-            clipped_end = min(ts + dur, finish)
-            if clipped_end > clipped_start:
-                raw_batches.append((clipped_start, clipped_end))
-    if not has_any_batch:
-        return {"available": False, "reason": "trace has no batch slices on the gpu thread", "notice": GPU_IDLE_NOTICE}
-    if not raw_batches:
-        return {"available": False, "reason": "trace has no batch slices on the gpu thread within the frame window", "notice": GPU_IDLE_NOTICE}
-    busy_intervals = []
-    for start, stop in sorted(raw_batches):
-        if busy_intervals and start <= busy_intervals[-1][1]:
-            if stop > busy_intervals[-1][1]:
-                busy_intervals[-1] = (busy_intervals[-1][0], stop)
-        else:
-            busy_intervals.append((start, stop))
-
-    def gpu_busy_events():
-        for start, stop in busy_intervals:
-            yield start, None, True, False, ()
-            yield stop, None, False, False, ()
-
-    streams = [
-        iter([(begin, None, None, False, ()), (finish, None, None, False, ())]),
-        gpu_busy_events(),
-    ]
-    for tid, slices in trace.slices.items():
-        if tid not in gpu_tids:
-            streams.append(exclusive_segments(tid, slices, begin, finish, include_stack=True))
-
-    group_totals = {key: 0.0 for key, _, _ in GPU_IDLE_GROUPS}
-    group_stats = {key: [0, 0.0] for key, _, _ in GPU_IDLE_GROUPS}
-    entry_stats = {key: collections.defaultdict(lambda: [0.0, 0, 0.0]) for key, _, _ in GPU_IDLE_GROUPS}
-    mutex_stats = collections.defaultdict(lambda: [0.0, 0, 0.0])
-    open_stretches = {}
-
-    def close_stretches(keep):
-        for token in list(open_stretches):
-            if token in keep:
-                continue
-            duration = open_stretches.pop(token)
-            bucket, key = token
-            if bucket == "group":
-                stats = group_stats[key]
-                stats[0] += 1
-                if duration > stats[1]:
-                    stats[1] = duration
-            elif bucket == "gpu_mutex":
-                stats = mutex_stats[key]
-                stats[1] += 1
-                if duration > stats[2]:
-                    stats[2] = duration
-            else:
-                stats = entry_stats[bucket][key]
-                stats[1] += 1
-                if duration > stats[2]:
-                    stats[2] = duration
-
-    merged = heapq.merge(*streams, key=lambda event: event[0])
-    current = next(merged, None)
-    previous = None
-    gpu_busy = False
-    active = {}
-    busy_us = 0.0
-    while current is not None:
-        now = current[0]
-        if previous is not None and now > previous:
-            dt = now - previous
-            if gpu_busy:
-                busy_us += dt
-                close_stretches(set())
-            else:
-                working = [(tid, stack) for tid, (waiting, stack) in active.items() if not waiting]
-                waiting_threads = [(tid, stack) for tid, (waiting, stack) in active.items() if waiting]
-                active_tokens = set()
-                if len(working) == 1:
-                    group_key = "strongest_suspect"
-                    tid, stack = working[0]
-                    entry_key = (tid, stack[-1], stack[:-1])
-                    active_tokens.add((group_key, entry_key))
-                    entry_stats[group_key][entry_key][0] += dt
-                elif len(working) >= 2:
-                    group_key = "shared"
-                    for tid, stack in working:
-                        entry_key = (tid, stack[-1], stack[:-1])
-                        active_tokens.add((group_key, entry_key))
-                        entry_stats[group_key][entry_key][0] += dt
-                elif waiting_threads:
-                    group_key = "only_waits"
-                    for tid, stack in waiting_threads:
-                        wait_index = deepest_matching_index(stack, is_gpu_idle_wait)
-                        wait_slice = stack[wait_index] if wait_index is not None else stack[-1]
-                        wait_name, reason = wait_name_and_reason(wait_slice)
-                        entry_key = (tid, wait_name, reason, stack[-1], stack[:-1])
-                        active_tokens.add((group_key, entry_key))
-                        entry_stats[group_key][entry_key][0] += dt
-                else:
-                    group_key = "unexplained"
-                group_totals[group_key] += dt
-                active_tokens.add(("group", group_key))
-                for tid, stack in waiting_threads:
-                    mutex_index = deepest_matching_index(stack, is_gpu_mutex_wait)
-                    if mutex_index is None:
-                        continue
-                    wait_slice = stack[mutex_index]
-                    _, reason = wait_name_and_reason(wait_slice)
-                    outer = stack[:mutex_index]
-                    concurrent = tuple(sorted((trace.name(otid), otid, ostack[-1], ostack[:-1]) for otid, ostack in working if otid != tid))
-                    mutex_key = (tid, wait_slice, reason, outer, concurrent)
-                    active_tokens.add(("gpu_mutex", mutex_key))
-                    mutex_stats[mutex_key][0] += dt
-                close_stretches(active_tokens)
-                for token in active_tokens:
-                    open_stretches[token] = open_stretches.get(token, 0.0) + dt
-        if now >= finish:
-            break
-        while current is not None and current[0] == now:
-            _, tid, payload, _, stack = current
-            if tid is None:
-                if payload is not None:
-                    gpu_busy = payload
-            elif stack:
-                active[tid] = (any(is_gpu_idle_wait(name) for name in stack), stack)
-            else:
-                active.pop(tid, None)
-            current = next(merged, None)
-        previous = now
-    close_stretches(set())
-
-    frame_us = finish - begin
-    idle_us = sum(group_totals.values())
-    scale = 1.0 / (1000.0 * frame_count)
-    groups = {}
-    for key, label, description in GPU_IDLE_GROUPS:
-        total_us = group_totals[key]
-        g_count, g_longest = group_stats[key]
-        idle_workers = None
-        if key in ("strongest_suspect", "shared"):
-            ranked = sorted(
-                entry_stats[key].items(),
-                key=lambda item: (-item[1][0], -item[1][2], -item[1][1], trace.name(item[0][0]), item[0][0], item[0][1], item[0][2]),
-            )[:top]
-            entries = [
-                {
-                    "thread": trace.name(tid),
-                    "tid": tid,
-                    "slice": deepest,
-                    "outer_slices": list(outer),
-                    "ms_per_frame": stats[0] * scale,
-                    "count": stats[1],
-                    "longest_ms": stats[2] / 1000.0,
-                }
-                for (tid, deepest, outer), stats in ranked
-            ]
-        elif key == "only_waits":
-            wait_sort = lambda item: (-item[1][0], -item[1][2], -item[1][1], trace.name(item[0][0]), item[0][0], item[0][1], item[0][2], item[0][3], item[0][4])
-            real_items = [item for item in entry_stats[key].items() if not is_idle_worker_wait(item[0][1])]
-            worker_items = [item for item in entry_stats[key].items() if is_idle_worker_wait(item[0][1])]
-            build_wait_entry = lambda item: {
-                "thread": trace.name(item[0][0]),
-                "tid": item[0][0],
-                "wait_name": item[0][1],
-                "reason": item[0][2],
-                "slice": item[0][3],
-                "outer_slices": list(item[0][4]),
-                "ms_per_frame": item[1][0] * scale,
-                "count": item[1][1],
-                "longest_ms": item[1][2] / 1000.0,
-            }
-            entries = [build_wait_entry(item) for item in sorted(real_items, key=wait_sort)[:top]]
-            idle_workers = [build_wait_entry(item) for item in sorted(worker_items, key=wait_sort)[:top]]
-        else:
-            entries = []
-        group_entry = {
-            "label": label,
-            "description": description,
-            "ms_per_frame": total_us * scale,
-            "share_pct": 100.0 * total_us / idle_us if idle_us else 0.0,
-            "count": g_count,
-            "longest_ms": g_longest / 1000.0,
-            "entries": entries,
-        }
-        if idle_workers is not None:
-            group_entry["idle_workers"] = idle_workers
-        groups[key] = group_entry
-
-    ranked_mutex = sorted(
-        mutex_stats.items(),
-        key=lambda item: (-item[1][0], -item[1][2], -item[1][1], trace.name(item[0][0]), item[0][0], item[0][1], item[0][2], item[0][3], item[0][4]),
-    )[:top]
-    gpu_mutex_waits = [
-        {
-            "thread": trace.name(tid),
-            "tid": tid,
-            "slice": wait_slice,
-            "reason": reason,
-            "outer_slices": list(outer),
-            "concurrent_work": [
-                {"thread": othread, "tid": otid, "slice": odeepest, "outer_slices": list(oouter)}
-                for othread, otid, odeepest, oouter in concurrent
-            ],
-            "ms_per_frame": stats[0] * scale,
-            "count": stats[1],
-            "longest_ms": stats[2] / 1000.0,
-        }
-        for (tid, wait_slice, reason, outer, concurrent), stats in ranked_mutex
-    ]
-
-    return {
-        "available": True,
-        "notice": GPU_IDLE_NOTICE,
-        "frames": frame_count,
-        "frame_ms_per_frame": frame_us * scale,
-        "gpu_busy_ms_per_frame": busy_us * scale,
-        "gpu_idle_ms_per_frame": idle_us * scale,
-        "gpu_idle_pct": 100.0 * idle_us / frame_us if frame_us else 0.0,
-        "groups": groups,
-        "gpu_mutex_waits": gpu_mutex_waits,
-    }
-
-
-def format_outer_slices(outer_slices):
-    return " > ".join(outer_slices) if outer_slices else "-"
-
-
-def format_concurrent_work(items):
-    if not items:
-        return "none (no CPU thread working)"
-    parts = []
-    for item in items:
-        outer = " > ".join(item["outer_slices"])
-        parts.append(f"{item['thread']}: {item['slice']}" + (f" ({outer})" if outer else ""))
-    return "; ".join(parts)
-
-
-def gpu_idle_markdown(report):
-    lines = ["", "## GPU idle breakdown", "", report["notice"]]
-    if not report.get("available"):
-        lines += ["", f"GPU idle numbers refused: {markdown_text(report['reason'])}."]
-        return "\n".join(lines) + "\n"
-    lines += [
-        "",
-        f"Frame {report['frame_ms_per_frame']:.3f} ms/frame = GPU busy {report['gpu_busy_ms_per_frame']:.3f} ms/frame + "
-        f"GPU idle {report['gpu_idle_ms_per_frame']:.3f} ms/frame ({report['gpu_idle_pct']:.1f} % idle, {report['frames']} frames).",
-        "",
-        "| group | ms per frame | share of GPU idle | count | longest stretch ms |",
-        "|---|---|---|---|---|",
-    ]
-    groups = report["groups"]
-    for key, _, _ in GPU_IDLE_GROUPS:
-        group = groups[key]
-        lines.append(
-            f"| {table_cell(group['label'])} ({table_cell(group['description'])}) | {group['ms_per_frame']:.3f} | "
-            f"{group['share_pct']:.1f} % | {group['count']} | {group['longest_ms']:.3f} |"
-        )
-    total_share = 100.0 if report["gpu_idle_ms_per_frame"] > 0 else 0.0
-    lines.append(f"| total GPU idle | {report['gpu_idle_ms_per_frame']:.3f} | {total_share:.1f} % | - | - |")
-
-    for key in ("strongest_suspect", "shared"):
-        group = groups[key]
-        lines += ["", f"### {group['label'][0].upper() + group['label'][1:]} ({group['description']})"]
-        if key == "shared":
-            lines.append(f"Per-thread times below can overlap because several CPU threads worked at once; group wall time is {group['ms_per_frame']:.3f} ms/frame.")
-        lines.append("")
-        if group["entries"]:
-            lines += [
-                "| thread | deepest slice | outer slices | ms per frame | count | longest stretch ms |",
-                "|---|---|---|---|---|---|",
-            ]
-            for row in group["entries"]:
-                lines.append(
-                    f"| {table_cell(row['thread'])} | {table_cell(row['slice'])} | {table_cell(format_outer_slices(row['outer_slices']))} | "
-                    f"{row['ms_per_frame']:.3f} | {row['count']} | {row['longest_ms']:.3f} |"
-                )
-        else:
-            lines.append("No rows to display.")
-
-    waits_group = groups["only_waits"]
-    lines += [
-        "",
-        f"### Only waits ({waits_group['description']})",
-        f"Per-thread wait times below can overlap when several threads waited at once; group wall time is {waits_group['ms_per_frame']:.3f} ms/frame.",
-        "",
-    ]
-    if waits_group["entries"]:
-        lines += [
-            "| thread | wait name | reason | deepest slice | outer slices | ms per frame | count | longest stretch ms |",
-            "|---|---|---|---|---|---|---|---|",
-        ]
-        for row in waits_group["entries"]:
-            lines.append(
-                f"| {table_cell(row['thread'])} | {table_cell(row['wait_name'])} | {table_cell(row['reason'] or '-')} | "
-                f"{table_cell(row['slice'])} | {table_cell(format_outer_slices(row['outer_slices']))} | "
-                f"{row['ms_per_frame']:.3f} | {row['count']} | {row['longest_ms']:.3f} |"
-            )
-    else:
-        lines.append("No rows to display.")
-    if waits_group.get("idle_workers"):
-        lines += ["", "Idle workers during only-waits (included in the group total above):"]
-        for row in waits_group["idle_workers"]:
-            reason = row["reason"] or "-"
-            lines.append(
-                f"- {markdown_text(row['thread'])}: {markdown_text(row['wait_name'])} ({markdown_text(reason)}) "
-                f"{row['ms_per_frame']:.3f} ms/frame, count {row['count']}, longest {row['longest_ms']:.3f} ms"
-            )
-
-    unexplained = groups["unexplained"]
-    lines += [
-        "",
-        f"### Unexplained ({unexplained['description']})",
-        "",
-        f"{unexplained['ms_per_frame']:.3f} ms/frame across {unexplained['count']} stretches (longest {unexplained['longest_ms']:.3f} ms).",
-    ]
-
-    lines += ["", "### GpuMutex.wait during GPU idle", ""]
-    if report["gpu_mutex_waits"]:
-        lines += [
-            "| thread | wait slice | reason | outer slices | working on other thread(s) | ms per frame | count | longest stretch ms |",
-            "|---|---|---|---|---|---|---|---|",
-        ]
-        for row in report["gpu_mutex_waits"]:
-            lines.append(
-                f"| {table_cell(row['thread'])} | {table_cell(row['slice'])} | {table_cell(row['reason'] or '-')} | "
-                f"{table_cell(format_outer_slices(row['outer_slices']))} | {table_cell(format_concurrent_work(row['concurrent_work']))} | "
-                f"{row['ms_per_frame']:.3f} | {row['count']} | {row['longest_ms']:.3f} |"
-            )
-    else:
-        lines.append("No rows to display.")
-    return "\n".join(lines) + "\n"
-
-
 def nonnegative_integer(value):
     number = int(value)
     if number < 0:
@@ -1652,13 +1241,10 @@ def main(arguments=None):
     parser.add_argument("--top", type=nonnegative_integer, default=10, help="entries per list (default 10)")
     parser.add_argument("--json", action="store_true", help="print the digest as JSON")
     parser.add_argument("--budget-ms", type=positive_budget, help="analyse frame overruns, exclusive costs, overlap, waits and batch gaps")
-    parser.add_argument("--gpu-idle", action="store_true", help="attribute GPU idle stretches between gpu batch slices to concurrent CPU activity")
     options = parser.parse_args(arguments)
     interval_input = options.trace.lower().endswith(".jsonl")
     if options.budget_ms is not None and interval_input:
         parser.error("--budget-ms requires an event trace")
-    if options.gpu_idle and interval_input:
-        parser.error("--gpu-idle requires an event trace")
     if options.summary and interval_input:
         parser.error("--summary requires an event trace, not interval summaries")
     if options.summary:
@@ -1693,20 +1279,19 @@ def main(arguments=None):
     if options.summary and summary is None:
         parser.error(f"{options.summary}: no summary record for {Path(options.trace).name}")
     try:
+        end = trace.summary_end(summary)
+        if end is not None and trace.window_end is not None and abs(end - trace.window_end) > 0.5 + 0.001:
+            source = options.summary or Path(options.trace).with_name("aps5-summary.jsonl")
+            parser.exit(2, f"FAIL: {source}: the summary record for {Path(options.trace).name} ends its window at "
+                           f"{end / 1000:.3f} ms but the trace ends it at {trace.window_end / 1000:.3f} ms\n")
         result = digest(trace, summary, stacks, options.frames, options.top)
         if options.thread:
             result["thread_filter"] = sorted(set(options.thread))
         if options.budget_ms is not None:
-            end = trace.summary_end(summary)
             result["diagnostics"] = frame_diagnostics(trace, end, options.budget_ms, options.top)
-        if options.gpu_idle:
-            end = trace.summary_end(summary)
-            result["gpu_idle"] = gpu_idle_breakdown(trace, end, options.top, summary)
         output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
         if not options.json and "diagnostics" in result:
             output += diagnostic_markdown(result["diagnostics"])
-        if not options.json and "gpu_idle" in result:
-            output += gpu_idle_markdown(result["gpu_idle"])
     except KeyError as error:
         parser.exit(2, f"FAIL: the summary line has no {error} field\n")
     sys.stdout.write(output)

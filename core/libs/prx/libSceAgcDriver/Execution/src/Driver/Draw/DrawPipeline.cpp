@@ -1,4 +1,3 @@
-#include "prx/libSceAgcDriver/Execution/include/DrawPerformanceMode.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libc/include/HostThread.hpp"
@@ -366,15 +365,18 @@ void DrawFinisher::Enqueue(Job job) {
 
 void DrawFinisher::Enqueue(Job job, Pending held) {
     SetDrawThreadFlag(FinisherProducerBit, true);
-    constexpr std::size_t depth = 16;
     struct ReclaimStorage {};
     auto& reclaim = HostThreadLocal<std::vector<Job>, ReclaimStorage>();
     const ClearOnExit<Job> clearReclaim{reclaim};
     std::unique_lock lock(mutex);
     if (!ran.empty()) std::swap(ran, reclaim);
     if (failure != nullptr) std::rethrow_exception(std::exchange(failure, nullptr));
-    if (jobs.size() >= depth && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher full while the enqueuing thread holds the GPU lock");
-    idle.wait(lock, [&] { return jobs.size() < depth; });
+    if (jobs.size() >= Depth && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher full while the enqueuing thread holds the GPU lock");
+    while (jobs.size() >= Depth) {
+        ++producersWaiting;
+        producerWaits.fetch_add(1, std::memory_order_release);
+        idle.wait(lock);
+    }
     jobs.push_back(std::move(job));
     countPendingWrites(held);
     pending.push_back(std::move(held));
@@ -393,11 +395,11 @@ void DrawFinisher::run() {
     NameDriverThread("draw-finish");
     PerformanceTrace::BindThread("draw finisher");
     ReserveFinisherCore();
+    Job* job = nullptr;
+    bool failed = false;
     for (;;) {
-        Job* job = nullptr;
-        bool failed = false;
-        SpinUntil(HandoffSpinWindow(), [&] { return outstanding.load(std::memory_order_acquire) != 0; });
-        {
+        if (job == nullptr) {
+            SpinUntil(HandoffSpinWindow(), [&] { return outstanding.load(std::memory_order_acquire) != 0; });
             std::unique_lock lock(mutex);
             sleeping = true;
             wake.wait(lock, [&] { return !jobs.empty(); });
@@ -415,6 +417,7 @@ void DrawFinisher::run() {
         } catch (...) {
             error = std::current_exception();
         }
+        const bool everyJob = Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoFinisherBatchWake);
         std::lock_guard lock(mutex);
         if (error != nullptr && failure == nullptr) failure = error;
         ran.push_back(std::move(jobs.front()));
@@ -422,7 +425,21 @@ void DrawFinisher::run() {
         uncountPendingWrites(pending.front());
         pending.pop_front();
         outstanding.fetch_sub(1, std::memory_order_release);
-        idle.notify_all();
+        if (everyJob || (producersWaiting != 0 && jobs.size() <= ResumeDepth) || (drainersWaiting != 0 && jobs.empty())) {
+            producersWaiting = 0;
+            drainersWaiting = 0;
+            idle.notify_all();
+        }
+        job = everyJob || jobs.empty() ? nullptr : &jobs.front();
+        failed = failure != nullptr;
+    }
+}
+
+void DrawFinisher::waitUntilEmpty(std::unique_lock<std::mutex>& lock) {
+    while (!jobs.empty()) {
+        ++drainersWaiting;
+        drainWaits.fetch_add(1, std::memory_order_release);
+        idle.wait(lock);
     }
 }
 
@@ -430,7 +447,7 @@ void DrawFinisher::Settle() {
     if (!Busy() || OnFinisherThread()) return;
     if (GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher settle under the GPU lock");
     std::unique_lock lock(mutex);
-    idle.wait(lock, [&] { return jobs.empty(); });
+    waitUntilEmpty(lock);
 }
 
 void DrawFinisher::Drain() {
@@ -439,7 +456,7 @@ void DrawFinisher::Drain() {
     if (holdJobsUntilDrain.load(std::memory_order_relaxed)) drainRequested.store(true, std::memory_order_release);
     SpinUntil(HandoffSpinWindow() * 2, [&] { return outstanding.load(std::memory_order_acquire) == 0; });
     std::unique_lock lock(mutex);
-    if (!jobs.empty()) idle.wait(lock, [&] { return jobs.empty(); });
+    waitUntilEmpty(lock);
     if (failure != nullptr) std::rethrow_exception(std::exchange(failure, nullptr));
 }
 
@@ -456,8 +473,11 @@ DrawPipeline& DrawPipeline::Queue0() {
 
 std::size_t DrawPipeline::Depth() {
     static const std::size_t depth = [] {
+        const char* text = std::getenv("APS5_PIPELINED_DRAWS");
         if (std::getenv("APS5_LOCKED_DRAW_PREPARE") != nullptr || std::getenv("APS5_DRAW_DRAIN") != nullptr || std::getenv("APS5_DRAIN_ALL") != nullptr || std::getenv("APS5_NO_WORDWISE_CAPTURE") != nullptr) return std::size_t{0};
-        return AgcDriver::DrawPerformanceMode::Configured().depth;
+        if (text == nullptr) return std::size_t{128};
+        const auto value = std::strtoull(text, nullptr, 10);
+        return value == 0 ? std::size_t{0} : value == 1 ? std::size_t{8} : static_cast<std::size_t>(std::min<unsigned long long>(value, 256));
     }();
     return depth;
 }
@@ -622,7 +642,6 @@ void DrawPipeline::enqueue(Item item) {
     ++enqueued;
     heldReadRanges.Add(item.reads.size());
     countWrites(item.writes, true);
-    countReads(item.reads, true);
     if (item.store) knownStores.fetch_add(1, std::memory_order_acq_rel);
     items.push_back(std::move(item));
     outstanding.fetch_add(1, std::memory_order_release);
@@ -757,7 +776,6 @@ void DrawPipeline::run() {
         {
             std::lock_guard lock(mutex);
             countWrites(items.front().writes, false);
-            countReads(items.front().reads, false);
             if (items.front().store) knownStores.fetch_sub(1, std::memory_order_acq_rel);
             const auto kindIndex = static_cast<std::size_t>(items.front().kind);
             kindCommits[kindIndex].fetch_add(1, std::memory_order_relaxed);
@@ -870,32 +888,14 @@ std::uint64_t DrawPipeline::DrainRequestsByOpcode(std::uint32_t opcode) {
     return Queue0().drainRequests[std::min<std::uint32_t>(opcode, 0x100)].load(std::memory_order_relaxed);
 }
 
-namespace {
-
-constexpr unsigned QueuedWriteBlockShift = 20;
-constexpr std::uint64_t QueuedWriteWideBlocks = 256;
-std::atomic<std::uint64_t> queuedBlocksAnswered{0};
-std::atomic<std::uint64_t> queuedBlocksVerified{0};
-
-bool queuedRangeWide(const DrawPipeline::Range& range) {
-    return ((range.second - 1u) >> QueuedWriteBlockShift) - (range.first >> QueuedWriteBlockShift) >= QueuedWriteWideBlocks;
+std::uint64_t DrawPipeline::StreamPosition() {
+    auto& pipeline = Queue0();
+    std::lock_guard lock(pipeline.mutex);
+    const auto committed = pipeline.retiredItems.load(std::memory_order_relaxed);
+    return committerPipeline == &pipeline ? committed + 1 : committed + pipeline.items.size();
 }
 
-}
-
-bool DrawPipeline::QueuedWriteBlocks() {
-    return !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoQueuedWriteBlocks);
-}
-
-bool DrawPipeline::VerifyQueuedWriteBlocks() {
-    return Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::VerifyQueuedWriteBlocks);
-}
-
-DrawPipeline::QueuedBlockCounts DrawPipeline::QueuedBlockTotals() {
-    return {queuedBlocksAnswered.load(std::memory_order_relaxed), queuedBlocksVerified.load(std::memory_order_relaxed)};
-}
-
-bool DrawPipeline::HeldReads(std::uint64_t address, std::size_t bytes) {
+bool DrawPipeline::HeldReads(std::uint64_t address, std::size_t bytes, std::uint64_t writePosition, std::uint64_t after) {
     static const bool unordered = std::getenv("APS5_NO_QUEUED_DRAW_READ_ORDER") != nullptr;
     if (bytes == 0 || unordered) return false;
     const auto end = address + bytes;
@@ -903,22 +903,11 @@ bool DrawPipeline::HeldReads(std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(pipeline.mutex);
     heldReadQueries.Add(1);
     const bool runningOnCommitter = committerPipeline == &pipeline;
-    if (!runningOnCommitter && QueuedWriteBlocks() && pipeline.queuedReadBlocksClear(address, end)) {
-        queuedBlocksAnswered.fetch_add(1, std::memory_order_relaxed);
-        if (!VerifyQueuedWriteBlocks()) return false;
-        for (const auto& item : pipeline.items) {
-            for (const auto& [begin, limit] : item.reads) {
-                if (begin < limit && address < limit && begin < end) {
-                    throw std::runtime_error("APS5_VERIFY_QUEUED_WRITE_BLOCKS: the queued read blocks answered no held read, but a queued item reads the range");
-                }
-            }
-        }
-        queuedBlocksVerified.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
+    auto position = pipeline.retiredItems.load(std::memory_order_relaxed);
     for (const auto& item : pipeline.items) {
+        if (++position > writePosition) break;
         for (const auto& [begin, limit] : item.reads) {
-            if (begin >= limit || address >= limit || begin >= end) continue;
+            if (position <= after || address >= limit || begin >= end) continue;
             heldReadHits.Add(1);
             return true;
         }
@@ -929,14 +918,6 @@ bool DrawPipeline::HeldReads(std::uint64_t address, std::size_t bytes) {
 
 std::uint64_t DrawPipeline::HeldReadQueries() {
     return heldReadQueries.Sum();
-}
-
-void DrawPipeline::ReleaseRunningReads() {
-    std::lock_guard lock(mutex);
-    if (!items.empty()) {
-        countReads(items.front().reads, false);
-        items.front().reads.clear();
-    }
 }
 
 std::uint64_t DrawPipeline::DrainRequestsByReason(DrainReason reason) {
@@ -952,21 +933,9 @@ std::optional<std::uint64_t> DrawPipeline::PendingLabel(std::uint64_t address, s
         if (lookup == DrawFinisher::LabelLookup::Unknown) return std::nullopt;
     }
     const auto end = address + bytes;
-    const std::array<Range, 1> ranges{Range{address, end}};
     std::lock_guard lock(mutex);
-    if (QueuedWriteBlocks() && queuedWriteBlocksClear(ranges)) {
-        queuedBlocksAnswered.fetch_add(1, std::memory_order_relaxed);
-        if (!VerifyQueuedWriteBlocks()) return std::nullopt;
-        for (auto item = items.rbegin(); item != items.rend(); ++item) {
-            if (std::any_of(item->writes.begin(), item->writes.end(), [&](const Range& range) { return range.first < range.second && address < range.second && range.first < end; })) {
-                throw std::runtime_error("APS5_VERIFY_QUEUED_WRITE_BLOCKS: the queued write blocks answered no pending label, but a queued item writes the range");
-            }
-        }
-        queuedBlocksVerified.fetch_add(1, std::memory_order_relaxed);
-        return std::nullopt;
-    }
     for (auto item = items.rbegin(); item != items.rend(); ++item) {
-        const bool overlaps = std::any_of(item->writes.begin(), item->writes.end(), [&](const Range& range) { return range.first < range.second && address < range.second && range.first < end; });
+        const bool overlaps = std::any_of(item->writes.begin(), item->writes.end(), [&](const Range& range) { return address < range.second && range.first < end; });
         if (!overlaps) continue;
         if (item->labelBytes.empty() || address < item->labelAddress || end > item->labelAddress + item->labelBytes.size()) return std::nullopt;
         std::uint64_t value = 0;
@@ -977,25 +946,12 @@ std::optional<std::uint64_t> DrawPipeline::PendingLabel(std::uint64_t address, s
 }
 
 DrawPipeline::QueuedWrite DrawPipeline::StoredBytes(std::uint64_t address, std::size_t bytes, std::span<std::byte> out) {
-    if (bytes == 0) return QueuedWrite::None;
     const auto end = address + bytes;
     if (DrawFinisher::Overlap() && DrawFinisher::Get().PendingOverlaps(address, end)) return QueuedWrite::Unknown;
-    const std::array<Range, 1> ranges{Range{address, end}};
     auto answer = QueuedWrite::None;
     std::lock_guard lock(mutex);
-    if (QueuedWriteBlocks() && queuedWriteBlocksClear(ranges)) {
-        queuedBlocksAnswered.fetch_add(1, std::memory_order_relaxed);
-        if (!VerifyQueuedWriteBlocks()) return QueuedWrite::None;
-        for (auto item = items.rbegin(); item != items.rend(); ++item) {
-            if (std::any_of(item->writes.begin(), item->writes.end(), [&](const Range& range) { return range.first < range.second && address < range.second && range.first < end; })) {
-                throw std::runtime_error("APS5_VERIFY_QUEUED_WRITE_BLOCKS: the queued write blocks answered no stored bytes, but a queued item writes the range");
-            }
-        }
-        queuedBlocksVerified.fetch_add(1, std::memory_order_relaxed);
-        return QueuedWrite::None;
-    }
     for (auto item = items.rbegin(); item != items.rend(); ++item) {
-        if (std::none_of(item->writes.begin(), item->writes.end(), [&](const Range& range) { return range.first < range.second && address < range.second && range.first < end; })) continue;
+        if (std::none_of(item->writes.begin(), item->writes.end(), [&](const Range& range) { return address < range.second && range.first < end; })) continue;
         if (!item->store) return QueuedWrite::Unknown;
         if (out.empty()) {
             answer = QueuedWrite::Stored;
@@ -1042,71 +998,15 @@ bool DrawPipeline::LeavesBytes(std::uint64_t address, std::span<const std::byte>
 
 void DrawPipeline::countWrites(const std::vector<Range>& writes, bool added) {
     for (const auto& range : writes) {
-        if (range.second <= range.first) continue;
+        const auto found = std::find_if(queuedWrites.begin(), queuedWrites.end(), [&](const auto& entry) { return entry.first == range; });
         if (added) {
-            if (++queuedWrites[range] != 1u) continue;
-            if (queuedRangeWide(range)) {
-                ++queuedWideRanges;
-                continue;
-            }
-            for (auto block = range.first >> QueuedWriteBlockShift; block <= (range.second - 1u) >> QueuedWriteBlockShift; ++block) ++queuedWriteBlocks[block];
-        } else {
-            const auto found = queuedWrites.find(range);
-            if (found == queuedWrites.end() || --found->second != 0u) continue;
-            queuedWrites.erase(found);
-            if (queuedRangeWide(range)) {
-                if (queuedWideRanges != 0) --queuedWideRanges;
-                continue;
-            }
-            for (auto block = range.first >> QueuedWriteBlockShift; block <= (range.second - 1u) >> QueuedWriteBlockShift; ++block) {
-                const auto blockIt = queuedWriteBlocks.find(block);
-                if (blockIt != queuedWriteBlocks.end() && --blockIt->second == 0u) queuedWriteBlocks.erase(blockIt);
-            }
+            if (found != queuedWrites.end()) ++found->second;
+            else queuedWrites.emplace_back(range, 1u);
+        } else if (found != queuedWrites.end() && --found->second == 0) {
+            *found = queuedWrites.back();
+            queuedWrites.pop_back();
         }
     }
-}
-
-void DrawPipeline::countReads(const std::vector<Range>& reads, bool added) {
-    for (const auto& range : reads) {
-        if (range.second <= range.first) continue;
-        if (queuedRangeWide(range)) {
-            if (added) ++queuedWideReadRanges;
-            else if (queuedWideReadRanges != 0) --queuedWideReadRanges;
-            continue;
-        }
-        for (auto block = range.first >> QueuedWriteBlockShift; block <= (range.second - 1u) >> QueuedWriteBlockShift; ++block) {
-            if (added) {
-                ++queuedReadBlocks[block];
-            } else {
-                const auto blockIt = queuedReadBlocks.find(block);
-                if (blockIt != queuedReadBlocks.end() && --blockIt->second == 0u) queuedReadBlocks.erase(blockIt);
-            }
-        }
-    }
-}
-
-bool DrawPipeline::queuedWriteBlocksClear(std::span<const Range> ranges) const {
-    if (queuedWideRanges != 0) return false;
-    if (queuedWriteBlocks.empty()) return true;
-    for (const auto& range : ranges) {
-        if (range.second <= range.first) continue;
-        if (queuedRangeWide(range)) return false;
-        for (auto block = range.first >> QueuedWriteBlockShift; block <= (range.second - 1u) >> QueuedWriteBlockShift; ++block) {
-            if (queuedWriteBlocks.contains(block)) return false;
-        }
-    }
-    return true;
-}
-
-bool DrawPipeline::queuedReadBlocksClear(std::uint64_t address, std::uint64_t end) const {
-    if (end <= address) return true;
-    if (queuedWideReadRanges != 0) return false;
-    if (queuedReadBlocks.empty()) return true;
-    if (queuedRangeWide({address, end})) return false;
-    for (auto block = address >> QueuedWriteBlockShift; block <= (end - 1u) >> QueuedWriteBlockShift; ++block) {
-        if (queuedReadBlocks.contains(block)) return false;
-    }
-    return true;
 }
 
 bool DrawPipeline::CountedWatch() {
@@ -1148,22 +1048,13 @@ bool DrawPipeline::WrittenSince(Watch& watch, const std::vector<Range>& reads) {
     auto hullBegin = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t hullEnd = 0;
     for (const auto& read : reads) {
-        if (read.second <= read.first) continue;
         hullBegin = std::min(hullBegin, read.first);
         hullEnd = std::max(hullEnd, read.second);
     }
     const auto overlaps = [&](const std::vector<Range>& writes) {
         for (const auto& write : writes) {
-            if (write.second <= write.first) continue;
             if (write.second <= hullBegin || hullEnd <= write.first) continue;
-            if (std::any_of(reads.begin(), reads.end(), [&write](const Range& read) { return read.first < read.second && read.first < write.second && write.first < read.second; })) return true;
-        }
-        return false;
-    };
-    const auto overlapsQueued = [&] {
-        for (const auto& [write, count] : queuedWrites) {
-            if (write.second <= hullBegin || hullEnd <= write.first) continue;
-            if (std::any_of(reads.begin(), reads.end(), [&write](const Range& read) { return read.first < read.second && read.first < write.second && write.first < read.second; })) return true;
+            if (std::any_of(reads.begin(), reads.end(), [&write](const Range& read) { return read.first < write.second && write.first < read.second; })) return true;
         }
         return false;
     };
@@ -1177,17 +1068,7 @@ bool DrawPipeline::WrittenSince(Watch& watch, const std::vector<Range>& reads) {
         Watch& watch;
         ~Unpin() { queue.unpinWatch(watch); }
     } unpin{*this, watch};
-    if (QueuedWriteBlocks() && queuedWriteBlocksClear(reads)) {
-        queuedBlocksAnswered.fetch_add(1, std::memory_order_relaxed);
-        if (VerifyQueuedWriteBlocks()) {
-            if (std::any_of(items.begin(), items.end(), [&](const Item& item) { return overlaps(item.writes); })) {
-                throw std::runtime_error("APS5_VERIFY_QUEUED_WRITE_BLOCKS: the queued write blocks answered no overlap in WrittenSince, but a queued item writes the reads");
-            }
-            queuedBlocksVerified.fetch_add(1, std::memory_order_relaxed);
-        }
-    } else if (overlapsQueued()) {
-        return true;
-    }
+    if (std::any_of(items.begin(), items.end(), [&](const Item& item) { return overlaps(item.writes); })) return true;
     const auto retiredNow = retiredItems.load(std::memory_order_relaxed);
     if (retiredNow == watch.retired) return false;
     const auto since = retiredNow - watch.retired;
@@ -1209,44 +1090,18 @@ bool DrawPipeline::Busy() const {
 bool DrawPipeline::OverlapsAny(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     if (DrawFinisher::Overlap() && DrawFinisher::Get().PendingOverlapsAny(ranges)) return true;
     std::lock_guard lock(mutex);
-    if (QueuedWriteBlocks() && queuedWriteBlocksClear(ranges)) {
-        queuedBlocksAnswered.fetch_add(1, std::memory_order_relaxed);
-        if (!VerifyQueuedWriteBlocks()) return false;
-        for (const auto& [range, count] : queuedWrites) {
-            for (const auto& [address, end] : ranges) {
-                if (address < end && address < range.second && range.first < end) {
-                    throw std::runtime_error("APS5_VERIFY_QUEUED_WRITE_BLOCKS: the queued write blocks answered no overlap, but a queued write overlaps the ranges");
-                }
-            }
-        }
-        queuedBlocksVerified.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
     for (const auto& [range, count] : queuedWrites) {
         for (const auto& [address, end] : ranges) {
-            if (address < end && address < range.second && range.first < end) return true;
+            if (address < range.second && range.first < end) return true;
         }
     }
     return false;
 }
 
 bool DrawPipeline::Overlaps(std::uint64_t address, std::size_t bytes) {
-    if (bytes == 0) return false;
     const auto end = address + bytes;
     if (DrawFinisher::Overlap() && DrawFinisher::Get().PendingOverlaps(address, end)) return true;
-    const std::array<Range, 1> ranges{Range{address, end}};
     std::lock_guard lock(mutex);
-    if (QueuedWriteBlocks() && queuedWriteBlocksClear(ranges)) {
-        queuedBlocksAnswered.fetch_add(1, std::memory_order_relaxed);
-        if (!VerifyQueuedWriteBlocks()) return false;
-        for (const auto& [range, count] : queuedWrites) {
-            if (address < range.second && range.first < end) {
-                throw std::runtime_error("APS5_VERIFY_QUEUED_WRITE_BLOCKS: the queued write blocks answered no overlap, but a queued write overlaps the range");
-            }
-        }
-        queuedBlocksVerified.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
     for (const auto& [range, count] : queuedWrites) {
         if (address < range.second && range.first < end) return true;
     }

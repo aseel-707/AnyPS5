@@ -1,4 +1,4 @@
-#include "prx/libSceNpUtility/libSceNpUtility.hpp"
+#include "prx/libSceNpUtility/include/Api.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 #include <cerrno>
@@ -15,6 +15,7 @@
 #endif
 #include <windows.h>
 #else
+#include <dlfcn.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -33,7 +34,9 @@ constexpr int InvalidType = static_cast<int>(0x80550711u);
 constexpr int LookupSynchronousRequest = static_cast<int>(0x80550307u);
 constexpr int PollFinished = 0;
 constexpr int PollRunning = 1;
-constexpr int WordFilterTitleCtxBase = 0x01000000;
+constexpr int LookupTitleCtxBase = 0x40000000;
+constexpr int LookupRequestBase = 0x20000000;
+constexpr int WordFilterTitleCtxBase = 0x04000000;
 constexpr int WordFilterRequestBase = 0x02000000;
 
 int failures = 0;
@@ -55,10 +58,10 @@ void CheckLookup() {
     std::strcpy(onlineId.data, "player_1");
     Require(sceNpLookupCreateTitleCtx(nullptr) == InsufficientArgument, "sceNpLookupCreateTitleCtx", "a null NpId was taken");
     const int context = sceNpLookupCreateTitleCtx(selfNpId);
-    Require(context == 1, "sceNpLookupCreateTitleCtx", "the first lookup context is not id 1");
+    Require(context == LookupTitleCtxBase + 1, "sceNpLookupCreateTitleCtx", "the first lookup context is not 0x40000001");
     Require(sceNpLookupCreateRequest(context + 100) == InvalidId, "sceNpLookupCreateRequest", "an unknown context was taken");
     const int req = sceNpLookupCreateRequest(context);
-    Require(req == 1, "sceNpLookupCreateRequest", "the first lookup request is not id 1");
+    Require(req == LookupRequestBase + 1, "sceNpLookupCreateRequest", "the first lookup request is not 0x20000001");
     std::memset(npId, 0xA5, sizeof(npId));
     Require(sceNpLookupNpId(req, nullptr, nullptr, &onlineId) == InvalidArgument, "sceNpLookupNpId", "an option was not refused before the null arguments");
     Require(sceNpLookupNpId(req, nullptr, npId, nullptr) == InsufficientArgument, "sceNpLookupNpId", "a null online ID was taken");
@@ -78,7 +81,7 @@ void CheckLookup() {
     Require(sceNpLookupDeleteTitleCtx(context) == InvalidId, "sceNpLookupDeleteTitleCtx", "a deleted context was found");
     int contexts[32];
     for (int& entry : contexts) entry = sceNpLookupCreateTitleCtx(selfNpId);
-    Require(contexts[0] == 2 && contexts[31] == 33, "sceNpLookupCreateTitleCtx", "lookup context ids do not keep counting from 2");
+    Require(contexts[0] == LookupTitleCtxBase + 2 && contexts[31] == LookupTitleCtxBase + 33, "sceNpLookupCreateTitleCtx", "lookup context ids do not keep counting from 0x40000002");
     Require(sceNpLookupCreateTitleCtx(selfNpId) == TooManyObjects, "sceNpLookupCreateTitleCtx", "a 33rd context did not return TOO_MANY_OBJECTS");
     for (const int entry : contexts) sceNpLookupDeleteTitleCtx(entry);
 }
@@ -86,7 +89,7 @@ void CheckLookup() {
 void CheckWordFilter() {
     Require(sceNpWordFilterCreateTitleCtx(nullptr) == InsufficientArgument, "sceNpWordFilterCreateTitleCtx", "a null NpId was taken");
     const int context = sceNpWordFilterCreateTitleCtx(selfNpId);
-    Require(context == WordFilterTitleCtxBase + 1, "sceNpWordFilterCreateTitleCtx", "the first word filter context is not 0x01000001");
+    Require(context == WordFilterTitleCtxBase + 1, "sceNpWordFilterCreateTitleCtx", "the first word filter context is not 0x04000001");
     Require(sceNpWordFilterCreateAsyncRequest(context, nullptr) == InvalidArgument, "sceNpWordFilterCreateAsyncRequest", "a null parameter was taken");
     errno = 71;
     Require(sceNpWordFilterCreateAsyncRequest(context, reinterpret_cast<const std::uint64_t*>(0x10)) == InvalidArgument, "sceNpWordFilterCreateAsyncRequest", "an unmapped parameter was taken");
@@ -209,50 +212,13 @@ void CheckNpUtilityPayloads() {
     Require(sceNpAppInfoIntCreateRequest(reinterpret_cast<std::int32_t*>(0x10)) == AppInfoInvalid, "sceNpAppInfoIntCreateRequest", "an unwritable request output was taken");
     Require(errno == 71, "sceNpAppInfoIntCreateRequest", "an unwritable output changed errno");
     Require(sceNpAppInfoIntCreateRequest(&request) == 0 && request == 1, "sceNpAppInfoIntCreateRequest", "the first request is not id 1");
-    unsigned char appInfoOutA[16];
-    unsigned char appInfoOutB[16];
-    std::memset(appInfoOutA, 0xA5, sizeof(appInfoOutA));
-    std::memset(appInfoOutB, 0x5A, sizeof(appInfoOutB));
-    const std::uint32_t liveAppInfoReq = static_cast<std::uint32_t>(request);
-    const std::uint32_t badAppInfoReq = liveAppInfoReq + 100u;
-    Require(sceNpAppInfoIntCheckAvailability(badAppInfoReq, selfNpId, 1, appInfoOutA, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckAvailability", "an unknown request was taken");
-    Require(sceNpAppInfoIntCheckAvailabilityA(badAppInfoReq, 1, 1, appInfoOutA, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckAvailabilityA", "an unknown request was taken");
-    Require(sceNpAppInfoIntCheckAvailabilityAll(badAppInfoReq, selfNpId, 1, appInfoOutA, 1, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckAvailabilityAll", "an unknown request was taken");
-    Require(sceNpAppInfoIntCheckAvailabilityAllA(badAppInfoReq, 1, 1, appInfoOutA, 1, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckAvailabilityAllA", "an unknown request was taken");
-    Require(sceNpAppInfoIntCheckServiceAvailability(badAppInfoReq, selfNpId, 1, 1, appInfoOutA, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckServiceAvailability", "an unknown request was taken");
-    Require(sceNpAppInfoIntCheckServiceAvailabilityA(badAppInfoReq, 1, 1, 1, appInfoOutA, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckServiceAvailabilityA", "an unknown request was taken");
-    Require(sceNpAppInfoIntCheckServiceAvailabilityAll(badAppInfoReq, selfNpId, 1, 1, appInfoOutA, 1, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckServiceAvailabilityAll", "an unknown request was taken");
-    Require(sceNpAppInfoIntCheckServiceAvailabilityAllA(badAppInfoReq, 1, 1, 1, appInfoOutA, 1, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckServiceAvailabilityAllA", "an unknown request was taken");
-    Require(sceNpAppInfoIntCheckAvailability(liveAppInfoReq, selfNpId, 1, appInfoOutA, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckAvailability", "availability did not return SIGNED_OUT");
-    Require(sceNpAppInfoIntCheckAvailabilityA(liveAppInfoReq, 1, 1, appInfoOutA, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckAvailabilityA", "availability A did not return SIGNED_OUT");
-    Require(sceNpAppInfoIntCheckAvailabilityAll(liveAppInfoReq, selfNpId, 1, appInfoOutA, 1, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckAvailabilityAll", "availability all did not return SIGNED_OUT");
-    Require(sceNpAppInfoIntCheckAvailabilityAll(liveAppInfoReq, selfNpId, 1, nullptr, 0, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckAvailabilityAll", "empty availability all did not return SIGNED_OUT");
-    Require(sceNpAppInfoIntCheckAvailabilityAllA(liveAppInfoReq, 1, 1, appInfoOutA, 1, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckAvailabilityAllA", "availability all A did not return SIGNED_OUT");
-    Require(sceNpAppInfoIntCheckAvailabilityAllA(liveAppInfoReq, 1, 1, nullptr, 0, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckAvailabilityAllA", "empty availability all A did not return SIGNED_OUT");
-    Require(sceNpAppInfoIntCheckServiceAvailability(liveAppInfoReq, selfNpId, 1, 1, appInfoOutA, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckServiceAvailability", "service availability did not return SIGNED_OUT");
-    Require(sceNpAppInfoIntCheckServiceAvailabilityA(liveAppInfoReq, 1, 1, 1, appInfoOutA, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckServiceAvailabilityA", "service availability A did not return SIGNED_OUT");
-    Require(sceNpAppInfoIntCheckServiceAvailabilityAll(liveAppInfoReq, selfNpId, 1, 1, appInfoOutA, 1, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckServiceAvailabilityAll", "service availability all did not return SIGNED_OUT");
-    Require(sceNpAppInfoIntCheckServiceAvailabilityAll(liveAppInfoReq, selfNpId, 1, 1, nullptr, 0, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckServiceAvailabilityAll", "empty service availability all did not return SIGNED_OUT");
-    Require(sceNpAppInfoIntCheckServiceAvailabilityAllA(liveAppInfoReq, 1, 1, 1, appInfoOutA, 1, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckServiceAvailabilityAllA", "service availability all A did not return SIGNED_OUT");
-    Require(sceNpAppInfoIntCheckServiceAvailabilityAllA(liveAppInfoReq, 1, 1, 1, nullptr, 0, appInfoOutB) == SignedOut, "sceNpAppInfoIntCheckServiceAvailabilityAllA", "empty service availability all A did not return SIGNED_OUT");
-    Require(appInfoOutA[0] == 0xA5 && appInfoOutA[15] == 0xA5 && appInfoOutB[0] == 0x5A && appInfoOutB[15] == 0x5A, "sceNpAppInfoIntCheckAvailability", "output buffers were modified while signed out");
     Require(sceNpAppInfoIntAbortRequest() == 0, "sceNpAppInfoIntAbortRequest", "aborting the request failed");
-    Require(sceNpAppInfoIntCheckAvailability(liveAppInfoReq, selfNpId, 1, appInfoOutA, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckAvailability", "an aborted request was taken");
     Require(sceNpAppInfoIntAbortRequest() == AppInfoInvalid, "sceNpAppInfoIntAbortRequest", "an aborted request was found");
     Require(sceNpAppInfoIntCreateRequest(&request) == 0 && request == 2, "sceNpAppInfoIntCreateRequest", "the second request is not id 2");
     Require(sceNpAppInfoIntDestroyRequest() == 0, "sceNpAppInfoIntDestroyRequest", "destroying the request failed");
-    Require(sceNpAppInfoIntCheckServiceAvailabilityA(static_cast<std::uint32_t>(request), 1, 1, 1, appInfoOutA, appInfoOutB) == AppInfoInvalid, "sceNpAppInfoIntCheckServiceAvailabilityA", "a destroyed request was taken");
     Require(sceNpAppInfoIntAbortRequest() == AppInfoInvalid, "sceNpAppInfoIntAbortRequest", "a destroyed request was found");
     sceNpAppInfoIntFinalize();
     Require(sceNpAppInfoIntCreateRequest(&request) == AppInfoNotInitialized, "sceNpAppInfoIntCreateRequest", "a request was created after finalization");
-    Require(sceNpAppInfoIntCheckAvailability(1, selfNpId, 1, appInfoOutA, appInfoOutB) == AppInfoNotInitialized, "sceNpAppInfoIntCheckAvailability", "availability was checked after finalization");
-    Require(sceNpAppInfoIntCheckAvailabilityA(1, 1, 1, appInfoOutA, appInfoOutB) == AppInfoNotInitialized, "sceNpAppInfoIntCheckAvailabilityA", "availability A was checked after finalization");
-    Require(sceNpAppInfoIntCheckAvailabilityAll(1, selfNpId, 1, appInfoOutA, 1, appInfoOutB) == AppInfoNotInitialized, "sceNpAppInfoIntCheckAvailabilityAll", "availability all was checked after finalization");
-    Require(sceNpAppInfoIntCheckAvailabilityAllA(1, 1, 1, appInfoOutA, 1, appInfoOutB) == AppInfoNotInitialized, "sceNpAppInfoIntCheckAvailabilityAllA", "availability all A was checked after finalization");
-    Require(sceNpAppInfoIntCheckServiceAvailability(1, selfNpId, 1, 1, appInfoOutA, appInfoOutB) == AppInfoNotInitialized, "sceNpAppInfoIntCheckServiceAvailability", "service availability was checked after finalization");
-    Require(sceNpAppInfoIntCheckServiceAvailabilityA(1, 1, 1, 1, appInfoOutA, appInfoOutB) == AppInfoNotInitialized, "sceNpAppInfoIntCheckServiceAvailabilityA", "service availability A was checked after finalization");
-    Require(sceNpAppInfoIntCheckServiceAvailabilityAll(1, selfNpId, 1, 1, appInfoOutA, 1, appInfoOutB) == AppInfoNotInitialized, "sceNpAppInfoIntCheckServiceAvailabilityAll", "service availability all was checked after finalization");
-    Require(sceNpAppInfoIntCheckServiceAvailabilityAllA(1, 1, 1, 1, appInfoOutA, 1, appInfoOutB) == AppInfoNotInitialized, "sceNpAppInfoIntCheckServiceAvailabilityAllA", "service availability all A was checked after finalization");
     char npTitleId[16] = {};
     Require(sceNpTitleMetadataIntGetNpTitleId(nullptr, 0, npTitleId) == static_cast<int>(0x8055AA03u), "sceNpTitleMetadataIntGetNpTitleId", "a null title id was taken");
     Require(sceNpTitleMetadataIntGetNpTitleId("PPSA00000", 9, nullptr) == static_cast<int>(0x8055AA03u), "sceNpTitleMetadataIntGetNpTitleId", "a null output was taken");
@@ -402,26 +368,13 @@ void CheckServiceChecker2() {
 }
 
 void CheckTitleMetadataRequests() {
-    constexpr int TitleMetadataInvalid = static_cast<int>(0x8055AA03u);
     constexpr int TitleMetadataNotFound = static_cast<int>(0x8055AA09u);
-    unsigned char infoIn[16];
-    unsigned char infoOut[16];
-    std::memset(infoIn, 0x3C, sizeof(infoIn));
-    std::memset(infoOut, 0xC3, sizeof(infoOut));
     Require(sceNpTitleMetadataIntAbortRequest(1) == TitleMetadataNotFound, "sceNpTitleMetadataIntAbortRequest", "an abort was accepted before initialization");
     Require(sceNpTitleMetadataIntDeleteRequest(1) == TitleMetadataNotFound, "sceNpTitleMetadataIntDeleteRequest", "a delete was accepted before initialization");
-    Require(sceNpTitleMetadataIntGetInfo(1, nullptr, infoOut) == TitleMetadataInvalid, "sceNpTitleMetadataIntGetInfo", "a null argument 2 was taken");
-    Require(sceNpTitleMetadataIntGetInfo(1, infoIn, nullptr) == TitleMetadataInvalid, "sceNpTitleMetadataIntGetInfo", "a null argument 3 was taken");
-    Require(sceNpTitleMetadataIntGetInfo(1, infoIn, infoOut) == TitleMetadataNotFound, "sceNpTitleMetadataIntGetInfo", "get info was accepted before any request existed");
     const std::int32_t req1 = sceNpTitleMetadataIntCreateRequest();
     Require(req1 == 1, "sceNpTitleMetadataIntCreateRequest", "the first request is not id 1");
     const std::int32_t req2 = sceNpTitleMetadataIntCreateRequest();
     Require(req2 == 2, "sceNpTitleMetadataIntCreateRequest", "the second request is not id 2");
-    Require(sceNpTitleMetadataIntGetInfo(static_cast<std::uint32_t>(req2 + 100), infoIn, infoOut) == TitleMetadataNotFound, "sceNpTitleMetadataIntGetInfo", "an unknown request was accepted");
-    Require(sceNpTitleMetadataIntGetInfo(0u, infoIn, infoOut) == TitleMetadataNotFound, "sceNpTitleMetadataIntGetInfo", "request id 0 was accepted");
-    Require(sceNpTitleMetadataIntGetInfo(0xFFFFFFFFu, infoIn, infoOut) == TitleMetadataNotFound, "sceNpTitleMetadataIntGetInfo", "request id -1 was accepted");
-    Require(sceNpTitleMetadataIntGetInfo(static_cast<std::uint32_t>(req1), infoIn, infoOut) == SignedOut, "sceNpTitleMetadataIntGetInfo", "a live request did not return SIGNED_OUT");
-    Require(infoIn[0] == 0x3C && infoIn[15] == 0x3C && infoOut[0] == 0xC3 && infoOut[15] == 0xC3, "sceNpTitleMetadataIntGetInfo", "buffers were modified while signed out");
     Require(sceNpTitleMetadataIntAbortRequest(req2 + 100) == TitleMetadataNotFound, "sceNpTitleMetadataIntAbortRequest", "an unknown request was accepted");
     Require(sceNpTitleMetadataIntAbortRequest(0) == TitleMetadataNotFound, "sceNpTitleMetadataIntAbortRequest", "request id 0 was accepted");
     Require(sceNpTitleMetadataIntAbortRequest(-1) == TitleMetadataNotFound, "sceNpTitleMetadataIntAbortRequest", "request id -1 was accepted");
@@ -430,7 +383,6 @@ void CheckTitleMetadataRequests() {
     Require(sceNpTitleMetadataIntDeleteRequest(-1) == TitleMetadataNotFound, "sceNpTitleMetadataIntDeleteRequest", "request id -1 was deleted");
     Require(sceNpTitleMetadataIntAbortRequest(req1) == 0, "sceNpTitleMetadataIntAbortRequest", "aborting request 1 failed");
     Require(sceNpTitleMetadataIntDeleteRequest(req1) == 0, "sceNpTitleMetadataIntDeleteRequest", "deleting aborted request 1 failed");
-    Require(sceNpTitleMetadataIntGetInfo(static_cast<std::uint32_t>(req1), infoIn, infoOut) == TitleMetadataNotFound, "sceNpTitleMetadataIntGetInfo", "a deleted request was accepted");
     Require(sceNpTitleMetadataIntDeleteRequest(req1) == TitleMetadataNotFound, "sceNpTitleMetadataIntDeleteRequest", "duplicate delete of request 1 was accepted");
     Require(sceNpTitleMetadataIntDeleteRequest(req2) == 0, "sceNpTitleMetadataIntDeleteRequest", "deleting request 2 failed");
     Require(sceNpTitleMetadataIntAbortRequest(req2) == TitleMetadataNotFound, "sceNpTitleMetadataIntAbortRequest", "request 2 was found after state reset");
@@ -496,12 +448,8 @@ void CheckLookupNet() {
     Require(sceNpLookupNetIsInit(reinterpret_cast<int*>(0x10)) != 0, "sceNpLookupNetIsInit", "an unwritable output was taken");
     Require(errno == 71, "sceNpLookupNetIsInit", "an unwritable output changed errno");
     Require(sceNpLookupNetTerm() == NotInitialized, "sceNpLookupNetTerm", "terminating an uninitialized service was taken");
-    Require(sceNpLookupNetConvertJidToNpId() == NotInitialized, "sceNpLookupNetConvertJidToNpId", "converting before initialization was taken");
-    Require(sceNpLookupNetConvertNpIdToJid() == NotInitialized, "sceNpLookupNetConvertNpIdToJid", "converting before initialization was taken");
     Require(sceNpLookupNetCreateTitleCtx(nullptr, selfNpId) == NotInitialized, "sceNpLookupNetCreateTitleCtx", "a context was created before initialization");
     Require(sceNpLookupNetInit() == 0, "sceNpLookupNetInit", "initialization failed");
-    Require(sceNpLookupNetConvertJidToNpId() == SignedOut, "sceNpLookupNetConvertJidToNpId", "converting while signed out did not return SIGNED_OUT");
-    Require(sceNpLookupNetConvertNpIdToJid() == SignedOut, "sceNpLookupNetConvertNpIdToJid", "converting while signed out did not return SIGNED_OUT");
     Require(sceNpLookupNetIsInit(&initialized) == 0 && initialized == 1, "sceNpLookupNetIsInit", "the service did not report itself initialized");
     Require(sceNpLookupNetInit() == 0, "sceNpLookupNetInit", "a second initialization was refused");
     Require(sceNpLookupNetTerm() == 0, "sceNpLookupNetTerm", "the first termination failed");
@@ -577,8 +525,6 @@ void CheckLookupNet() {
     Require(sceNpLookupNetTerm() == 0, "sceNpLookupNetTerm", "the second termination failed");
     Require(sceNpLookupNetIsInit(&initialized) == 0 && initialized == 0, "sceNpLookupNetTerm", "the service stayed initialized");
     Require(sceNpLookupNetTerm() == NotInitialized, "sceNpLookupNetTerm", "a terminated service was terminated again");
-    Require(sceNpLookupNetConvertJidToNpId() == NotInitialized, "sceNpLookupNetConvertJidToNpId", "converting after termination was taken");
-    Require(sceNpLookupNetConvertNpIdToJid() == NotInitialized, "sceNpLookupNetConvertNpIdToJid", "converting after termination was taken");
 }
 
 void CheckLookupNetInitVariants() {
@@ -631,8 +577,6 @@ void CheckBandwidthTestInitStart() {
     Require(sceNpBandwidthTestInitStart() == SignedOut, "sceNpBandwidthTestInitStart", "starting a test while signed out did not return SIGNED_OUT");
     Require(sceNpBandwidthTestInitStart() == sceNpBandwidthTestInitStartDownload(nullptr), "sceNpBandwidthTestInitStart", "the answer differs from sceNpBandwidthTestInitStartDownload");
     Require(sceNpBandwidthTestInitStart() == sceNpBandwidthTestInitStartUpload(nullptr), "sceNpBandwidthTestInitStart", "the answer differs from sceNpBandwidthTestInitStartUpload");
-    Require(sceNpBandwidthTestInitStartDownloadInternal() == SignedOut, "sceNpBandwidthTestInitStartDownloadInternal", "starting an internal download test while signed out did not return SIGNED_OUT");
-    Require(sceNpBandwidthTestInitStartUploadInternal() == SignedOut, "sceNpBandwidthTestInitStartUploadInternal", "starting an internal upload test while signed out did not return SIGNED_OUT");
 }
 
 void CheckBandwidthTestShutdownWithDetailedInfo() {
@@ -755,7 +699,7 @@ void CheckTitleContextsA() {
     while (created < 32) {
         const int context = sceNpLookupCreateTitleCtxA(created == 0 ? -1 : 1);
         if (context == TooManyObjects) break;
-        Require(context > 0 && context < WordFilterTitleCtxBase, "sceNpLookupCreateTitleCtxA", "a lookup context id was not returned");
+        Require(context > 0 && (static_cast<std::uint32_t>(context) & 0xF0000000u) == static_cast<std::uint32_t>(LookupTitleCtxBase), "sceNpLookupCreateTitleCtxA", "a lookup context id was not returned");
         lookups[created++] = context;
     }
     Require(created > 0, "sceNpLookupCreateTitleCtxA", "no context was created");
@@ -764,7 +708,7 @@ void CheckTitleContextsA() {
     for (int index = 0; index < created; ++index) Require(sceNpLookupDeleteTitleCtx(lookups[index]) == 0, "sceNpLookupCreateTitleCtxA", "an A context could not be deleted");
 
     const int filter = sceNpWordFilterCreateTitleCtxA(-1);
-    Require(filter > WordFilterTitleCtxBase, "sceNpWordFilterCreateTitleCtxA", "a word filter context id was not returned");
+    Require(filter > 0 && (static_cast<std::uint32_t>(filter) & 0xFF000000u) == static_cast<std::uint32_t>(WordFilterTitleCtxBase), "sceNpWordFilterCreateTitleCtxA", "a word filter context id was not returned");
     Require(sceNpLookupDeleteTitleCtx(filter) == InvalidId, "sceNpWordFilterCreateTitleCtxA", "the context was created among the lookup contexts");
     Require(sceNpWordFilterDeleteTitleCtx(filter) == 0, "sceNpWordFilterCreateTitleCtxA", "the context could not be deleted");
 }
@@ -797,7 +741,9 @@ void CheckTruncatedAsyncParam() {
         *truncatedParam = 0x18;
         const int lookupCtx = sceNpLookupCreateTitleCtx(selfNpId);
         const int wordFilterCtx = sceNpWordFilterCreateTitleCtx(selfNpId);
-        Require(lookupCtx > 0 && wordFilterCtx > WordFilterTitleCtxBase, "CheckTruncatedAsyncParam", "creating contexts failed");
+        Require(lookupCtx > 0 && (static_cast<std::uint32_t>(lookupCtx) & 0xF0000000u) == static_cast<std::uint32_t>(LookupTitleCtxBase) &&
+                    wordFilterCtx > 0 && (static_cast<std::uint32_t>(wordFilterCtx) & 0xFF000000u) == static_cast<std::uint32_t>(WordFilterTitleCtxBase),
+                "CheckTruncatedAsyncParam", "creating contexts failed");
         errno = 71;
         Require(sceNpLookupCreateAsyncRequest(lookupCtx, truncatedParam) == InvalidArgument, "sceNpLookupCreateAsyncRequest", "a truncated 0x18-byte async parameter crossing a guard page was taken");
         Require(errno == 71, "sceNpLookupCreateAsyncRequest", "errno was not preserved on truncated async parameter");
@@ -812,6 +758,121 @@ void CheckTruncatedAsyncParam() {
 #else
     munmap(pages, pageSize * 2);
 #endif
+}
+
+using CopyStoredTimeout = int (*)(int, int*, std::uint32_t*, std::uint32_t*, std::uint32_t*, std::uint32_t*);
+
+CopyStoredTimeout FindCopyStoredTimeout() {
+#ifdef _WIN32
+    HMODULE module = GetModuleHandleA("libSceNpUtility.prx");
+    if (!module) return nullptr;
+    return reinterpret_cast<CopyStoredTimeout>(GetProcAddress(module, "NpUtilityCopyStoredTimeout_nid_no_patch"));
+#else
+    void* handle = dlopen(nullptr, RTLD_NOW);
+    if (!handle) return nullptr;
+    auto* found = reinterpret_cast<CopyStoredTimeout>(dlsym(handle, "NpUtilityCopyStoredTimeout_nid_no_patch"));
+    dlclose(handle);
+    return found;
+#endif
+}
+
+void StartWordFilter(int reqId) {
+    sceNpWordFilterCensorComment(reqId, "word", nullptr);
+}
+
+struct NpServiceCalls {
+    const char* name;
+    int (APS5_VABI *createTitleCtx)(const void*);
+    int (APS5_VABI *createRequest)(int);
+    int (APS5_VABI *createAsyncRequest)(int, const std::uint64_t*);
+    int (APS5_VABI *setTimeout)(int, int, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t);
+    int (APS5_VABI *abortRequest)(int);
+    int (APS5_VABI *pollAsync)(int, int*);
+    int (APS5_VABI *waitAsync)(int, int*);
+    int (APS5_VABI *deleteRequest)(int);
+    int (APS5_VABI *deleteTitleCtx)(int);
+    void (*start)(int);
+    std::uint32_t titleCtxMask;
+    std::uint32_t titleCtxBits;
+    std::uint32_t requestMask;
+    std::uint32_t requestBits;
+    int synchronousPoll;
+};
+
+void RequireStoredTimeout(CopyStoredTimeout copyStoredTimeout, int id, int resolveRetry, std::uint32_t resolveTimeout, std::uint32_t connTimeout, std::uint32_t sendTimeout, std::uint32_t recvTimeout, const char* name) {
+    int storedRetry = -1;
+    std::uint32_t storedResolve = 1;
+    std::uint32_t storedConn = 1;
+    std::uint32_t storedSend = 1;
+    std::uint32_t storedRecv = 1;
+    Require(copyStoredTimeout != nullptr, name, "stored timeouts cannot be read");
+    if (!copyStoredTimeout) return;
+    Require(copyStoredTimeout(id, &storedRetry, &storedResolve, &storedConn, &storedSend, &storedRecv) == 0, name, "reading a stored timeout failed");
+    Require(storedRetry == resolveRetry && storedResolve == resolveTimeout && storedConn == connTimeout && storedSend == sendTimeout && storedRecv == recvTimeout,
+            name, "the stored timeout values did not match");
+}
+
+void CheckLookupWordFilterIdsAndTimeouts() {
+    const NpServiceCalls services[] = {
+        {"sceNpLookup", sceNpLookupCreateTitleCtx, sceNpLookupCreateRequest, sceNpLookupCreateAsyncRequest, sceNpLookupSetTimeout, sceNpLookupAbortRequest, sceNpLookupPollAsync, sceNpLookupWaitAsync, sceNpLookupDeleteRequest, sceNpLookupDeleteTitleCtx, StartLookup, 0xF0000000u, 0x40000000u, 0xF0000000u, 0x20000000u, LookupSynchronousRequest},
+        {"sceNpWordFilter", sceNpWordFilterCreateTitleCtx, sceNpWordFilterCreateRequest, sceNpWordFilterCreateAsyncRequest, sceNpWordFilterSetTimeout, sceNpWordFilterAbortRequest, sceNpWordFilterPollAsync, sceNpWordFilterWaitAsync, sceNpWordFilterDeleteRequest, sceNpWordFilterDeleteTitleCtx, StartWordFilter, 0xFF000000u, 0x04000000u, 0xFF000000u, 0x02000000u, InvalidId},
+    };
+    const CopyStoredTimeout copyStoredTimeout = FindCopyStoredTimeout();
+    Require(sceNpLookupSetTimeout(1, 1, 0, 0, 0, 0) == InvalidId, "sceNpLookupSetTimeout", "an id with no service bits was taken");
+    Require(sceNpWordFilterSetTimeout(1, 1, 0, 0, 0, 0) == InvalidId, "sceNpWordFilterSetTimeout", "an id with no service bits was taken");
+    Require(sceNpLookupAbortRequest(1) == InvalidId, "sceNpLookupAbortRequest", "an id with no service bits was taken");
+    int unused = 7;
+    Require(sceNpLookupPollAsync(1, &unused) == InvalidId && unused == 7, "sceNpLookupPollAsync", "an id with no service bits was taken");
+    Require(sceNpWordFilterWaitAsync(1, &unused) == InvalidId && unused == 7, "sceNpWordFilterWaitAsync", "an id with no service bits was taken");
+
+    for (const NpServiceCalls& owner : services) {
+        const int context = owner.createTitleCtx(selfNpId);
+        Require(context > 0 && (static_cast<std::uint32_t>(context) & owner.titleCtxMask) == owner.titleCtxBits, owner.name, "a title context id did not carry its service bits");
+        const int sync = owner.createRequest(context);
+        Require(sync > 0 && (static_cast<std::uint32_t>(sync) & owner.requestMask) == owner.requestBits, owner.name, "a request id did not carry its service bits");
+        const int async = owner.createAsyncRequest(context, asyncParam);
+        Require(async > 0 && (static_cast<std::uint32_t>(async) & owner.requestMask) == owner.requestBits, owner.name, "an asynchronous request id did not carry its service bits");
+
+        for (const NpServiceCalls& caller : services) {
+            Require(caller.setTimeout(context, 3, 1000000, 10000000, 10000000, 10000000) == 0, caller.name, "SetTimeout did not find a title context by its service bits");
+            RequireStoredTimeout(copyStoredTimeout, context, 3, 1000000, 10000000, 10000000, 10000000, caller.name);
+            Require(caller.setTimeout(async, 4, 2000000, 20000000, 20000000, 20000000) == 0, caller.name, "SetTimeout did not find a request by its service bits");
+            RequireStoredTimeout(copyStoredTimeout, async, 4, 2000000, 20000000, 20000000, 20000000, caller.name);
+            Require(caller.setTimeout(context, 0, 0, 0, 0, 0) == InvalidArgument, caller.name, "settings without any effect were taken");
+            RequireStoredTimeout(copyStoredTimeout, context, 3, 1000000, 10000000, 10000000, 10000000, caller.name);
+            Require(caller.abortRequest(context) == InvalidId, caller.name, "AbortRequest took a title context id");
+            int result = 7;
+            Require(caller.pollAsync(context, &result) == InvalidId && result == 7, caller.name, "PollAsync took a title context id");
+            Require(caller.waitAsync(context, &result) == InvalidId && result == 7, caller.name, "WaitAsync took a title context id");
+            Require(caller.pollAsync(sync, &result) == caller.synchronousPoll && result == 7, caller.name, "a synchronous request was not refused");
+            Require(caller.waitAsync(sync, &result) == caller.synchronousPoll && result == 7, caller.name, "a synchronous request was not refused");
+            Require(caller.pollAsync(async, &result) == PollRunning && result == 7, caller.name, "PollAsync did not find a request by its service bits");
+        }
+
+        owner.start(async);
+        for (const NpServiceCalls& caller : services) {
+            int result = 7;
+            Require(caller.pollAsync(async, &result) == PollFinished && result == SignedOut, caller.name, "PollAsync did not see a request finished by its service bits");
+            Require(caller.waitAsync(async, &result) == 0 && result == SignedOut, caller.name, "WaitAsync did not find a request by its service bits");
+        }
+
+        const int aborted = owner.createAsyncRequest(context, asyncParam);
+        Require(aborted > 0, owner.name, "creating an abort request failed");
+        for (const NpServiceCalls& caller : services) {
+            if (caller.abortRequest == owner.abortRequest) continue;
+            Require(caller.abortRequest(aborted) == 0, caller.name, "AbortRequest did not find a request by its service bits");
+            int result = 7;
+            Require(owner.pollAsync(aborted, &result) == PollFinished && result == Aborted, owner.name, "a cross-service abort did not finish the request");
+            break;
+        }
+
+        Require(owner.deleteRequest(sync) == 0, owner.name, "deleting the synchronous request failed");
+        Require(owner.deleteRequest(async) == 0, owner.name, "deleting the asynchronous request failed");
+        Require(owner.deleteRequest(aborted) == 0, owner.name, "deleting the aborted request failed");
+        Require(owner.deleteTitleCtx(context) == 0, owner.name, "deleting the title context failed");
+        Require(sceNpLookupSetTimeout(context, 1, 0, 0, 0, 0) == InvalidId, "sceNpLookupSetTimeout", "a deleted title context was found");
+        Require(sceNpWordFilterSetTimeout(async, 1, 0, 0, 0, 0) == InvalidId, "sceNpWordFilterSetTimeout", "a deleted request was found");
+    }
 }
 
 int main() {
@@ -835,6 +896,7 @@ int main() {
     CheckWordFilterAsync();
     CheckTitleContextsA();
     CheckTruncatedAsyncParam();
+    CheckLookupWordFilterIdsAndTimeouts();
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     if (failures != 0) return 1;

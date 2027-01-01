@@ -185,8 +185,8 @@ int APS5_VABI sceCameraSetAppModuleFocus(std::int32_t, void*) {
 }
 
 int APS5_VABI sceCameraGetDeviceID(void) {
-    if (!Camera::IsOpen()) return SCE_CAMERA_ERROR_NOT_INIT;
-    return SCE_CAMERA_ERROR_NOT_CONNECTED;
+    if (Camera::IsOpen()) NotImplemented_nid_no_patch(__func__);
+    return SCE_CAMERA_ERROR_NOT_INIT;
 }
 
 int APS5_VABI sceCameraSetForceActivate(std::int32_t handle) {

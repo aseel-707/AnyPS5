@@ -52,7 +52,7 @@ const NidReference* FindRouteImport(const std::vector<NidReference>& nidRefs, co
 
 }
 
-RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, std::optional<std::vector<CodeRange>> dataTables, const bool preserveExecutablePreinit)
+RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, const bool lazyBinding, std::optional<std::vector<CodeRange>> dataTables, const bool preserveExecutablePreinit)
     : elfReader(std::move(elfReader))
     , syscallScanner(std::move(syscallScanner))
     , callSiteResolver(std::move(callSiteResolver))
@@ -62,6 +62,7 @@ RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::s
     , unusedFilterLevel(unusedFilterLevel)
     , progress(progress)
     , functionSymbolRoots(functionSymbolRoots)
+    , lazyBinding(lazyBinding)
     , knownDataTables(std::move(dataTables))
     , preserveExecutablePreinit(preserveExecutablePreinit)
 {
@@ -1041,6 +1042,8 @@ RelinkResult RelinkerPipeline::Relink() {
             if (ref.RelocationTypeValue == R_X86_64_JUMP_SLOT) ++remainingPltCount;
         if (remainingPltCount == 0) {
             pltCount = 0;
+        } else if (lazyBinding) {
+            throw RelinkerException("Cannot mix local, hidden or internal JUMP_SLOT relocations with imported JUMP_SLOT relocations under --lazy-binding");
         } else {
             std::uint32_t slotIndex = 0;
             for (auto& ref : dynamicRefs) {
@@ -1067,7 +1070,10 @@ RelinkResult RelinkerPipeline::Relink() {
     }
     for (const auto& ref : dynamicRefs) {
         if (!ref.Library.empty()) continue;
-        if (auto declared = Domain::DeclaredImportModule(ref.Nid, importModules, ownModules); !declared.empty()) dynSection.UnmatchedImportModules.insert(std::move(declared));
+        if (auto declared = Domain::DeclaredImportModule(ref.Nid, importModules, ownModules); !declared.empty()) {
+            dynSection.UnmatchedImports.emplace(ref.RelocationAddress, declared);
+            dynSection.UnmatchedImportModules.insert(std::move(declared));
+        }
     }
 
     for (const auto& [off, name] : exportedSymbols) {

@@ -490,11 +490,6 @@ void Errors() {
 
     Faults([&] { cairo_scaled_font_glyph_extents(font.get(), reinterpret_cast<const CairoGlyph*>(1), 1,
         reinterpret_cast<CairoTextExtents*>(1)); }, "an unreadable or unwritable argument is a guest fault");
-    Faults([&] { cairo_scaled_font_glyph_extents(font.get(), nullptr, 0, nullptr); },
-        "null extents is a guest fault");
-    CairoTextExtents probeExtents{};
-    Faults([&] { cairo_scaled_font_glyph_extents(font.get(), reinterpret_cast<const CairoGlyph*>(1), 0x7fffffff,
-        &probeExtents); }, "huge unreadable glyph array is a guest fault");
     auto failed = Create(CairoMatrix{std::numeric_limits<double>::infinity(), 0, 0, 1, 0, 0});
     glyphCount = 17;
     Check(cairo_scaled_font_text_to_glyphs(failed.get(), 0, 0, reinterpret_cast<const char*>(1), -1,

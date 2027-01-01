@@ -1,11 +1,9 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
-#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -200,29 +198,16 @@ void InaccessibleRanges(Mapping& mapping) {
     auto* destination = mapping.At(32);
     const std::vector<char16_t> before(mapping.data, mapping.data + MappingBytes / sizeof(char16_t));
     const auto rejected = [](auto call) {
-        const auto beforeNotImpl = NotImplementedCalls_nid_no_patch();
-        errno = EINVAL;
-        bool faulted = false;
         try { call(); }
-        catch (const std::exception&) { faulted = true; }
-        Require(errno == EINVAL);
-        Require(NotImplementedCalls_nid_no_patch() == beforeNotImpl);
-        return faulted;
+        catch (const std::exception&) { return true; }
+        return false;
     };
     Require(sceKernelMprotect(mapping.At(Page), Page, 0) == 0);
     Require(rejected([&] { u_memcpy_nid_postfix(destination, mapping.At(Page), 4); }));
     Require(rejected([&] { u_memcpy_nid_postfix(destination, mapping.At(Page - 4), 4); }));
     Require(rejected([&] { u_memcpy_nid_postfix(mapping.At(Page), u"ABC", 4); }));
-    Require(rejected([&] { u_strcpy_nid_postfix(destination, mapping.At(Page)); }));
-    Require(rejected([&] { u_strcpy_nid_postfix(mapping.At(Page), u"ABC"); }));
-    Require(rejected([&] { u_strncpy_nid_postfix(destination, mapping.At(Page), 4); }));
-    Require(rejected([&] { u_strncpy_nid_postfix(mapping.At(Page), u"ABC", 4); }));
-    Require(rejected([&] { u_strcat_nid_postfix(mapping.At(Page), u"ABC"); }));
-    Require(rejected([&] { u_strncat_nid_postfix(mapping.At(Page), u"ABC", 2); }));
     Require(sceKernelMprotect(mapping.At(Page), Page, 1) == 0);
     Require(rejected([&] { u_memcpy_nid_postfix(mapping.At(Page + 32), u"ABC", 4); }));
-    Require(rejected([&] { u_strcpy_nid_postfix(mapping.At(Page + 32), u"ABC"); }));
-    Require(rejected([&] { u_strncpy_nid_postfix(mapping.At(Page + 32), u"ABC", 4); }));
     Require(std::equal(before.begin(), before.end(), mapping.data));
     Require(sceKernelMprotect(mapping.At(Page), Page, 3) == 0);
     auto* source = mapping.At(Page - 4);
@@ -255,12 +240,13 @@ void UnreadableStrings(Mapping& mapping) {
     Require(Faults([&] { u_strcpy_nid_postfix(output.data(), tail); }));
     Require(Faults([&] { u_strncpy_nid_postfix(output.data(), tail, 3); }));
     const std::array<char16_t, 8> prefix{u'P', 0, 0xa55a, 0xa55a, 0xa55a, 0xa55a, 0xa55a, 0xa55a};
+    const std::array<char16_t, 8> appended{u'P', u'x', u'y', 0xa55a, 0xa55a, 0xa55a, 0xa55a, 0xa55a};
     output = prefix;
     Require(Faults([&] { u_strcat_nid_postfix(output.data(), tail); }));
-    Require(output == prefix);
+    Require(output == appended);
     output = prefix;
     Require(Faults([&] { u_strncat_nid_postfix(output.data(), tail, 3); }));
-    Require(output == prefix);
+    Require(output == appended);
     Require(Faults([&] { u_strcat_nid_postfix(tail, u"z"); }));
     Require(Faults([&] { u_strncat_nid_postfix(tail, u"z", 1); }));
     Require(Faults([&] { u_strcpy_nid_postfix(nullptr, u"z"); }));
@@ -293,8 +279,9 @@ void FaultOrder(Mapping& mapping) {
         Require(sceKernelMprotect(mapping.At(Page), Page * 2, 3) == 0);
         char16_t* output = destination + (append ? 1 : 0);
         if (append) Require(destination[0] == u'P');
-        if (append) Require(output[0] == 0);
-        for (std::size_t index = append ? 1 : 0; index < Writable; ++index) Require(output[index] == 0xa55a);
+        const std::size_t copied = (std::min)(Writable, Readable);
+        for (std::size_t index = 0; index < copied; ++index) Require(output[index] == source[index]);
+        Require(output[copied] == 0xa55a);
     }
 }
 

@@ -1,10 +1,125 @@
+/* Derived from LibreSSL 2.5.4 (openbsd 2e2c612066aa993717528a0249c15c51128d61cb): src/lib/libcrypto/x509/x509_lu.c (v 1.23);
+ * src/lib/libcrypto/x509/x509_vpm.c (v 1.15); src/lib/libcrypto/x509/by_file.c (v 1.21); src/lib/libcrypto/x509/x509_cmp.c (v 1.27);
+ * src/lib/libcrypto/stack/stack.c (v 1.19); src/lib/libcrypto/objects/obj_dat.c (v 1.39) */
+/* Copyright (C) 1995-1998 Eric Young (eay@cryptsoft.com)
+ * All rights reserved.
+ *
+ * This package is an SSL implementation written
+ * by Eric Young (eay@cryptsoft.com).
+ * The implementation was written so as to conform with Netscapes SSL.
+ *
+ * This library is free for commercial and non-commercial use as long as
+ * the following conditions are aheared to.  The following conditions
+ * apply to all code found in this distribution, be it the RC4, RSA,
+ * lhash, DES, etc., code; not just the SSL code.  The SSL documentation
+ * included with this distribution is covered by the same copyright terms
+ * except that the holder is Tim Hudson (tjh@cryptsoft.com).
+ *
+ * Copyright remains Eric Young's, and as such any Copyright notices in
+ * the code are not to be removed.
+ * If this package is used in a product, Eric Young should be given attribution
+ * as the author of the parts of the library used.
+ * This can be in the form of a textual message at program startup or
+ * in documentation (online or textual) provided with the package.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ * 3. All advertising materials mentioning features or use of this software
+ *    must display the following acknowledgement:
+ *    "This product includes cryptographic software written by
+ *     Eric Young (eay@cryptsoft.com)"
+ *    The word 'cryptographic' can be left out if the rouines from the library
+ *    being used are not cryptographic related :-).
+ * 4. If you include any Windows specific code (or a derivative thereof) from
+ *    the apps directory (application code) you must include an acknowledgement:
+ *    "This product includes software written by Tim Hudson (tjh@cryptsoft.com)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY ERIC YOUNG ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ *
+ * The licence and distribution terms for any publically available version or
+ * derivative of this code cannot be changed.  i.e. this code cannot simply be
+ * copied and put under another distribution licence
+ * [including the GNU Public Licence.]
+ */
+/* Written by Dr Stephen N Henson (steve@openssl.org) for the OpenSSL
+ * project 2000.
+ */
+/* ====================================================================
+ * Copyright (c) 2000-2005 The OpenSSL Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *
+ * 3. All advertising materials mentioning features or use of this
+ *    software must display the following acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit. (http://www.OpenSSL.org/)"
+ *
+ * 4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
+ *    endorse or promote products derived from this software without
+ *    prior written permission. For written permission, please contact
+ *    licensing@OpenSSL.org.
+ *
+ * 5. Products derived from this software may not be called "OpenSSL"
+ *    nor may "OpenSSL" appear in their names without prior written
+ *    permission of the OpenSSL Project.
+ *
+ * 6. Redistributions of any form whatsoever must retain the following
+ *    acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit (http://www.OpenSSL.org/)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
+ * EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
+ * ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ * ====================================================================
+ *
+ * This product includes cryptographic software written by Eric Young
+ * (eay@cryptsoft.com).  This product includes software written by Tim
+ * Hudson (tjh@cryptsoft.com).
+ *
+ */
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libSceLibreSsl/include/SslInternal.hpp"
-#include "prx/libSceLibreSsl/include/X509Internal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "StoreLoad.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -12,11 +127,9 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
-#include <vector>
 
 static_assert(sizeof(LibreSslX509VerifyParamId) == 56);
 static_assert(offsetof(LibreSslX509VerifyParamId, hostFlags) == 8);
@@ -45,8 +158,6 @@ static_assert(offsetof(LibreSslX509Lookup, storeContext) == 24);
 
 namespace {
 
-std::mutex storeObjectsMutex;
-
 constexpr int MinimumNodes = 4;
 constexpr int X509Library = 11;
 constexpr int AnyFunction = 0xfff;
@@ -56,6 +167,9 @@ constexpr std::uint64_t PolicyCheck = 0x80;
 constexpr std::uint64_t PolicyMask = 0x80 | 0x100 | 0x200 | 0x400;
 
 using Compare = int (APS5_VABI*)(const void*, const void*);
+
+static_assert(sizeof(LibreSslX509Object) == 16);
+static_assert(offsetof(LibreSslX509Object, data) == 8);
 
 struct Stack {
     std::int32_t num;
@@ -71,6 +185,7 @@ static_assert(offsetof(Stack, numAlloc) == 20);
 static_assert(offsetof(Stack, comp) == 24);
 
 char** Elements(const Stack* stack, const char* function);
+void Sort(Stack* stack, const char* function);
 
 const LibreSslX509* ObjectCertificate(const LibreSslX509Object* object, const char* function) {
     if (!object) throw std::invalid_argument(std::string(function) + ": null store object");
@@ -95,8 +210,14 @@ const LibreSslX509Crl& ObjectCrl(const LibreSslX509Object* object, const char* f
 const LibreSslX509Name& ObjectName(const LibreSslX509Object* object, const char* function) {
     const bool revocationList = object->type == LibreSslX509LookupCrl;
     const char* role = revocationList ? "issuer" : "subject";
-    const auto* name = static_cast<const LibreSslX509Name*>(
-        revocationList ? ObjectCrl(object, function).crl->issuer : ObjectCertificateInfo(object, function).subject);
+    const LibreSslX509Name* name = nullptr;
+    if (revocationList) {
+        const auto* info = ObjectCrl(object, function).crl;
+        if (!info) throw std::invalid_argument(std::string(function) + ": null object CRL info");
+        name = static_cast<const LibreSslX509Name*>(info->issuer);
+    } else {
+        name = static_cast<const LibreSslX509Name*>(ObjectCertificateInfo(object, function).subject);
+    }
     if (!name) throw std::invalid_argument(std::string(function) + ": null object " + role + " name");
     if (name->canonEnclen < 0)
         throw std::invalid_argument(std::string(function) + ": negative canonical encoding length");
@@ -107,14 +228,7 @@ const LibreSslX509Name& ObjectName(const LibreSslX509Object* object, const char*
 
 int CompareObjectsImpl(const LibreSslX509Object* first, const LibreSslX509Object* second, const char* function) {
     if (first->type != second->type) return first->type < second->type ? -1 : 1;
-    if (first->type == LibreSslX509LookupCrl) {
-        const LibreSslX509Crl& firstCrl = ObjectCrl(first, function);
-        const LibreSslX509Crl& secondCrl = ObjectCrl(second, function);
-        const bool firstHasInfo = firstCrl.crl != nullptr;
-        const bool secondHasInfo = secondCrl.crl != nullptr;
-        if (firstHasInfo != secondHasInfo) return firstHasInfo ? 1 : -1;
-        if (!firstHasInfo) return LibreSslX509CrlCompare_nid_no_patch(&firstCrl, &secondCrl);
-    } else if (first->type != LibreSslX509LookupX509)
+    if (first->type != LibreSslX509LookupX509 && first->type != LibreSslX509LookupCrl)
         throw std::invalid_argument(std::string(function) + ": unsupported object type");
     const auto& firstSubject = ObjectName(first, function);
     const auto& secondSubject = ObjectName(second, function);
@@ -125,13 +239,6 @@ int CompareObjectsImpl(const LibreSslX509Object* first, const LibreSslX509Object
 }
 
 bool SameCertificate(const LibreSslX509Object* first, const LibreSslX509Object* second, const char* function) {
-    if (first->type == LibreSslX509LookupCrl) {
-        const LibreSslX509Crl& firstCrl = ObjectCrl(first, function);
-        const LibreSslX509Crl& secondCrl = ObjectCrl(second, function);
-        if (firstCrl.crl != nullptr && secondCrl.crl != nullptr)
-            return std::memcmp(firstCrl.sha1Hash, secondCrl.sha1Hash, sizeof(firstCrl.sha1Hash)) == 0;
-        return LibreSslX509CrlSame_nid_no_patch(&firstCrl, &secondCrl);
-    }
     const auto& firstEncoding = ObjectCertificateInfo(first, function).enc;
     const auto& secondEncoding = ObjectCertificateInfo(second, function).enc;
     if (firstEncoding.modified != 0 || secondEncoding.modified != 0)
@@ -149,20 +256,63 @@ int APS5_VABI CompareObjects(const void* first, const void* second) {
         *static_cast<const LibreSslX509Object* const*>(second), "X509_STORE object comparison");
 }
 
+bool SameObject(const LibreSslX509Object* first, const LibreSslX509Object* second, const char* function) {
+    if (first->type == LibreSslX509LookupCrl) {
+        return std::memcmp(ObjectCrl(first, function).sha1Hash, ObjectCrl(second, function).sha1Hash,
+            sizeof(LibreSslX509Crl::sha1Hash)) == 0;
+    }
+    return SameCertificate(first, second, function);
+}
+
+void Sort(Stack* stack, const char* function) {
+    if (stack->sorted) return;
+    if (stack->num > 0) {
+        char** const elements = Elements(stack, function);
+        const Compare compare = stack->comp;
+        std::stable_sort(elements, elements + stack->num,
+            [compare](char* const& left, char* const& right) { return compare(&left, &right) < 0; });
+    }
+    stack->sorted = 1;
+}
+
 bool FindObject(Stack* stack, const LibreSslX509Object* object) {
     if (!stack || stack->num <= 0) return false;
+    if (stack->comp) {
+        Sort(stack, __func__);
+        char** const elements = Elements(stack, __func__);
+        int low = 0;
+        int high = stack->num;
+        int index = 0;
+        int result = 0;
+        while (low < high) {
+            index = (low + high) / 2;
+            const auto* element = reinterpret_cast<const LibreSslX509Object*>(elements[index]);
+            result = CompareObjectsImpl(element, object, __func__);
+            if (result > 0) high = index;
+            else if (result < 0) low = index + 1;
+            else break;
+        }
+        if (result != 0) return false;
+        while (index > 0 && CompareObjectsImpl(reinterpret_cast<const LibreSslX509Object*>(elements[index - 1]), object, __func__) == 0)
+            --index;
+        for (; index < stack->num; ++index) {
+            const auto* element = reinterpret_cast<const LibreSslX509Object*>(elements[index]);
+            if (CompareObjectsImpl(element, object, __func__) != 0) break;
+            if (SameObject(element, object, __func__)) return true;
+        }
+        return false;
+    }
     char** const elements = Elements(stack, __func__);
     for (int index = 0; index < stack->num; ++index) {
         const auto* element = reinterpret_cast<const LibreSslX509Object*>(elements[index]);
         if (CompareObjectsImpl(element, object, __func__) != 0) continue;
-        if (SameCertificate(element, object, __func__)) return true;
+        if (SameObject(element, object, __func__)) return true;
     }
     return false;
 }
 
-int APS5_VABI LoadFile(LibreSslX509Lookup*, int, const char*, std::int64_t, char**) {
-    NotImplemented_nid_no_patch("X509_LOOKUP_file: loading certificates and CRLs from a file");
-    return 0;
+int APS5_VABI LoadFile(LibreSslX509Lookup* lookup, int command, const char* argument, std::int64_t type, char** result) {
+    return LibreSsl::ByFileCtrl_nid_no_patch(lookup, command, argument, type, result);
 }
 
 LibreSslX509LookupMethod fileLookup{"Load file into cache", nullptr, nullptr, nullptr, nullptr,
@@ -210,6 +360,12 @@ bool Push(Stack* stack, void* element, const char* function) {
     return true;
 }
 
+void FreeObject(LibreSslX509Object* object, void (APS5_VABI* releaseCertificate)(LibreSslX509*)) {
+    if (object->type == LibreSslX509LookupX509) releaseCertificate(static_cast<LibreSslX509*>(object->data));
+    else if (object->type == LibreSslX509LookupCrl) NotImplemented_nid_no_patch("X509_STORE_free: stored CRLs");
+    free_nid_postfix(object);
+}
+
 using LookupCallback = int (APS5_VABI*)(LibreSslX509Lookup*);
 using LookupFree = void (APS5_VABI*)(LibreSslX509Lookup*);
 
@@ -255,11 +411,7 @@ LibreSslX509VerifyParam* NewVerifyParam() {
 void FreeVerifyParam(LibreSslX509VerifyParam* param, const char* function) {
     if (!param) return;
     auto* policies = static_cast<Stack*>(param->policies);
-    if (policies && policies->num > 0) {
-        char** const elements = Elements(policies, function);
-        for (int index = 0; index < policies->num; ++index)
-            LibreSslAsn1ObjectFree_nid_no_patch(reinterpret_cast<LibreSslAsn1Object*>(elements[index]));
-    }
+    if (HoldsElements(policies, function)) NotImplemented_nid_no_patch("X509_VERIFY_PARAM policy objects");
     FreeStack(policies);
     auto* id = param->id;
     if (!id) throw std::invalid_argument(std::string(function) + ": missing verify parameter identity");
@@ -331,9 +483,10 @@ struct ErrnoGuard {
     ~ErrnoGuard() { errno = saved; }
 };
 
-void AdjustCertReferences(LibreSslX509* certificate, std::int32_t delta, const char* function) {
+template <typename T>
+void AdjustReferences(T* record, std::int32_t delta, const char* function) {
     auto* const references = reinterpret_cast<std::int32_t*>(
-        reinterpret_cast<unsigned char*>(certificate) + offsetof(LibreSslX509, references));
+        reinterpret_cast<unsigned char*>(record) + offsetof(T, references));
     const ErrnoGuard savedErrno;
     const GuestArena::HostWrite write(references, sizeof(*references));
     if (!write.Open() || !GuestWritable_nid_no_patch(references, sizeof(*references)))
@@ -341,14 +494,48 @@ void AdjustCertReferences(LibreSslX509* certificate, std::int32_t delta, const c
     std::atomic_ref<std::int32_t>(*references).fetch_add(delta, std::memory_order_relaxed);
 }
 
-void AdjustCrlReferences(LibreSslX509Crl* crl, std::int32_t delta, const char* function) {
-    auto* const references = reinterpret_cast<std::int32_t*>(
-        reinterpret_cast<unsigned char*>(crl) + offsetof(LibreSslX509Crl, references));
-    const ErrnoGuard savedErrno;
-    const GuestArena::HostWrite write(references, sizeof(*references));
-    if (!write.Open() || !GuestWritable_nid_no_patch(references, sizeof(*references)))
-        throw std::invalid_argument(std::string(function) + ": unwritable guest memory");
-    std::atomic_ref<std::int32_t>(*references).fetch_add(delta, std::memory_order_relaxed);
+template <typename T>
+int AddObject(LibreSslX509Store* store, int type, T* data, const char* function, bool duplicateAdded = false) {
+    if (!store) GuestFault_nid_no_patch(function);
+    auto* objects = static_cast<Stack*>(CopyGuestRecord(store, function).objects);
+    if (!objects) throw std::invalid_argument(std::string(function) + ": null store objects");
+    CopyGuestRecord(data, function);
+    auto* object = static_cast<LibreSslX509Object*>(malloc_nid_postfix(sizeof(LibreSslX509Object)));
+    if (!object) {
+        LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
+        return 0;
+    }
+    object->type = type;
+    object->padding = 0;
+    object->data = data;
+    try {
+        AdjustReferences(data, 1, function);
+    } catch (...) {
+        free_nid_postfix(object);
+        throw;
+    }
+    bool stored = false;
+    bool duplicate = false;
+    try {
+        if (FindObject(objects, object)) {
+            duplicate = true;
+            if (!duplicateAdded) LibreSslPutError_nid_no_patch(X509Library, AnyFunction, CertAlreadyInHashTable);
+        } else if (Push(objects, object, function)) {
+            stored = true;
+        } else {
+            LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
+        }
+    } catch (...) {
+        AdjustReferences(data, -1, function);
+        free_nid_postfix(object);
+        throw;
+    }
+    if (!stored) {
+        AdjustReferences(data, -1, function);
+        free_nid_postfix(object);
+        return duplicate && duplicateAdded ? 1 : 0;
+    }
+    return 1;
 }
 
 } // namespace
@@ -384,35 +571,56 @@ LibreSslX509Store* APS5_VABI X509_STORE_new_nid_postfix(void) {
     return store;
 }
 
-void APS5_VABI X509_STORE_free_nid_postfix(LibreSslX509Store* store) {
+void APS5_VABI LibreSslX509StoreFree_nid_no_patch(LibreSslX509Store* store,
+    void (APS5_VABI* releaseCertificate)(LibreSslX509*)) {
     if (!store) return;
-    const LibreSslX509Store storeCopy = CopyGuestRecord(store, __func__);
-    auto* refPtr = reinterpret_cast<std::int32_t*>(reinterpret_cast<unsigned char*>(store) + offsetof(LibreSslX509Store, references));
-    if (std::atomic_ref<std::int32_t>(*refPtr).fetch_sub(1) - 1 > 0) return;
-    auto* lookupMethods = static_cast<Stack*>(storeCopy.lookupMethods);
-    if (lookupMethods && lookupMethods->num > 0) {
-        char** const lookups = Elements(lookupMethods, __func__);
-        for (int index = 0; index < lookupMethods->num; ++index)
-            FreeLookup(reinterpret_cast<LibreSslX509Lookup*>(lookups[index]), true, __func__);
-    }
-    FreeStack(lookupMethods);
-    auto* objects = static_cast<Stack*>(storeCopy.objects);
-    if (objects && objects->num > 0) {
-        char** const entries = Elements(objects, __func__);
-        for (int index = 0; index < objects->num; ++index) {
-            auto* object = reinterpret_cast<LibreSslX509Object*>(entries[index]);
-            if (!object) continue;
-            if (object->type == LibreSslX509LookupX509 && object->data)
-                X509_free_nid_postfix(static_cast<LibreSslX509*>(object->data));
-            else if (object->type == LibreSslX509LookupCrl && object->data)
-                LibreSslX509CrlFree_nid_no_patch(static_cast<LibreSslX509Crl*>(object->data));
-            free_nid_postfix(object);
+    constexpr const char* function = "X509_STORE_free_nid_postfix";
+    const auto addReferences = [store](std::int32_t delta) {
+        auto* const references = &store->references;
+        const GuestArena::HostWrite write(references, sizeof(*references));
+        if (!write.Open() || !GuestWritable_nid_no_patch(references, sizeof(*references))) GuestFault_nid_no_patch(function);
+        return std::atomic_ref<std::int32_t>(*references).fetch_add(delta);
+    };
+    if (addReferences(-1) - 1 > 0) return;
+    const LibreSslX509Store localStore = CopyGuestRecord(store, function);
+    auto* objects = static_cast<Stack*>(localStore.objects);
+    char** elements = nullptr;
+    try {
+        if (objects && objects->num > 0) {
+            elements = Elements(objects, function);
+            for (int index = 0; index < objects->num; ++index) {
+                if (!elements[index]) continue;
+                const auto object = CopyGuestRecord(reinterpret_cast<const LibreSslX509Object*>(elements[index]), function);
+                if (object.type == LibreSslX509LookupCrl)
+                    NotImplemented_nid_no_patch("X509_STORE_free: stored CRLs");
+                if (object.type != LibreSslX509LookupX509)
+                    throw std::invalid_argument(std::string(function) + ": unsupported object type");
+            }
         }
+    } catch (...) {
+        addReferences(1);
+        throw;
+    }
+    auto* lookupMethods = static_cast<Stack*>(localStore.lookupMethods);
+    if (lookupMethods && lookupMethods->num > 0) {
+        char** const lookups = Elements(lookupMethods, function);
+        for (int index = 0; index < lookupMethods->num; ++index)
+            FreeLookup(reinterpret_cast<LibreSslX509Lookup*>(lookups[index]), true, function);
+    }
+    const LibreSslX509Store afterLookups = CopyGuestRecord(store, function);
+    FreeStack(lookupMethods);
+    if (elements) {
+        for (int index = 0; index < objects->num; ++index)
+            if (elements[index]) FreeObject(reinterpret_cast<LibreSslX509Object*>(elements[index]), releaseCertificate);
     }
     FreeStack(objects);
-    FreeStack(static_cast<Stack*>(storeCopy.exData));
-    FreeVerifyParam(storeCopy.param, __func__);
+    FreeStack(static_cast<Stack*>(afterLookups.exData));
+    FreeVerifyParam(afterLookups.param, function);
     free_nid_postfix(store);
+}
+
+void APS5_VABI X509_STORE_free_nid_postfix(LibreSslX509Store* store) {
+    LibreSslX509StoreFree_nid_no_patch(store, X509_free_nid_postfix);
 }
 
 int APS5_VABI X509_STORE_set_flags_nid_postfix(LibreSslX509Store* store, std::uint64_t flags) {
@@ -487,210 +695,29 @@ int APS5_VABI X509_VERIFY_PARAM_set1_host_nid_postfix(LibreSslX509VerifyParam* p
     return 1;
 }
 
-static int AddCertStatusImpl(LibreSslX509Store* store, LibreSslX509* certificate, const char* caller) {
-    if (!certificate) return 0;
-    if (!store) GuestFault_nid_no_patch(caller);
-    auto* objects = static_cast<Stack*>(CopyGuestRecord(store, caller).objects);
-    if (!objects) throw std::invalid_argument("X509_STORE_add_cert: null store objects");
-    CopyGuestRecord(certificate, caller);
-    auto* object = static_cast<LibreSslX509Object*>(malloc_nid_postfix(sizeof(LibreSslX509Object)));
-    if (!object) {
-        LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
-        return 0;
-    }
-    object->type = LibreSslX509LookupX509;
-    object->padding = 0;
-    object->data = certificate;
-    try {
-        AdjustCertReferences(certificate, 1, caller);
-    } catch (...) {
-        free_nid_postfix(object);
-        throw;
-    }
-    int status = 0;
-    try {
-        std::lock_guard<std::mutex> lock(storeObjectsMutex);
-        if (FindObject(objects, object)) {
-            status = 2;
-        } else if (Push(objects, object, caller)) {
-            status = 1;
-        } else {
-            LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
-        }
-    } catch (...) {
-        AdjustCertReferences(certificate, -1, caller);
-        free_nid_postfix(object);
-        throw;
-    }
-    if (status != 1) {
-        AdjustCertReferences(certificate, -1, caller);
-        free_nid_postfix(object);
-    }
-    return status;
-}
-
-int LibreSslX509StoreAddCertStatus_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate) {
-    return AddCertStatusImpl(store, certificate, __func__);
-}
-
 int APS5_VABI X509_STORE_add_cert_nid_postfix(LibreSslX509Store* store, LibreSslX509* certificate) {
-    const int status = AddCertStatusImpl(store, certificate, __func__);
-    if (status == 2) {
-        LibreSslPutError_nid_no_patch(X509Library, AnyFunction, CertAlreadyInHashTable);
-        return 0;
-    }
-    return status == 1 ? 1 : 0;
+    if (!certificate) return 0;
+    return AddObject(store, LibreSslX509LookupX509, certificate, __func__);
 }
 
-static int AddCrlStatusImpl(LibreSslX509Store* store, void* crlPointer, const char* caller) {
-    if (!crlPointer) return 0;
-    if (!store) GuestFault_nid_no_patch(caller);
-    auto* objects = static_cast<Stack*>(CopyGuestRecord(store, caller).objects);
-    if (!objects) throw std::invalid_argument("X509_STORE_add_crl: null store objects");
-    auto* crl = static_cast<LibreSslX509Crl*>(crlPointer);
-    CopyGuestRecord(crl, caller);
-    auto* object = static_cast<LibreSslX509Object*>(malloc_nid_postfix(sizeof(LibreSslX509Object)));
-    if (!object) {
-        LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
-        return 0;
-    }
-    object->type = LibreSslX509LookupCrl;
-    object->padding = 0;
-    object->data = crl;
-    try {
-        AdjustCrlReferences(crl, 1, caller);
-    } catch (...) {
-        free_nid_postfix(object);
-        throw;
-    }
-    int status = 0;
-    try {
-        std::lock_guard<std::mutex> lock(storeObjectsMutex);
-        if (FindObject(objects, object)) {
-            status = 2;
-        } else if (Push(objects, object, caller)) {
-            status = 1;
-        } else {
-            LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
-        }
-    } catch (...) {
-        AdjustCrlReferences(crl, -1, caller);
-        free_nid_postfix(object);
-        throw;
-    }
-    if (status != 1) {
-        AdjustCrlReferences(crl, -1, caller);
-        free_nid_postfix(object);
-    }
-    return status;
-}
-
-int LibreSslX509StoreAddBatch_nid_no_patch(LibreSslX509Store* store, LibreSslX509* const* certs, std::size_t certCount,
-                                          void* const* crls, std::size_t crlCount) {
-    if (!store) GuestFault_nid_no_patch(__func__);
-    auto* objects = static_cast<Stack*>(CopyGuestRecord(store, __func__).objects);
-    if (!objects) throw std::invalid_argument("LibreSslX509StoreAddBatch: null store objects");
-    std::lock_guard<std::mutex> lock(storeObjectsMutex);
-    const int initialNum = CopyGuestRecord(objects, __func__).num;
-    std::vector<LibreSslX509Object*> inserted;
-    auto rollback = [&]() {
-        auto stackCopy = CopyGuestRecord(objects, __func__);
-        stackCopy.num = initialNum;
-        WriteGuestRecord(objects, stackCopy, __func__);
-        for (LibreSslX509Object* obj : inserted) {
-            if (obj->type == LibreSslX509LookupX509 && obj->data)
-                AdjustCertReferences(static_cast<LibreSslX509*>(obj->data), -1, __func__);
-            else if (obj->type == LibreSslX509LookupCrl && obj->data)
-                AdjustCrlReferences(static_cast<LibreSslX509Crl*>(obj->data), -1, __func__);
-            free_nid_postfix(obj);
-        }
-        inserted.clear();
-    };
-    try {
-        for (std::size_t i = 0; i < certCount; ++i) {
-            LibreSslX509* cert = certs[i];
-            if (!cert) continue;
-            CopyGuestRecord(cert, __func__);
-            auto* object = static_cast<LibreSslX509Object*>(malloc_nid_postfix(sizeof(LibreSslX509Object)));
-            if (!object) {
-                LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
-                rollback();
-                return 0;
-            }
-            object->type = LibreSslX509LookupX509;
-            object->padding = 0;
-            object->data = cert;
-            if (FindObject(objects, object)) {
-                free_nid_postfix(object);
-                continue;
-            }
-            AdjustCertReferences(cert, 1, __func__);
-            if (!Push(objects, object, __func__)) {
-                AdjustCertReferences(cert, -1, __func__);
-                free_nid_postfix(object);
-                LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
-                rollback();
-                return 0;
-            }
-            inserted.push_back(object);
-        }
-        for (std::size_t i = 0; i < crlCount; ++i) {
-            auto* crl = static_cast<LibreSslX509Crl*>(crls[i]);
-            if (!crl) continue;
-            CopyGuestRecord(crl, __func__);
-            auto* object = static_cast<LibreSslX509Object*>(malloc_nid_postfix(sizeof(LibreSslX509Object)));
-            if (!object) {
-                LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
-                rollback();
-                return 0;
-            }
-            object->type = LibreSslX509LookupCrl;
-            object->padding = 0;
-            object->data = crl;
-            if (FindObject(objects, object)) {
-                free_nid_postfix(object);
-                continue;
-            }
-            AdjustCrlReferences(crl, 1, __func__);
-            if (!Push(objects, object, __func__)) {
-                AdjustCrlReferences(crl, -1, __func__);
-                free_nid_postfix(object);
-                LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
-                rollback();
-                return 0;
-            }
-            inserted.push_back(object);
-        }
-    } catch (...) {
-        rollback();
-        throw;
-    }
-    return 1;
-}
-
-int LibreSslX509StoreAddCrlStatus_nid_no_patch(LibreSslX509Store* store, void* crlPointer) {
-    return AddCrlStatusImpl(store, crlPointer, __func__);
-}
-
-int APS5_VABI X509_STORE_add_crl_nid_postfix(LibreSslX509Store* store, void* crlPointer) {
-    const int status = AddCrlStatusImpl(store, crlPointer, __func__);
-    if (status == 2) {
-        LibreSslPutError_nid_no_patch(X509Library, AnyFunction, CertAlreadyInHashTable);
-        return 0;
-    }
-    return status == 1 ? 1 : 0;
+int APS5_VABI X509_STORE_add_crl_nid_postfix(LibreSslX509Store* store, LibreSslX509Crl* crl) {
+    if (!crl) return 0;
+    return AddObject(store, LibreSslX509LookupCrl, crl, __func__);
 }
 
 int LibreSslX509StoreAddCertificateStrict_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate) {
-    return X509_STORE_add_cert_nid_postfix(store, certificate);
+    if (!certificate) return 0;
+    return AddObject(store, LibreSslX509LookupX509, certificate, "X509_STORE_add_cert_nid_postfix");
 }
 
 int LibreSslX509StoreAddCertificate_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate) {
-    return AddCertStatusImpl(store, certificate, "X509_STORE_add_cert") != 0 ? 1 : 0;
+    if (!certificate) return 0;
+    return AddObject(store, LibreSslX509LookupX509, certificate, "X509_STORE_add_cert", true);
 }
 
 int LibreSslX509StoreAddCrl_nid_no_patch(LibreSslX509Store* store, LibreSslX509Crl* crl) {
-    return AddCrlStatusImpl(store, crl, "X509_STORE_add_crl") != 0 ? 1 : 0;
+    if (!crl) return 0;
+    return AddObject(store, LibreSslX509LookupCrl, crl, "X509_STORE_add_crl", true);
 }
 
 }
