@@ -453,6 +453,7 @@ RuntimeAddress byteAddressWithContext(SpirvValueEmitContext& context, const Runt
             : add(mul(add(prepared.indexMsbStride, offsetMsb), prepared.indices), add(prepared.indexLsbShifted, offsetLsb));
     };
     std::uint32_t byte = 0;
+    std::uint32_t loads = 0;
     if (element.lowBits != 0u) {
         const auto kept = Unary(state, spv::OpNot, u32, element.lowBits);
         const auto start = Binary(state, spv::OpISub, u32, offset, element.componentOffset);
@@ -463,6 +464,8 @@ RuntimeAddress byteAddressWithContext(SpirvValueEmitContext& context, const Runt
             swizzled = add(swizzled, Binary(state, spv::OpBitwiseAnd, u32, add(Binary(state, spv::OpBitwiseAnd, u32, start, element.lowBits), prepared.soffset), kept));
             linear = add(linear, prepared.soffset);
         }
+        const auto indexedSb = equal(state, field(state, resource.word3, 30u, 2u), constant(3u));
+        loads = Unary(state, spv::OpLogicalNot, boolean, both(state, indexedSb, nonzero(state, Binary(state, spv::OpBitwiseAnd, u32, linear, element.lowBits))));
         linear = add(Binary(state, spv::OpBitwiseAnd, u32, linear, kept), element.componentOffset);
         byte = Select(state, u32, resource.swizzle, swizzled, linear);
     } else {
@@ -480,6 +483,7 @@ RuntimeAddress byteAddressWithContext(SpirvValueEmitContext& context, const Runt
     auto inBounds = Select(state, boolean, prepared.modeZero, structured, prepared.indexInBounds);
     inBounds = Select(state, boolean, prepared.modeBelowTwo, inBounds, Select(state, boolean, prepared.modeTwo, prepared.hasRecords, raw));
     inBounds = both(state, prepared.validAndFormat, inBounds);
+    if (loads != 0u) inBounds = both(state, inBounds, loads);
     return {byte, inBounds, byte};
 }
 
