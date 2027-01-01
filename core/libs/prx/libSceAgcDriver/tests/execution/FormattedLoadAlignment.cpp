@@ -48,7 +48,7 @@ struct Load {
     bool swizzled;
 };
 
-constexpr std::array<Load, 13> Loads{{
+constexpr std::array<Load, 14> Loads{{
     {"16_16_16_16_UINT stride 6", 69, 2, 4, 6, 0, 0, false},
     {"16_16_16_16_UINT stride 8 offset 2", 69, 2, 4, 8, 2, 0, false},
     {"16_16_16_16_UINT stride 6 soffset 2", 69, 2, 4, 6, 0, 2, false},
@@ -62,6 +62,7 @@ constexpr std::array<Load, 13> Loads{{
     {"32_UINT stride 6", 20, 4, 1, 6, 0, 0, false},
     {"16_16_16_16_UINT swizzled stride 16 offset 2", 69, 2, 4, 16, 2, 0, true},
     {"16_16_16_16_UINT swizzled stride 16 offset 2 soffset 2", 69, 2, 4, 16, 2, 2, true},
+    {"32_32_UINT swizzled stride 16 offset 4", 62, 4, 2, 16, 4, 0, true},
 }};
 
 class GuestBlock {
@@ -121,9 +122,9 @@ std::uint32_t ByteAddress(const Load& load, std::uint32_t lane, std::uint32_t co
     const auto alignment = std::min(load.width * load.channels, 4u);
     const auto down = [&](std::uint32_t value) { return value - value % alignment; };
     if (!load.swizzled) return down(lane * load.stride + load.offset + load.soffset) + component * load.width;
-    const auto offset = down(load.offset) + component * load.width;
+    const auto offset = down(load.offset);
     const auto cell = (lane / SwizzleGroup * load.stride + offset / 4u * 4u) * SwizzleGroup + lane % SwizzleGroup * 4u + offset % 4u;
-    return cell + down(load.offset % alignment + load.soffset);
+    return cell + down(load.offset % alignment + load.soffset) + component * load.width;
 }
 
 void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, const Load& load, Path path, const char* pathName) {
@@ -169,6 +170,18 @@ void CheckPackedPositions(const std::uint32_t* output, const char* pathName) {
     }
 }
 
+void CheckSwizzledPairs(const std::uint32_t* output, const char* pathName) {
+    constexpr std::array<std::array<std::uint32_t, 3>, 4> Rows{{{0u, 32u, 36u}, {1u, 36u, 40u}, {7u, 60u, 64u}, {8u, 160u, 164u}}};
+    for (const auto& [lane, first, second] : Rows) {
+        for (std::uint32_t component = 0; component < 2u; ++component) {
+            const auto half = 0x0100u + (component == 0u ? first : second) / 2u;
+            const auto expected = half | ((half + 1u) << 16u);
+            const auto actual = output[lane * ResultWords + component];
+            Require(actual == expected, std::string("formatted load alignment: swizzled pair ") + pathName + " lane " + std::to_string(lane) + " component " + std::to_string(component) + " is " + std::to_string(actual) + ", expected " + std::to_string(expected));
+        }
+    }
+}
+
 }
 
 int main() {
@@ -184,9 +197,10 @@ int main() {
             for (const auto& load : Loads) {
                 Run(*device, guest, load, path, pathName);
                 if (&load == &Loads.front()) CheckPackedPositions(guest.Output(), pathName);
+                if (&load == &Loads.back()) CheckSwizzledPairs(guest.Output(), pathName);
             }
         }
-        std::puts("formatted load alignment: 13 loads through 3 paths passed");
+        std::puts("formatted load alignment: 14 loads through 3 paths passed");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

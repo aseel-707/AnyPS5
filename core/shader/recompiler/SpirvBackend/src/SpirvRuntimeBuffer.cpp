@@ -456,7 +456,8 @@ RuntimeAddress byteAddressWithContext(SpirvValueEmitContext& context, const Runt
     if (element.lowBits != 0u) {
         const auto kept = Unary(state, spv::OpNot, u32, element.lowBits);
         const auto start = Binary(state, spv::OpISub, u32, offset, element.componentOffset);
-        auto swizzled = swizzledByte(add(Binary(state, spv::OpBitwiseAnd, u32, start, kept), element.componentOffset));
+        const auto first = Binary(state, spv::OpBitwiseAnd, u32, start, kept);
+        auto swizzled = tail != 0u ? add(swizzledByte(first), tail) : swizzledByte(add(first, element.componentOffset));
         auto linear = prepared.zeroIndex ? start : add(prepared.indexStride, start);
         if (!prepared.noSoffset) {
             swizzled = add(swizzled, Binary(state, spv::OpBitwiseAnd, u32, add(Binary(state, spv::OpBitwiseAnd, u32, start, element.lowBits), prepared.soffset), kept));
